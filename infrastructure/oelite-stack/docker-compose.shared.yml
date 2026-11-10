@@ -480,6 +480,10 @@ services:
 
   # ─── OpenSearch (search & analytics engine) ───────────────────────────────────
   # Lucene-based search engine with REST API. Single-node dev mode.
+  # NOTE: OPENSEARCH_INITIAL_ADMIN_PASSWORD seeds the admin user ONLY when the
+  # data volume is empty (first init). Editing .env afterwards does NOT rotate
+  # the live admin password — see README "Secrets Management" for the
+  # credential-drift recovery (401 on probes, Dashboards 503 on 5601).
   oelite-opensearch:
     image: opensearchproject/opensearch:3.7.0
     container_name: oelite-opensearch

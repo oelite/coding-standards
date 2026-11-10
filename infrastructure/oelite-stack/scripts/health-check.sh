@@ -65,8 +65,33 @@ check "MinIO API (9000)" "curl -sf http://localhost:9000/minio/health/live >/dev
 # MinIO Console UI (9001)
 check "MinIO Console UI (9001)" "curl -sf http://localhost:9001/minio/health/live >/dev/null 2>&1" || true
 
-# OpenSearch — HTTPS health endpoint authenticated with the shared admin credential
-check "OpenSearch (9200)" "curl -skf -u 'admin:${OPENSEARCH_PASSWORD}' https://localhost:9200/_cluster/health >/dev/null 2>&1" || true
+# OpenSearch — the security plugin serves TLS + auth on 9200. Probe with -k HTTPS
+# and the admin credential sourced from .env (never echoed); report the actual
+# cluster colour so a healthy single-node cluster (YELLOW) is not reported DOWN.
+os_health="$(curl -sk -u "admin:${OPENSEARCH_PASSWORD:-}" https://localhost:9200/_cluster/health 2>/dev/null || true)"
+os_status="$(printf '%s' "$os_health" | sed -n 's/.*"status":"\([a-z]*\)".*/\1/p')"
+case "$os_status" in
+  green|yellow)
+    ok "OpenSearch (9200) — cluster status: ${os_status}"
+    ;;
+  red)
+    fail "OpenSearch (9200) — cluster status: red"
+    ;;
+  *)
+    os_code="$(curl -sk -o /dev/null -w '%{http_code}' -u "admin:${OPENSEARCH_PASSWORD:-}" https://localhost:9200 2>/dev/null || true)"
+    case "$os_code" in
+      401)
+        fail "OpenSearch (9200) — 401 unauthorized: .env OPENSEARCH_PASSWORD does not match the admin password seeded when the data volume was first initialized (OPENSEARCH_INITIAL_ADMIN_PASSWORD only applies on first init). See README 'Secrets Management → OpenSearch admin credential drift'."
+        ;;
+      000|"")
+        fail "OpenSearch (9200) — unreachable (is the container running?)"
+        ;;
+      *)
+        fail "OpenSearch (9200) — unexpected HTTP ${os_code}"
+        ;;
+    esac
+    ;;
+esac
 
 # OpenSearch Dashboards UI (optional)
 check "OpenSearch Dashboards UI (5601)" "curl -sf -u 'admin:${OPENSEARCH_PASSWORD}' http://localhost:5601/api/status >/dev/null 2>&1" || true
