@@ -490,7 +490,7 @@ MANDATORY: Read .oe-scope in your worktree to restore full task context after co
 | **Jupiter** | `ec-std-01`, `ec-nx-01`, `occ`, `bizsmart`, `apex/`, `apps-ec-store`, `apps-biz-suite` |
 | **Mercury** | `runners/` (**single git repo** — background-service projects are FOLDERS inside it: `OElite.Runners.Backplane`, `OElite.Runners.DataSync`, `OElite.Runners.LoadBalanceHealthCheckker`, `OElite.Runners.SubscriptionBilling`, …), `synapse/` |
 | **Uranus** | `origin-auth/`, `restme/`, `restme-dapper/`, `orion/`, `stella/`, `hermes/`, `lattice/`, `quantrix/`, `slate/`, `arc-cli/`, `arc-agents/` |
-| **Venus** | `obelisk/`, `sip/`, `stela/` |
+| **Venus** | `obelisk/`, `sip/`, `stela/`, `aveniq/` |
 
 **Deprecated (do not touch)**: `pluto/`, `*-legacy`, `helios/sites`, `helios/app-config-server`, `jupiter/oes`, `jupiter/gemni-dev`, `jupiter/ec-std-03`, `mercury/runners/Legacy`, `mercury/workflows`, `uranus/restme-wildduck`, `venus/wildduck-*`, `venus/mail-quarantine`, `venus/runners`, `helios/kortex/web/kortex-dashboard-archived`
 
