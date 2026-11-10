@@ -257,6 +257,34 @@ credentials on first `up` and stores them in a per-machine, gitignored file.
 ./oelite-stack.sh clean && ./oelite-stack.sh up && ./oelite-stack.sh init
 ```
 
+### OpenSearch admin credential drift
+
+The OpenSearch admin password is seeded into the data volume on **first init**
+(`OPENSEARCH_INITIAL_ADMIN_PASSWORD` is only consumed when the volume is
+empty). Editing `.env` afterwards does **not** rotate the live admin password.
+Symptoms: `./oelite-stack.sh health` reports `401 unauthorized` for OpenSearch,
+OpenSearch Dashboards loops on `[ResponseError]` and serves 503 on 5601, while
+the OpenSearch container itself still reports `healthy` (its own healthcheck
+expands the credential from the container's boot-time env).
+
+Recovery:
+
+```bash
+# Option A — resync .env to the seeded admin (keeps all OpenSearch data).
+# The live admin password only exists inside the container env; write it back
+# to the gitignored .env, then recreate Dashboards so it re-reads the
+# corrected credential. (ENVIRON is used instead of awk -v so backslash
+# sequences in the password are never interpreted.)
+cd infrastructure/oelite-stack
+PW="$(docker exec oelite-opensearch printenv OPENSEARCH_PASSWORD)" \
+  awk '{ if ($0 ~ /^OPENSEARCH_PASSWORD=/) print "OPENSEARCH_PASSWORD=" ENVIRON["PW"]; else print }' \
+  .env > .env.tmp && mv .env.tmp .env && chmod 600 .env && unset PW
+docker compose -f docker-compose.shared.yml --profile ui up -d oelite-opensearch-dashboards
+
+# Option B — full reset (DESTROYS OpenSearch data volumes, then reseeds from .env):
+./oelite-stack.sh clean && ./oelite-stack.sh up && ./oelite-stack.sh init
+```
+
 ### Adding a new service to the secrets flow
 
 If you add a service that needs a credential, edit `scripts/generate-secrets.sh`:
