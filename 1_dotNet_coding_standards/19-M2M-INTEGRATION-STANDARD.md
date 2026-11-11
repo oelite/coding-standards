@@ -106,11 +106,7 @@ Approved bootstrap mechanisms using an existing credential require an explicit r
 
 A registration endpoint MUST require a bootstrap trust mechanism: authenticated administrator session, single-use invitation/registration token, existing organisation-issued credential, trusted federated workload identity, device authorisation flow, signed time-limited registration grant, or enterprise provisioning integration (XIP-1).
 
-**Anonymous enrollment is permitted for Tier-0 Sandbox provisioning only.**
-
-- **Anonymous enrollment (permitted)**: A 32-byte random number generation (RNG) enrollment secret, issued on-demand, is the bootstrap trust mechanism for Tier-0 Sandbox enrollment. The secret is show-once, stored at rest using Argon2id, and has an issuance-at-time (IAT) timestamp. This mechanism satisfies the requirement for a bootstrap trust mechanism under §3.2.
-
-- **Anonymous machine trust (prohibited)**: No public endpoint allowing unrestricted confidential-client registration is permitted. Machine identities MUST be explicitly registered and authenticated under an approved trust mechanism.
+**Anonymous enrollment is permitted; anonymous machine trust is not.** A publicly accessible endpoint MAY accept anonymous enrollment where the enrollment record is gated by a show-once enrollment secret (32-byte RNG, Argon2id at rest, enrollment-issued-at timestamp) as the bootstrap trust mechanism per doc 20 §4.1 and epic #1832 ruling 95677 (inverted trust order: `sandbox_active` reached immediately upon enrollment; email verification is an escalation signal plus bounded revoke-timer condition, never a gate on credential issuance). Anonymous issuance of a machine client or machine trust remains prohibited (invariant 2 unchanged). Enrollment follows the doc 20 §5 activation ceremony with a provider-defined checklist; failed or abandoned activation leaves the account fully Sandbox — never revoked (doc 20 invariant 4).
 
 **Cross-reference**: See [doc 20 §4.1](docs/specs/M2M-SANDBOX-LIVE-MODEL.md#41-sandbox-lifecycle) for the Sandbox/Live two-mode lifecycle and Tier-0 provisioning rules.
 
