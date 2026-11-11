@@ -106,7 +106,13 @@ Approved bootstrap mechanisms using an existing credential require an explicit r
 
 A registration endpoint MUST require a bootstrap trust mechanism: authenticated administrator session, single-use invitation/registration token, existing organisation-issued credential, trusted federated workload identity, device authorisation flow, signed time-limited registration grant, or enterprise provisioning integration (XIP-1).
 
-**A publicly accessible endpoint allowing unrestricted confidential-client registration MUST NOT be implemented.**
+**Anonymous enrollment is permitted for Tier-0 Sandbox provisioning only.**
+
+- **Anonymous enrollment (permitted)**: A 32-byte random number generation (RNG) enrollment secret, issued on-demand, is the bootstrap trust mechanism for Tier-0 Sandbox enrollment. The secret is show-once, stored at rest using Argon2id, and has an issuance-at-time (IAT) timestamp. This mechanism satisfies the requirement for a bootstrap trust mechanism under §3.2.
+
+- **Anonymous machine trust (prohibited)**: No public endpoint allowing unrestricted confidential-client registration is permitted. Machine identities MUST be explicitly registered and authenticated under an approved trust mechanism.
+
+**Cross-reference**: See [doc 20 §4.1](docs/specs/M2M-SANDBOX-LIVE-MODEL.md#41-sandbox-lifecycle) for the Sandbox/Live two-mode lifecycle and Tier-0 provisioning rules.
 
 ### 3.3 Registration state model
 
