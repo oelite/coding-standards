@@ -188,6 +188,46 @@ The OElite standards are automatically applied via `AGENTS.md` at the project ro
 | Nov 2025 | Application Lifecycle standard |
 | Nov 2025 | Functional Requirements-Driven Development formalized |
 
+## Test-Only Egress Deny Harness (issue #222 — BR-14-008 outage parity)
+
+Non-mocked CAPTCHA/Turnstile outage E2E harness. `scripts/egress-deny.sh` blocks
+egress to `challenges.cloudflare.com` **inside a single named Docker container's
+network namespace only** (iptables `OUTPUT` rules, `/32` + dport 443, comment
+marker `OE-EGRESS-DENY-<container>`), producing a REAL transport failure — no
+siteverify stub, no Playwright route interception, no config switch pretending
+an outage.
+
+```bash
+./oelite-stack.sh egress-deny on  <test-container>                 # toggle ON + self-verify unreachable
+./oelite-stack.sh egress-deny off <test-container>                 # guaranteed cleanup (state file + marker sweep)
+./oelite-stack.sh egress-deny off --all                            # sweep every recorded session
+./oelite-stack.sh egress-deny status / verify-clean                # cleanup assertion for Playwright teardown
+```
+
+**Playwright lifecycle contract (parent #140, executed by Olivia):** `globalSetup`
+runs `egress-deny on <orion-test-api-container>`; `globalTeardown` runs
+`egress-deny off --all` and asserts `verify-clean` exits 0 — a test run that
+leaves deny state behind FAILS, so cleanup is enforced, not assumed.
+
+**Scoping decision (recorded per Maya's binding ruling 97031 / #222):** the
+shared stack is a machine-wide singleton, so a machine-wide mechanism (host
+`/etc/hosts`, DNS blackhole, host firewall) was **rejected as primary** — it
+could affect every project on this machine. The chosen mechanism injects rules
+inside one container's netns and therefore cannot affect other containers, the
+host, or production egress. Container needs `iptables` + `NET_ADMIN`
+(start the test container with `--cap-add NET_ADMIN`). Fallback (Maya-acceptable
+per #222): container-scoped hosts/DNS blackhole scoped to the Orion test
+container — recorded here as fallback ONLY; never machine-wide.
+
+**BR-14-008 parity:** with deny ON the API makes a real siteverify HTTPS request
+that cannot connect → non-prod config (`failOpen: true`, `.dev/Test|.dev/Development`)
+bypasses CAPTCHA and login continues; prod-parity config (`failOpen: false`,
+`configs/appsettings.init.json`) fails closed (428/503), never fail-open.
+Evidence: Olivia's AC-2 execution against this harness.
+
+**Secrets hygiene:** the harness logs only container names, FQDN, resolved IPs,
+and rule indices — never `.env` values or any credential material.
+
 ---
 
 ## 🔗 Related Documentation

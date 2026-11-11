@@ -45,6 +45,18 @@ compose_profile_args() {
 }
 
 case "$cmd" in
+  egress-deny)
+    shift
+    if [ -z "${1:-}" ]; then
+      echo "Usage: $0 egress-deny {on|off|status|verify-clean} <container> [fqdn]"
+      echo "Test-only egress deny harness (issue #222): blocks an fqdn INSIDE a named"
+      echo "container's network namespace. Never touches host /etc/hosts, host firewall,"
+      echo "or any other container — zero blast radius outside the named test container."
+      exit 1
+    fi
+    ./scripts/egress-deny.sh "$@"
+    ;;
+
   up)
     ensure_keyfile
     ensure_secrets
