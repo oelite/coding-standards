@@ -8,7 +8,7 @@
 
 | Class | Location/examples | Purpose | Update trigger |
 |-------|-------------------|---------|----------------|
-| Factual authority | `docs/business/BRD.md`, `SRS.md`, `rules/BR-*.md`, `user-stories/`, `process-flows/`, user journeys; business requirements in `.spec/` | Approved desired business behavior, system requirements, journeys, and acceptance criteria | An approved new, corrected, or changed fact/requirement, not a code change or delivery milestone |
+| Factual authority | `docs/business/BRD.md`, `SRS.md`, `rules/BR-*.md`, `user-stories/`, `process-flows/`, user journeys; business requirements in `.spec/`; **definitive product specifications in `docs/specs/`** (e.g. `OPEN-API-SANDBOX-LIVE-MODEL.md` — Sandbox/Live two-mode model for ALL Open/public API applications, and its M2M instance `M2M-SANDBOX-LIVE-MODEL.md`) | Approved desired business behavior, system requirements, journeys, and acceptance criteria | An approved new, corrected, or changed fact/requirement, not a code change or delivery milestone |
 | Implementation description | `docs/technical/`, API and configuration docs, user guides, README | Describe the actual system and how to operate it | Verified behavior, interface, deployment, or UI changes |
 | Delivery evidence | GitLab issues/MRs, release notes, `docs/requirements-status.json` where adopted, audits and execution plans outside `docs/business/rules/` | Implementation state, gaps, verification, ownership, schedule, and release history | Work advances |
 

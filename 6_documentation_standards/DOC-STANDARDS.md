@@ -33,6 +33,8 @@ These templates are the single source of truth. Project files in `<repo>/.ai/sta
 
 **Business rulebooks**: use the dedicated standard in [REQUIREMENTS-AUTHORITY.md](./REQUIREMENTS-AUTHORITY.md) (location `docs/business/rules/BR-XX-<topic>.md`, stable `BR-XX-NNN` IDs, amendment process, content boundary).
 
+**Product specifications in `docs/specs/`**: definitive product specifications (e.g. [OPEN-API-SANDBOX-LIVE-MODEL.md](../docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md) — Sandbox/Live two-mode model for ALL Open/public API applications; [M2M-SANDBOX-LIVE-MODEL.md](../docs/specs/M2M-SANDBOX-LIVE-MODEL.md) — the M2M instance) are factual requirements authority for their subject matter and are amended only via the REQUIREMENTS-AUTHORITY process. They are listed in the source-of-truth chain in [REQUIREMENTS-AUTHORITY.md](./REQUIREMENTS-AUTHORITY.md).
+
 ---
 
 ## 1. Documentation Header Standard
