@@ -201,7 +201,7 @@
 ### `sandbox-live-mode-standard` — Sandbox/Live Two-Mode Standard (OELITE-ENG-SLM-001)
 
 - **Purpose:** Platform-general infrastructure standard for **every application offering an Open/public API** (not only M2M products — stakeholder directive 2026-11-13, coding-standards #143) — Sandbox/Live two-mode account model: zero-human-step sandbox enrollment with data-layer-enforced capability ceilings, human portal activation ceremony (onboarding secret + email magic link) unlocking Live, additive transitions (failed activation never revokes), config-driven per-mode ceilings/checklists (never code-branch), five mandatory data-layer bypass tests, TTL-clamped revoke timer, velocity metrics + farm-detection batch quarantine
-- **Trigger phrases:** "sandbox", "live mode", "two-mode", "enrollment", "activation ceremony", "activation checklist", "sandbox ceiling", "capability ceiling", "tier upgrade", "portal activation", "statusUrl", "unverified TTL", "revoke timer", "farm detection", "batch quarantine", "public consumption surface", "open API", "public API", "Open/public API application", "slm-exemption"
+- **Trigger phrases:** "sandbox", "live mode", "two-mode", "enrollment", "activation ceremony", "activation checklist", "sandbox ceiling", "capability ceiling", "tier upgrade", "portal activation", "statusUrl", "unverified TTL", "revoke timer", "farm detection", "batch quarantine", "public consumption surface", "open API mode", "public API sandbox", "slm-exemption"
 - **Default loaders:** Marcus, Daniel, Maya, Ethan
 - **On-demand loaders:** Grace, Olivia, Emma, Isabella
 - **Location:** `coding-standards/agents/skills/sandbox-live-mode-standard/SKILL.md`

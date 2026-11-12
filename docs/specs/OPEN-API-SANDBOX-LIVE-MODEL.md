@@ -25,7 +25,7 @@ It implements the stakeholder directive (2026-11-13, verbatim intent):
 
 **Definition of "Open/public API application"**: any platform exposing an OpenAPI-documented HTTP API intended for external developers, customers, partners, or AI agents (including MCP servers and agent adapters), any machine-credential issuance path reachable without a pre-existing first-party trust relationship, or any self-service sign-up/enrollment endpoint (doc 20 §1.3). Internal-only surfaces are exempt per doc 20 §1.4 (`slm-exemption` process, Marcus sign-off, annual re-affirmation).
 
-This spec generalizes `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (1.0.0-draft). **Every ratified security control is carried verbatim where generalizable.** M2M-specific protocol artifacts are replaced with provider-neutral equivalents parameterized per product (§9, mapping table §9.6). Nothing in the M2M spec is repealed — it remains the M2M instance.
+This spec generalizes `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (1.0.0-draft). **Every ratified security control is carried verbatim where generalizable.** M2M-specific protocol artifacts are replaced with provider-neutral equivalents parameterized per product (§9, mapping table §9.1). Nothing in the M2M spec is repealed — it remains the M2M instance.
 
 ## Table of Contents
 
