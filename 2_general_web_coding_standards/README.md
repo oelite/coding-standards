@@ -67,6 +67,13 @@ Welcome to the OElite Platform Developer Training Center. This comprehensive col
     - Test organization and naming
     - Mocking and test data management
 
+### **Public-API Platform Standards**
+11. **[Sandbox/Live Two-Mode Standard](../1_dotNet_coding_standards/20-SANDBOX-LIVE-MODE-STANDARD.md)**
+    - **MANDATORY for ALL Open/public API applications** (platform-general, not M2M-only)
+    - Zero-human-step sandbox enrollment + human portal activation ceremony
+    - Data-layer mode ceilings; additive transitions; never-delete retention
+    - Five bypass tests as DoD; `slm-exemption` process for internal-only surfaces
+
 ## 🎯 Quick Start Guide
 
 ### For New Developers
@@ -75,6 +82,7 @@ Welcome to the OElite Platform Developer Training Center. This comprehensive col
 3. Study **[Database Entities](../1_dotNet_coding_standards/03-DATABASE-ENTITIES.md)** for data modeling
 4. Review **[API Patterns](05-API-RESPONSE-PATTERNS.md)** for controller development
 5. Follow **[Configuration Management](06-CONFIGURATION-MANAGEMENT.md)** for app setup
+6. Building an Open/public API surface? Read the **[Sandbox/Live Two-Mode Standard](../1_dotNet_coding_standards/20-SANDBOX-LIVE-MODE-STANDARD.md)** FIRST — see the mandatory section below
 
 ### For Experienced Developers
 - Focus on OElite-specific patterns in modules 2-6
@@ -84,6 +92,23 @@ Welcome to the OElite Platform Developer Training Center. This comprehensive col
 ## 🎨 Design System (Canonical Pointer)
 
 Visual and interaction design for **all** OElite frontends — fonts, color tokens, spacing, component behavior, user journeys, dashboards — is governed by the canonical skill `agents/skills/design-system/SKILL.md` (issue #70, owner Jonathan). This training README is backend/backend-adjacent; any per-doc styling value is superseded by that skill. Load `load_skills: ["design-system"]` for any UI work.
+
+---
+
+## 🌐 Open/Public API Applications — Sandbox/Live Two-Mode Architecture (MANDATORY)
+
+**Every OElite application that offers an Open API or public API MUST implement the Sandbox/Live two-mode architecture**, per the general product spec [`docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md`](../docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md) and the engineering standard [`1_dotNet_coding_standards/20-SANDBOX-LIVE-MODE-STANDARD.md`](../1_dotNet_coding_standards/20-SANDBOX-LIVE-MODE-STANDARD.md) (doc 20). This is a platform-general requirement — not limited to M2M products (stakeholder directive 2026-11-13, coding-standards #143). M2M products (Origin Auth, Apex, Orion, Kortex) implement the same model via doc 19 + `docs/specs/M2M-SANDBOX-LIVE-MODEL.md`.
+
+Key invariants (non-negotiable for any public consumption surface):
+
+- **Zero-human-step sandbox**: one open, challenge-gated, idempotent enrollment call → account + credentials, immediately operational in Sandbox mode. No email/verification gate before first sandbox API call.
+- **Human portal activation ceremony for Live**: Sandbox → Live requires a two-factor human ceremony (onboarding secret + email magic link) plus the provider's config-defined activation checklist. Machines never unlock Live capability.
+- **Data-layer ceilings, not code branches**: sandbox ceilings (≤ 3 principals, finite quota, scope allowlist, rate budgets, isolation) are per-provider config enforced at the data layer on every repository query; absent/zero config refuses to start.
+- **Additive transitions**: Sandbox → Live never removes, resets, or degrades anything — history, credentials, and quota meters are retained.
+- **Never-delete (BR-33-006)**: no artifact is deleted at any mode transition; revocation is tombstone + audit with token-propagating revocation.
+- **Fail-closed ceilings**: unverified-TTL timer (14d default, 30d hard max, startup clamp), velocity caps, non-disableable PoW challenge, farm-detection batch quarantine — per the ratified security conditions (rulings 95677/95710), carried verbatim in the general spec §10.
+- **Five bypass tests as DoD**: repository-mode-filter proof, cross-mode probe, quota race, token-level revocation propagation, idempotent-replay quota.
+- **Exemption**: internal-only surfaces require an `slm-exemption` issue with Marcus sign-off, re-affirmed annually (doc 20 §1.4).
 
 ---
 

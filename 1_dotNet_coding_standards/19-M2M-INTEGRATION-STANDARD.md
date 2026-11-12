@@ -10,6 +10,16 @@
 
 ---
 
+## 0. Sandbox/Live two-mode model — platform-general (cross-reference)
+
+The Sandbox/Live two-mode account model is now a **platform-general** requirement for ALL applications offering Open/public APIs, not only M2M products. See `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (v2.0.0-draft, generalized from `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` 1.0.0-draft) and `1_dotNet_coding_standards/20-SANDBOX-LIVE-MODE-STANDARD.md` (doc 20 — the engineering standard).
+
+- **M2M products** (Origin Auth, Apex Billing, Orion, Kortex) implement the general model via doc 19 + the M2M instance spec (`M2M-SANDBOX-LIVE-MODEL.md`) + doc 20. Doc 19's ratified content (Golden Rules, identity/actor model, registration scenarios, API conventions, OAuth, tenancy, provisioning, audit, compliance) is unchanged; the two-mode model is additive on top of it.
+- **All other Open/public API applications** adopt the general model directly per `OPEN-API-SANDBOX-LIVE-MODEL.md` + doc 20, including the Venus family wherever a public surface exists.
+- No contradiction with doc 19's ratified content: the two-mode model is a separate lifecycle dimension (§3.3 / §9.2), not a change to any Golden Rule. Where this cross-reference and a provider's local interpretation conflict, the general spec + rulings 95677/95710 govern.
+
+---
+
 ## 1. Purpose and Scope
 
 This standard establishes the mandatory engineering requirements for Machine-to-Machine (M2M) functionality across the OElite ecosystem. Every OElite platform must be independently discoverable, authenticated, subscribed, provisioned, configured and managed programmatically — by developers, backend services, CI/CD pipelines, and AI agents — without requiring a customer to manually navigate the platform's administration portal.
@@ -405,3 +415,4 @@ New products plan all applicable priorities at architecture design even when imp
 | Date | Author | Change |
 |---|---|---|
 | 2026-11-05 | Marcus | Initial standard from coding-standards issue #112: refined the draft golden standard — resolved RFC 9457 vs OElite response-envelope conflict (§4.3), defined boundary with XIP-1 (§1.3), added normative OElite implementation mapping (§8), identifier conventions (§2.1), OElite testing/acceptance alignment (§14–15). |
+| 2026-11-13 | Isabella | Added §0 cross-reference (coding-standards #143): the Sandbox/Live two-mode model is now platform-general for ALL Open/public API applications (`docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md`); M2M remains the reference implementation via the M2M instance spec + doc 20. Additive only — no ratified content changed. |

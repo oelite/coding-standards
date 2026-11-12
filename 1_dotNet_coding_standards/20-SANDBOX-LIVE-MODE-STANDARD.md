@@ -4,9 +4,11 @@
 **Status**: Active (since 2026-11-11)
 **Version**: 1.0
 **Owner**: Marcus (architecture), Maya (security), Ethan (infrastructure), Isabella (requirements authority)
-**Source issue**: coding-standards #139 · Definitive product spec: `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (MR !151) · Parent epic: origin-auth #1832 (rulings 95677 Marcus / 95710 Maya)
+**Source issue**: coding-standards #139 · Definitive product spec: `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (general, v2.0.0-draft — ALL public-API applications); M2M instance: `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (v1.0.0-draft, MR !151) · Parent epic: origin-auth #1832 (rulings 95677 Marcus / 95710 Maya)
 **Related**: `19-M2M-INTEGRATION-STANDARD.md` (doc 19 — identity, isolation, provisioning, audit), `agents/skills/m2m-product-standard/SKILL.md`, `agents/skills/sandbox-live-mode-standard/SKILL.md`, `agents/skills/cross-service-integration-pattern/SKILL.md` (XIP-1), `18-DYNAMIC-PEER-CREDENTIALS.md` (TTL clamp pattern), `16-SHARED-LOCAL-INFRASTRUCTURE.md`
 **Applies to**: **Every OElite platform exposing an OpenAPI/API surface for public consumption** — not only the four M2M products. Currently: Origin Auth, Apex Billing, Orion, Kortex, and the Venus family (Aveniq, Obelisk, Sip, Stela) wherever they publish a public API; all future products.
+
+**Note**: The Sandbox/Live two-mode model is now a **platform-general** requirement for ALL applications offering Open/public APIs, not only M2M products. See `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (v2.0.0-draft) for the generalized product specification, and `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (v1.0.0-draft) for the M2M instance. M2M products implement the general model via doc 19 + the M2M instance spec + this standard.
 
 ---
 
@@ -22,6 +24,8 @@ This standard defines the mandatory **Sandbox/Live two-mode account and capabili
 |---|---|---|
 | **Sandbox** | Full operational capability within **data-layer-enforced ceilings**: zero human intervention at provisioning — one open API call yields an enrollment record, credentials, and an immediately usable sandbox-tier principal | **Zero** |
 | **Live** | Escalated capability unlocked **only by a human portal activation ceremony** performed by an account owner using details obtained during M2M provisioning | Ceremony (two-factor), then provider-defined checklist |
+
+**Note**: The two-mode model is now a **platform-general** requirement for ALL applications offering Open/public APIs, not only M2M products. See `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` for the generalized product specification. |
 
 ### 1.2 The five invariants (acceptance criteria for all adopting platforms)
 
@@ -310,7 +314,7 @@ Mirror of the m2m-product-standard skill checklist. A platform is two-mode compl
 
 ### 10.1 Dependency
 
-Adoption depends on **doc-19 amendment (#139, Isabella — REQUIREMENTS-AUTHORITY)** landing: Tier-0/Sandbox open enrollment as an approved §3 bootstrap mechanism, GR2 refinement wording, §3.3 sandbox-as-operational-state mapping, and the sandbox invariant. Implementation merge of adopting platforms is gated on it (Rule 10). The definitive product spec (`docs/specs/M2M-SANDBOX-LIVE-MODEL.md`, MR !151) is the requirements authority; where this standard and a provider's local interpretation conflict, the spec + rulings 95677/95710 govern.
+Adoption depends on **doc-19 amendment (#139, Isabella — REQUIREMENTS-AUTHORITY)** landing: Tier-0/Sandbox open enrollment as an approved §3 bootstrap mechanism, GR2 refinement wording, §3.3 sandbox-as-operational-state mapping, and the sandbox invariant. Implementation merge of adopting platforms is gated on it (Rule 10). The definitive product specs are `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (v2.0.0-draft, general — ALL public-API applications) and `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (v1.0.0-draft, M2M instance); where this standard and a provider's local interpretation conflict, the specs + rulings 95677/95710 govern.
 
 ### 10.2 Rollout ordering
 
@@ -333,7 +337,7 @@ The ratified XIP-1 pair lanes and the #1831 grant-based trusted lane are **uncha
 ## 11. References
 
 - Doc 19 (`19-M2M-INTEGRATION-STANDARD.md`) — identity, GR1–GR10, §6 isolation, §8.4 propagation, §9 lifecycle, §10 audit/webhooks, §11 compliance/abuse
-- Definitive product spec: `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (MR !151); epic #1832 rulings 95677 (Marcus) / 95710 (Maya) / 95779 (Emma spec)
+- Definitive product specs: `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (v2.0.0-draft, general — ALL public-API applications); `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (v1.0.0-draft, M2M instance); epic #1832 rulings 95677 (Marcus) / 95710 (Maya) / 95779 (Emma spec)
 - Doc 18 — TTL clamp / fail-closed startup guard pattern; doc 16 — shared-stack integration testing
 - `agents/skills/sandbox-live-mode-standard/SKILL.md` · `agents/skills/m2m-product-standard/SKILL.md` · `agents/skills/cross-service-integration-pattern/SKILL.md`
 - RFC 9700, RFC 8693, OWASP API Security Top 10 (via doc 19 §5/§17)
@@ -345,3 +349,4 @@ The ratified XIP-1 pair lanes and the #1831 grant-based trusted lane are **uncha
 | Date | Author | Change |
 |---|---|---|
 | 2026-11-11 | Marcus | Initial standard from coding-standards #139 / epic #1832: Sandbox/Live two-mode model as ecosystem infrastructure standard for all public-API platforms — mode semantics + five invariants (§1–2), data-layer mode-dimension enforcement + five generalized bypass tests (§3), state machine + TTL clamp (§4), activation ceremony with two-factor recommendation and config-driven checklists (§5), API surface + error registry (§6), velocity/farm-detection observability (§7), conformance suites (§8), adoption checklist (§9), rollout ordering Origin Auth → Apex → Orion → Kortex → Venus (§10). |
+| 2026-11-13 | Isabella | Coding-standards #143: added cross-references to the generalized product spec `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (v2.0.0-draft) — the two-mode model now covers ALL Open/public API applications; M2M-SANDBOX-LIVE-MODEL.md remains the M2M instance. No ratified content changed. |

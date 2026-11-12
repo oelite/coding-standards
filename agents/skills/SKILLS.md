@@ -194,21 +194,23 @@
 - **Canonical standard:** `coding-standards/1_dotNet_coding_standards/19-M2M-INTEGRATION-STANDARD.md`
 - **Status:** [x] active — see coding-standards issue #112
 - **Owner:** Marcus (architecture), Maya (security)
-- **Related skills:** `cross-service-integration-pattern` (XIP-1) — load together for service-pair provisioning; the pair's Provisioning Token is an approved M2M Scenario-A bootstrap mechanism. `security-design` (#22) — load together for token-scope/abuse review.
+- **Related skills:** `cross-service-integration-pattern` (XIP-1) — load together for service-pair provisioning; the pair's Provisioning Token is an approved M2M Scenario-A bootstrap mechanism. `security-design` (#22) — load together for token-scope/abuse review. `sandbox-live-mode-standard` — load together for any enrollment/activation/tier work: the Sandbox/Live two-mode model is **platform-general** (coding-standards #143) — M2M products implement it via doc 19 + `docs/specs/M2M-SANDBOX-LIVE-MODEL.md`; non-M2M public-API applications use `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` directly.
 
 ---
 
 ### `sandbox-live-mode-standard` — Sandbox/Live Two-Mode Standard (OELITE-ENG-SLM-001)
 
-- **Purpose:** Ecosystem infrastructure standard for every platform exposing an OpenAPI/API for public consumption — Sandbox/Live two-mode account model: zero-human-step sandbox enrollment with data-layer-enforced capability ceilings, human portal activation ceremony (enrollment secret + email magic link) unlocking Live, additive transitions (failed activation never revokes), config-driven per-mode ceilings/checklists (never code-branch), five mandatory data-layer bypass tests, TTL-clamped revoke timer, velocity metrics + farm-detection batch quarantine
-- **Trigger phrases:** "sandbox", "live mode", "two-mode", "enrollment", "activation ceremony", "activation checklist", "sandbox ceiling", "capability ceiling", "tier upgrade", "portal activation", "statusUrl", "unverified TTL", "revoke timer", "farm detection", "batch quarantine", "public consumption surface", "slm-exemption"
+- **Purpose:** Platform-general infrastructure standard for **every application offering an Open/public API** (not only M2M products — stakeholder directive 2026-11-13, coding-standards #143) — Sandbox/Live two-mode account model: zero-human-step sandbox enrollment with data-layer-enforced capability ceilings, human portal activation ceremony (onboarding secret + email magic link) unlocking Live, additive transitions (failed activation never revokes), config-driven per-mode ceilings/checklists (never code-branch), five mandatory data-layer bypass tests, TTL-clamped revoke timer, velocity metrics + farm-detection batch quarantine
+- **Trigger phrases:** "sandbox", "live mode", "two-mode", "enrollment", "activation ceremony", "activation checklist", "sandbox ceiling", "capability ceiling", "tier upgrade", "portal activation", "statusUrl", "unverified TTL", "revoke timer", "farm detection", "batch quarantine", "public consumption surface", "open API mode", "public API sandbox", "slm-exemption"
 - **Default loaders:** Marcus, Daniel, Maya, Ethan
 - **On-demand loaders:** Grace, Olivia, Emma, Isabella
 - **Location:** `coding-standards/agents/skills/sandbox-live-mode-standard/SKILL.md`
 - **Canonical standard:** `coding-standards/1_dotNet_coding_standards/20-SANDBOX-LIVE-MODE-STANDARD.md`
-- **Status:** [x] active — see coding-standards issue #139
+- **General product spec:** `coding-standards/docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (v2.0.0-draft — ALL Open/public API applications)
+- **M2M instance spec:** `coding-standards/docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (v1.0.0-draft — M2M products implement the general spec via doc 19 + this instance)
+- **Status:** [x] active — see coding-standards issues #139 (M2M scope) and #143 (generalization to ALL Open/public API applications)
 - **Owner:** Marcus (architecture), Maya (security), Ethan (infrastructure)
-- **Related skills:** `m2m-product-standard` — load together: doc 19 governs product-level M2M identity/commercial/provisioning; this standard governs the two-mode account lifecycle on top of it. `cross-service-integration-pattern` (XIP-1) — pair lanes bypass open enrollment (unchanged). `security-design` (#22) — load together for ceiling/bypass-test review.
+- **Related skills:** `m2m-product-standard` — load together for M2M products: doc 19 governs product-level M2M identity/commercial/provisioning; this standard governs the two-mode account lifecycle on top of it. Non-M2M public-API applications use this standard + the general spec directly. `cross-service-integration-pattern` (XIP-1) — pair lanes bypass open enrollment (unchanged). `security-design` (#22) — load together for ceiling/bypass-test review.
 
 ---
 
