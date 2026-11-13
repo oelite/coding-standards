@@ -58,9 +58,13 @@ spec:
               value: "dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true"
           # Healthchecks run a REAL query, never /ping: a memory-starved ClickHouse
           # answers /ping but fails SELECT 1, so /ping hides the Code 241 wedge.
+          # `httpGet: null` is REQUIRED — strategic merge keeps the existing httpGet
+          # handler otherwise, and a probe with two handlers is rejected by the API
+          # server ("may not specify more than 1 handler type").
           startupProbe:
             exec:
               command: ["clickhouse-client", "--query", "SELECT 1"]
+            httpGet: null
             initialDelaySeconds: 10
             periodSeconds: 10
             failureThreshold: 30
@@ -68,6 +72,7 @@ spec:
           livenessProbe:
             exec:
               command: ["clickhouse-client", "--query", "SELECT 1"]
+            httpGet: null
             initialDelaySeconds: 30
             periodSeconds: 30
             failureThreshold: 3
@@ -75,6 +80,7 @@ spec:
           readinessProbe:
             exec:
               command: ["clickhouse-client", "--query", "SELECT 1"]
+            httpGet: null
             initialDelaySeconds: 10
             periodSeconds: 10
             failureThreshold: 3
