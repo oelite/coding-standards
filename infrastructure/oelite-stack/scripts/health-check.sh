@@ -47,6 +47,39 @@ check "RedisInsight UI (5540)" "curl -sf http://localhost:5540 >/dev/null 2>&1" 
 check "ClickHouse (8123)" \
   "docker exec oelite-clickhouse clickhouse-client --user '${CLICKHOUSE_ADMIN_USER:-oelite}' --password '${CLICKHOUSE_ADMIN_PASSWORD}' -q 'SELECT 1' >/dev/null 2>&1"
 
+# ClickHouse HARD RULE compliance (owner-declared 2026-11-14): minimum 4 GiB RAM and
+# the memory-bounding config MUST be present. A 2 GiB (or smaller) limit is a defect —
+# auto-sized caches exhaust the budget and SELECT 1 starts returning Code 241.
+# Citation: oelite/uranus/origin-auth#1859 notes 102543/102600; this repo #146.
+# K8s equivalent (UAT/Production):
+#   kubectl -n default get statefulset clickhouse -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}'
+check_clickhouse_memory() {
+  local limit_bytes required_bytes
+  required_bytes=$((4 * 1024 * 1024 * 1024))
+  limit_bytes="$(docker inspect oelite-clickhouse --format '{{.HostConfig.Memory}}' 2>/dev/null || echo 0)"
+
+  if [ -z "$limit_bytes" ] || [ "$limit_bytes" = "0" ]; then
+    fail "ClickHouse memory HARD RULE: container has NO memory limit set (needs >= 4 GiB)"
+    return 1
+  fi
+  if [ "$limit_bytes" -lt "$required_bytes" ]; then
+    fail "ClickHouse memory HARD RULE: limit is $((limit_bytes / 1024 / 1024)) MiB, must be >= 4096 MiB (defect per #1859)"
+    return 1
+  fi
+
+  if ! docker exec oelite-clickhouse test -f /etc/clickhouse-server/config.d/99-oelite-memory.xml >/dev/null 2>&1; then
+    fail "ClickHouse memory HARD RULE: config.d/99-oelite-memory.xml NOT mounted (bounding config is mandatory)"
+    return 1
+  fi
+  if ! docker exec oelite-clickhouse test -f /etc/clickhouse-server/users.d/99-oelite-limits.xml >/dev/null 2>&1; then
+    fail "ClickHouse memory HARD RULE: users.d/99-oelite-limits.xml NOT mounted (per-query bound is mandatory)"
+    return 1
+  fi
+
+  ok "ClickHouse memory HARD RULE: limit $((limit_bytes / 1024 / 1024)) MiB (>= 4096 MiB) + bounding config mounted"
+}
+check_clickhouse_memory || true
+
 # Kafka — list topics (no auth)
 check "Kafka (9092)" "docker exec oelite-kafka kafka-topics --bootstrap-server localhost:9092 --list >/dev/null 2>&1"
 

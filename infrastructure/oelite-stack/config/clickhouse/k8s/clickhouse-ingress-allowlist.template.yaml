@@ -1,0 +1,56 @@
+# Canonical ClickHouse K8s ingress lockdown — replaces the anonymous public exposure
+# of `clickhouse-ingress` (host clickhouse.<cluster-domain>, port 8123) with an
+# IP allowlist.
+#
+# Problem (origin-auth #1859 note 102543): the public ingress exposes ClickHouse HTTP
+# :8123 to the internet with no allowlist; the server log shows a constant stream of
+# external `default`-user auth failures (Code 194) hitting the public endpoint.
+#
+# HARD RULE / policy (owner-declared 2026-11-14, origin-auth #1859 notes 102543/102600;
+# standard hardening: oelite/coding-standards#146):
+#   * ClickHouse HTTP/TCP must NOT be anonymously reachable from the public internet.
+#   * Public access is allowlist-only (nginx.ingress.kubernetes.io/whitelist-source-range).
+#   * Cluster-internal consumers reach ClickHouse via the in-cluster Service
+#     (`clickhouse.default.svc.cluster.local:8123/9000`) and are unaffected.
+#
+# PREREQUISITE: operator-local allowlist file `clusters/<ENV>/allowlist.ips`
+# (one CIDR per line). NEVER commit real IPs to this repo. Build the annotation:
+#
+#   ALLOWLIST=$(paste -sd, clusters/UAT/allowlist.ips)
+#   kubectl -n default patch ingress clickhouse-ingress --type=merge -p \
+#     "{\"metadata\":{\"annotations\":{\"nginx.ingress.kubernetes.io/whitelist-source-range\":\"$ALLOWLIST\"}}}"
+#
+# This file is a TEMPLATE: placeholders below are safe to commit; real values are not.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: clickhouse-ingress
+  namespace: default
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    kubernetes.io/tls-acme: "true"
+    nginx.ingress.kubernetes.io/backend-protocol: HTTP
+    # HARD RULE: allowlist-only public access. Replace with the operator-local
+    # allowlist (clusters/<ENV>/allowlist.ips). Keep this annotation even if the
+    # ingress is later removed entirely — absence of exposure is also compliant.
+    nginx.ingress.kubernetes.io/whitelist-source-range: "OPERATOR_ALLOWLIST_CIDRS"
+    # Fail closed: deny everything not on the allowlist.
+    nginx.ingress.kubernetes.io/whitelist-source-range-behavior: "deny"
+    nginx.ingress.kubernetes.io/enable-modsecurity: "false"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: OPERATOR_CLICKHOUSE_HOST
+      http:
+        paths:
+          - backend:
+              service:
+                name: clickhouse
+                port:
+                  number: 8123
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - OPERATOR_CLICKHOUSE_HOST
+      secretName: OPERATOR_CLICKHOUSE_HOST-tls

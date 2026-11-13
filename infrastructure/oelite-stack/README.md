@@ -349,6 +349,34 @@ key to `.env.example` (committed) with an empty value.
 > health check runs `SELECT 1`, so a memory-starved ClickHouse fails `./oelite-stack.sh
 > health` instead of reporting green.
 
+> **⚠️ ClickHouse HARD RULE — MINIMUM 4 GiB RAM (owner-declared 2026-11-14)**
+>
+> Applies to EVERY ClickHouse instance: the shared dev stack, **UAT**, and **Production**.
+>
+> 1. **Memory limit ≥ 4 GiB, always.** The compose `mem_limit` (overridable upward via
+>    `CLICKHOUSE_MEM_LIMIT`, never downward) and the K8s StatefulSet
+>    `resources.limits.memory` MUST be ≥ `4Gi`. A 2 GiB (or smaller) limit is a **defect**,
+>    not a tuning choice: with the caches auto-sizing to the memory budget, even `SELECT 1`
+>    returns Code 241 (`MEMORY_LIMIT_EXCEEDED`), the liveness probe degrades, and the pod
+>    enters a restart loop that takes every ClickHouse-dependent service down with it.
+> 2. **Memory-bounding config is MANDATORY, not opt-in.** Both
+>    `config/clickhouse/config.d/99-oelite-memory.xml` (server ceiling + explicit cache
+>    bounds) and `config/clickhouse/users.d/99-oelite-limits.xml` (per-query bound) must be
+>    mounted unconditionally — never behind a compose profile or an optional flag. The
+>    server cap must stay strictly below the container limit (≥ ~0.5 GiB kernel margin) so
+>    an oversized query hits the recoverable soft 241 before the cgroup OOM-killer fires.
+> 3. **Healthchecks run a real query (`SELECT 1`), never `/ping`.** A memory-starved
+>    ClickHouse still answers `/ping` — the probe would hide the wedge instead of failing.
+>    Local stack: `docker-compose.shared.yml` healthcheck + `scripts/health-check.sh`.
+>    K8s: `config/clickhouse/k8s/clickhouse-hardening-patch.yaml` (canonical strategic-merge
+>    patch for the UAT/Production `clickhouse` StatefulSet).
+> 4. **No anonymous public ingress.** ClickHouse HTTP/TCP must not be reachable from the
+>    public internet without an IP allowlist; cluster consumers use the in-cluster Service.
+>    See `config/clickhouse/k8s/clickhouse-ingress-allowlist.template.yaml`.
+>
+> Citation: oelite/uranus/origin-auth#1859 (diagnosis note 102543, authorization
+> note 102600), #1843. Standard hardening tracked by oelite/coding-standards#146.
+
 Tested on: 23 GB RAM, 8+ core machines. On 8 GB machines: use `--no-ui` flag to skip debug UIs.
 
 ## Commands
@@ -407,6 +435,49 @@ infrastructure/oelite-stack/
     └── Production/
         ├── kubeconfig/
         └── cluster-config/
+```
+
+### ClickHouse hardening on UAT / Production (MANDATORY)
+
+Both clusters run a single-node `clickhouse` StatefulSet in the `default` namespace. Its
+memory limit and bounding config are governed by the **4 GiB hard rule** above. Canonical,
+repo-managed artefacts:
+
+| Artefact | Purpose |
+|---|---|
+| `config/clickhouse/config.d/99-oelite-memory.xml` | Server ceiling + explicit cache bounds (source of the `clickhouse-memory-config` ConfigMap) |
+| `config/clickhouse/users.d/99-oelite-limits.xml` | Per-query bound (source of the `clickhouse-limits-config` ConfigMap) |
+| `config/clickhouse/k8s/clickhouse-hardening-patch.yaml` | Strategic-merge patch: `limits.memory: 4Gi`, mounts, `MALLOC_CONF`, `SELECT 1` probes |
+| `config/clickhouse/k8s/clickhouse-ingress-allowlist.template.yaml` | Ingress lockdown: allowlist-only public access |
+
+Apply (one replica at a time — single-node StatefulSet, so a rolling update never takes the
+cluster down; PVC is untouched, no data loss):
+
+```bash
+cd infrastructure/oelite-stack
+ENV=UAT   # or Production
+
+# 1. ConfigMaps from the canonical files (never hand-edit the XML on the cluster)
+./oelite-stack.sh cluster "$ENV" kubectl -n default create configmap clickhouse-memory-config \
+  --from-file=99-oelite-memory.xml=config/clickhouse/config.d/99-oelite-memory.xml \
+  --dry-run=client -o yaml | ./oelite-stack.sh cluster "$ENV" kubectl apply -f -
+
+# 2. Patch the StatefulSet (limit 4Gi + bounding-config mounts + SELECT 1 probes)
+./oelite-stack.sh cluster "$ENV" kubectl -n default patch statefulset clickhouse \
+  --type=strategic --patch-file config/clickhouse/k8s/clickhouse-hardening-patch.yaml
+
+# 3. Roll and wait for Ready
+./oelite-stack.sh cluster "$ENV" kubectl -n default rollout status statefulset/clickhouse --timeout=5m
+```
+
+Verify (must show `4Gi` and 0 restarts):
+
+```bash
+./oelite-stack.sh cluster "$ENV" kubectl -n default get statefulset clickhouse \
+  -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}{"\n"}'
+./oelite-stack.sh cluster "$ENV" kubectl -n default get pod clickhouse-0 \
+  -o jsonpath='{.status.containerStatuses[0].restartCount}{" ready="}{.status.containerStatuses[0].ready}{"\n"}'
+./oelite-stack.sh cluster "$ENV" kubectl -n default exec clickhouse-0 -- clickhouse-client --query 'SELECT 1'
 ```
 
 ### oelite-stack.sh cluster helpers

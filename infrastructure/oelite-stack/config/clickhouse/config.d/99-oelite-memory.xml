@@ -25,6 +25,30 @@
     jemalloc page-return tuning lives in docker-compose.shared.yml as MALLOC_CONF:
     the <jemalloc> config block here was empirically ignored by 26.5 (decay had no
     effect; system.jemalloc_config table does not exist in this build).
+
+    ─────────────────────────────────────────────────────────────────────────────
+    HARD RULE — ClickHouse MINIMUM 4 GiB RAM per instance (owner-declared 2026-11-14)
+
+    * The container/cluster memory limit (`mem_limit` in docker-compose.shared.yml,
+      `resources.limits.memory` >= 4Gi on UAT/Production K8s) MUST be >= 4 GiB.
+      A 2 GiB (or smaller) limit is a DEFECT, not a tuning choice: with the caches
+      auto-sizing to the memory budget, even `SELECT 1` returns Code 241
+      (MEMORY_LIMIT_EXCEEDED), the liveness probe degrades, and the pod enters a
+      restart loop that takes every ClickHouse-dependent service down with it.
+    * This file is MANDATORY, not opt-in: it MUST be mounted on EVERY ClickHouse
+      instance (shared dev stack, UAT, Production). It is not profile-gated and must
+      never be moved behind an optional flag. Mount path:
+      /etc/clickhouse-server/config.d/99-oelite-memory.xml.
+      K8s form: infrastructure/oelite-stack/config/clickhouse/k8s/clickhouse-hardening.yaml
+    * The server soft cap below (`max_server_memory_usage`) MUST stay STRICTLY BELOW
+      the container limit, with >= ~0.5 GiB kernel margin, so an oversized query
+      hits the recoverable soft 241 before the cgroup OOM-killer fires.
+    * Healthcheck/liveness MUST run a real query (`SELECT 1`), never `/ping`.
+
+    Authorization: human owner, 2026-11-14 — oelite/uranus/origin-auth#1859
+    (diagnosis note 102543, authorization note 102600). Standard hardening tracked by
+    oelite/coding-standards#146. Applied to UAT + Production under that authorization.
+    ─────────────────────────────────────────────────────────────────────────────
   -->
   <max_server_memory_usage>3221225472</max_server_memory_usage>
 
