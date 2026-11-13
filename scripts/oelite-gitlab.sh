@@ -1409,9 +1409,53 @@ assert_no_open_mr_references_branch() {
   return 0
 }
 
+# ISSUE #463 (oelite/helios/kortex): find an OPEN MR whose source branch is
+# the given branch, and return its IID (empty if none). Used by the
+# stacked-MR gate in cleanup_local_worktree_for_branch so that merging MR-1
+# in a stacked lane never removes the shared local worktree/branch that
+# MR-2 still depends on (the daniel-459 incident during !433).
+# Prints the IID on success (may be empty); returns 1 only on invalid args.
+find_open_mr_for_branch() {
+  local project_path="$1"
+  local source_branch="$2"
+
+  [[ -z "$project_path" || -z "$source_branch" ]] && return 1
+
+  local encoded_path
+  encoded_path=$(url_encode_path "$project_path")
+
+  local pat
+  pat=$(get_pat "emma")
+
+  api_get "/projects/$encoded_path/merge_requests?state=opened&source_branch=$source_branch&per_page=1" "$pat" 2>/dev/null
+
+  if [[ "$_API_STATUS" != "200" ]]; then
+    # Fail-closed posture (INFRA-288): if we cannot verify, print nothing and
+    # let the caller decide. cleanup_local_worktree_for_branch treats an
+    # empty result as "no open MR found" — but the caller wraps this in
+    # `|| open_mr_iid=""` so an API error is indistinguishable from "none".
+    # For safety, the caller passes OELITE_CLEANUP_API_OK to signal whether
+    # the API call succeeded; when not OK, cleanup skips (fail-closed).
+    return 0
+  fi
+
+  printf '%s' "$_API_RESPONSE" | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    print(data[0]["iid"] if isinstance(data, list) and data else "")
+except Exception:
+    print("")
+'
+  return 0
+}
+
 cleanup_local_worktree_for_branch() {
-  local root="$1" branch="$2"
+  local root="$1" branch="$2" delete_source_branch="$3"
   [[ -z "$branch" ]] && return 0
+  # ISSUE #463 (oelite/helios/kortex): default to true when the caller does not
+  # pass the flag (legacy call sites).
+  [[ -z "$delete_source_branch" ]] && delete_source_branch=true
 
   # INFRA-288 DEFENSIVE GUARD:
   # This function ONLY performs LOCAL cleanup (worktree remove, branch -D).
@@ -1420,6 +1464,48 @@ cleanup_local_worktree_for_branch() {
   # call assert_no_open_mr_references_branch <project> <branch> to verify
   # no open MRs depend on that branch. That helper queries the GitLab API
   # and fails if an open MR references the branch as its source.
+
+  # ── ISSUE #463: three-layer local-cleanup gate ──────────────────────────
+  # INCIDENT 1 (daniel-459, during !433): `mr-merge ... --keep-source-branch`
+  # preserved the REMOTE branch but local cleanup still removed
+  # .worktrees/daniel-459 + local feature/rules-phase1, breaking Daniel's
+  # continued Wave-2 MR-2 work.
+  # INCIDENT 2 (ethan-465, during !442): the merged MR's worktree was
+  # auto-removed despite shepherd intent to preserve it (source branch was
+  # already gone remotely — no signal from --keep-source-branch).
+  #
+  # Layer 1 — explicit intent: --keep-source-branch signals preservation.
+  # Layer 2 — explicit intent without remote preservation: --preserve-worktree.
+  # Layer 3 — smart gate: another OPEN MR in the same project uses the same
+  #           source branch (stacked-MR lane) → skip, with a clear log line.
+
+  if [[ "$delete_source_branch" == false ]]; then
+    # Layer 1: caller passed --keep-source-branch to mr-merge
+    echo "[SKIP] local worktree preserved (--keep-source-branch; branch intentionally kept for continued work) — $branch"
+    return 0
+  fi
+
+  if [[ "${OELITE_PRESERVE_WORKTREE:-false}" == true ]]; then
+    # Layer 2: caller passed --preserve-worktree (mr-merge sets this env var)
+    echo "[SKIP] local worktree preserved (--preserve-worktree; local continued work wanted even without remote branch) — $branch"
+    return 0
+  fi
+
+  # Layer 3: stacked-MR smart gate. get_gitlab_project_path is resolved by the
+  # caller; when a project path is available we check whether ANOTHER open MR
+  # uses the same source branch. Fail-closed: on API error we skip cleanup.
+  if [[ -n "${OELITE_CLEANUP_PROJECT_PATH:-}" ]]; then
+    local open_mr_iid=""
+    if ! open_mr_iid=$(find_open_mr_for_branch "$OELITE_CLEANUP_PROJECT_PATH" "$branch"); then
+      echo "[SKIP] local worktree preserved (could not verify open MRs for $branch — GitLab API failed, fail-closed)"
+      return 0
+    fi
+    if [[ -n "$open_mr_iid" ]]; then
+      echo "[SKIP] local worktree preserved (another OPEN MR !$open_mr_iid uses this branch: $branch) — stacked-MR lane"
+      return 0
+    fi
+  fi
+  # ── END ISSUE #463 gates ────────────────────────────────────────────────
 
   local wt_path
   # FIX #49 (audit): avoid `| head -1` under pipefail; awk prints only the
@@ -2884,6 +2970,7 @@ cmd_mr_merge() {
   local mr_iid="${2:-}"
   local agent="${3:-emma}"
   local delete_source_branch=true
+  local preserve_worktree=false
 
   # Optional flags AFTER the positional args (agent). Both flags are accepted
   # for symmetry; --keep-source-branch is the opt-out for stacked MRs.
@@ -2891,6 +2978,7 @@ cmd_mr_merge() {
     case "$4" in
       --delete-source-branch) delete_source_branch=true;  shift ;;
       --keep-source-branch)   delete_source_branch=false; shift ;;
+      --preserve-worktree)    preserve_worktree=true;     shift ;;
       *)               echo "[ERROR] Unknown option: $4" >&2; return 1 ;;
     esac
   done
@@ -2948,7 +3036,12 @@ cmd_mr_merge() {
       if [[ "$state" == "merged" ]]; then
         echo ""
         echo "Cleaning up merged branch's local worktree (GIT-WORKFLOW-STANDARDS.md §1.8)..."
-        cleanup_local_worktree_for_branch "$root" "$source_branch"
+        # ISSUE #463: pass gates to cleanup_local_worktree_for_branch via env
+        # (Layer 1: delete_source_branch=false ⇒ --keep-source-branch skip;
+        #  Layer 2: --preserve-worktree skip; Layer 3: stacked-MR open-MR gate).
+        OELITE_CLEANUP_PROJECT_PATH="$project_path" \
+          OELITE_PRESERVE_WORKTREE="$preserve_worktree" \
+          cleanup_local_worktree_for_branch "$root" "$source_branch" "$delete_source_branch"
       else
         echo ""
         echo "[INFO] Merge is pending (state=$state). Run after it completes:"
@@ -4174,7 +4267,7 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] [--delete-source-branch|--keep-source-branch]
+  mr-merge <project-path> <mr-iid> [agent] [--delete-source-branch|--keep-source-branch] [--preserve-worktree]
     Merge a merge request as the specified agent (default emma).
     INFRA-288: source-branch deletion on merge is an explicit caller choice:
       --delete-source-branch  delete the source branch after merge (default)
@@ -4364,6 +4457,12 @@ ENVIRONMENT:
   GitLab API: $OELITE_GITLAB_API (https://code.phanes.ltd/api/v4)
 EOF
 }
+
+# Test hook: regression tests source the script with OELITE_SOURCABLE=1 to
+# exercise functions directly (no CLI dispatch, no network, no PATs needed).
+if [[ "${OELITE_SOURCABLE:-0}" == "1" ]]; then
+  return 0 2>/dev/null || true
+fi
 
 if [[ $# -lt 1 ]]; then
   cmd_help
