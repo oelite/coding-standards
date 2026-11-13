@@ -108,6 +108,77 @@ echo "MongoDB cluster status:"
 docker exec oelite-mongos mongosh --quiet --port 27017 --eval 'JSON.stringify({version: db.version(), shards: db.adminCommand({listShards:1}).shards.map(s=>s._id)}, null, 2)' 2>/dev/null || warn "Could not query sharding status"
 
 echo ""
+echo "Credential drift check (.env vs running containers — hashes only):"
+
+# Compares sha256 fingerprints of .env secret values against the values the
+# running containers were actually started with (extracted from container Cmd).
+# NEVER prints secret values — only hashes are printed and compared.
+check_env_drift() {
+  local drift=0
+
+  # Redis: container cmd carries --requirepass <value>
+  local env_val cmd_val env_hash cmd_hash
+  env_val="${REDIS_PASSWORD:-}"
+  cmd_val="$(docker inspect oelite-redis --format '{{join .Config.Cmd " "}}' 2>/dev/null | sed -n 's/.*--requirepass[[:space:]]\+\([^[:space:]]\+\).*/\1/p' || true)"
+  if [ -z "$env_val" ]; then
+    warn "Redis: REDIS_PASSWORD not set in .env — skipping drift check"
+  elif [ -z "$cmd_val" ]; then
+    warn "Redis: cannot verify — requirepass not extractable from oelite-redis container cmd (is the container running?)"
+  else
+    env_hash="$(printf '%s' "$env_val" | shasum -a 256 | awk '{print $1}')"
+    cmd_hash="$(printf '%s' "$cmd_val" | shasum -a 256 | awk '{print $1}')"
+    if [ "$env_hash" != "$cmd_hash" ]; then
+      fail "[DRIFT] Redis: .env REDIS_PASSWORD does not match running container (hashes differ)"
+      echo "        Remediation: re-run oelite-stack.sh up to recreate, or update .env from live source of truth."
+      drift=1
+    else
+      ok "Redis credential fingerprint matches container (sha256)"
+    fi
+  fi
+
+  # RabbitMQ: container cmd/env carries the default pass only at first init.
+  env_val="${RABBITMQ_DEFAULT_PASS:-}"
+  cmd_val="$(docker inspect oelite-rabbitmq --format '{{join .Config.Cmd " "}}' 2>/dev/null | sed -n 's/.*-e[[:space:]]*RABBITMQ_DEFAULT_PASS=\([^[:space:]]\+\).*/\1/p' || true)"
+  if [ -z "$cmd_val" ]; then
+    warn "RabbitMQ: cannot verify — RABBITMQ_DEFAULT_PASS not extractable from oelite-rabbitmq container cmd"
+  elif [ -z "$env_val" ]; then
+    warn "RabbitMQ: RABBITMQ_DEFAULT_PASS not set in .env — skipping drift check"
+  else
+    env_hash="$(printf '%s' "$env_val" | shasum -a 256 | awk '{print $1}')"
+    cmd_hash="$(printf '%s' "$cmd_val" | shasum -a 256 | awk '{print $1}')"
+    if [ "$env_hash" != "$cmd_hash" ]; then
+      fail "[DRIFT] RabbitMQ: .env RABBITMQ_DEFAULT_PASS does not match running container (hashes differ)"
+      echo "        Remediation: re-run oelite-stack.sh up to recreate, or update .env from live source of truth."
+      drift=1
+    else
+      ok "RabbitMQ credential fingerprint matches container (sha256)"
+    fi
+  fi
+
+  # MinIO: Chainguard image takes credentials as cmd args (server ... --address ... MINIO_ROOT_USER MINIO_ROOT_PASSWORD)
+  env_val="${MINIO_ROOT_PASSWORD:-}"
+  cmd_val="$(docker inspect oelite-minio --format '{{join .Config.Cmd " "}}' 2>/dev/null | awk '{print $NF}' || true)"
+  if [ -z "$cmd_val" ] || [ "$cmd_val" = "server" ]; then
+    warn "MinIO: cannot verify — MINIO_ROOT_PASSWORD not extractable from oelite-minio container cmd"
+  elif [ -z "$env_val" ]; then
+    warn "MinIO: MINIO_ROOT_PASSWORD not set in .env — skipping drift check"
+  else
+    env_hash="$(printf '%s' "$env_val" | shasum -a 256 | awk '{print $1}')"
+    cmd_hash="$(printf '%s' "$cmd_val" | shasum -a 256 | awk '{print $1}')"
+    if [ "$env_hash" != "$cmd_hash" ]; then
+      fail "[DRIFT] MinIO: .env MINIO_ROOT_PASSWORD does not match running container (hashes differ)"
+      echo "        Remediation: re-run oelite-stack.sh up to recreate, or update .env from live source of truth."
+      drift=1
+    else
+      ok "MinIO credential fingerprint matches container (sha256)"
+    fi
+  fi
+
+  return "$drift"
+}
+check_env_drift || true
+
+echo ""
 echo "============================================================"
 echo "  Done."
 echo "============================================================"
