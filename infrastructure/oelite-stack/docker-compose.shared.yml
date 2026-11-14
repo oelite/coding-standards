@@ -346,7 +346,10 @@ services:
     hostname: oelite-clickhouse
     ports:
       - "8123:8123"
-    mem_limit: 4096m
+    # HARD RULE (owner-declared 2026-11-14): ClickHouse MINIMUM 4 GiB RAM.
+    # CLICKHOUSE_MEM_LIMIT may raise this, never lower it below 4096m.
+    # oelite/uranus/origin-auth#1859 notes 102543/102600; this repo #146.
+    mem_limit: ${CLICKHOUSE_MEM_LIMIT:-4096m}
     env_file:
       - .env
     environment:
@@ -370,6 +373,11 @@ services:
       - ./scripts/init-clickhouse.sql:/docker-entrypoint-initdb.d/init.sql:ro
       # Deterministic, memory-bounded ClickHouse config (no more 0.9x auto-heuristic).
       # See issue INFRA-1279 / https://code.phanes.ltd/oelite/coding-standards/-/issues/27
+      # ── HARD RULE (owner-declared 2026-11-14): ClickHouse MINIMUM 4 GiB RAM. ──
+      # mem_limit above MUST stay >= 4096m; these two mounts are MANDATORY, not
+      # opt-in, on every ClickHouse instance (dev stack, UAT, Production). A 2 GiB
+      # (or smaller) limit is a defect (Code 241 storms + restart loops); citation:
+      # oelite/uranus/origin-auth#1859 notes 102543/102600, this repo #146.
       - ./config/clickhouse/config.d/99-oelite-memory.xml:/etc/clickhouse-server/config.d/99-oelite-memory.xml:ro
       - ./config/clickhouse/users.d/99-oelite-limits.xml:/etc/clickhouse-server/users.d/99-oelite-limits.xml:ro
     networks:

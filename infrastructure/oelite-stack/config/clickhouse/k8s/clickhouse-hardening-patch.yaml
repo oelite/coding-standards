@@ -1,0 +1,96 @@
+# Canonical ClickHouse K8s hardening — strategic-merge patch for the `clickhouse`
+# StatefulSet (ns default) on UAT and Production.
+#
+# HARD RULE (owner-declared 2026-11-14): ClickHouse MINIMUM 4 GiB RAM per instance.
+# A 2 GiB (or smaller) limit is a DEFECT — auto-sized caches exhaust the budget and
+# even `SELECT 1` returns Code 241 (MEMORY_LIMIT_EXCEEDED), which wedges the liveness
+# probe and restart-loops every ClickHouse-dependent service.
+#
+# Authorization: oelite/uranus/origin-auth#1859 (diagnosis 102543, authorization 102600).
+# Standard hardening: oelite/coding-standards#146.
+#
+# PREREQUISITES — the ConfigMaps must exist (created from the canonical in-repo files,
+# never hand-edited):
+#
+#   kubectl -n default create configmap clickhouse-memory-config \
+#     --from-file=99-oelite-memory.xml=config/clickhouse/config.d/99-oelite-memory.xml \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl -n default create configmap clickhouse-limits-config \
+#     --from-file=99-oelite-limits.xml=config/clickhouse/users.d/99-oelite-limits.xml \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#
+# APPLY (one replica at a time; single-node StatefulSet => rolling update):
+#
+#   kubectl -n default patch statefulset clickhouse --type=strategic --patch-file \
+#     config/clickhouse/k8s/clickhouse-hardening-patch.yaml
+#
+# NOTE: `spec.template.spec.containers` is a strategic-merge list keyed by `name`,
+# so this patch merges into the existing `clickhouse` container without dropping
+# its env/ports/other mounts. `volumes` is keyed by `name` as well. `volumeMounts`
+# inside a container is keyed by `mountPath`.
+spec:
+  template:
+    spec:
+      containers:
+        - name: clickhouse
+          # HARD RULE floor: 4 GiB. Raise if a workload needs it; never lower.
+          resources:
+            requests:
+              cpu: 200m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 4Gi
+          # Mount the canonical, memory-bounding config. These are MANDATORY.
+          volumeMounts:
+            - name: clickhouse-memory-config
+              mountPath: /etc/clickhouse-server/config.d/99-oelite-memory.xml
+              subPath: 99-oelite-memory.xml
+              readOnly: true
+            - name: clickhouse-limits-config
+              mountPath: /etc/clickhouse-server/users.d/99-oelite-limits.xml
+              subPath: 99-oelite-limits.xml
+              readOnly: true
+          env:
+            # jemalloc page-return tuning: 26.5 ignores the <jemalloc> config block,
+            # so decay must arrive as process-start env (oelite-stack issues/28).
+            - name: MALLOC_CONF
+              value: "dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true"
+          # Healthchecks run a REAL query, never /ping: a memory-starved ClickHouse
+          # answers /ping but fails SELECT 1, so /ping hides the Code 241 wedge.
+          # `httpGet: null` is REQUIRED — strategic merge keeps the existing httpGet
+          # handler otherwise, and a probe with two handlers is rejected by the API
+          # server ("may not specify more than 1 handler type").
+          startupProbe:
+            exec:
+              command: ["clickhouse-client", "--query", "SELECT 1"]
+            httpGet: null
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 30
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["clickhouse-client", "--query", "SELECT 1"]
+            httpGet: null
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command: ["clickhouse-client", "--query", "SELECT 1"]
+            httpGet: null
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 5
+      volumes:
+        - name: clickhouse-memory-config
+          configMap:
+            name: clickhouse-memory-config
+            defaultMode: 420
+        - name: clickhouse-limits-config
+          configMap:
+            name: clickhouse-limits-config
+            defaultMode: 420

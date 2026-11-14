@@ -1,5 +1,19 @@
 <?xml version="1.0"?>
 <clickhouse>
+  <!--
+    Per-query memory bound for the `default` profile — MANDATORY, not opt-in.
+
+    HARD RULE (owner-declared 2026-11-14): ClickHouse MINIMUM 4 GiB RAM per instance.
+    `max_memory_usage` MUST always be strictly below the server cap in
+    config.d/99-oelite-memory.xml, which is itself strictly below the container
+    limit (>= 4 GiB). A per-query bound above the container limit turns a
+    recoverable soft 241 (MEMORY_LIMIT_EXCEEDED) into a cgroup OOM-kill.
+
+    Mount path: /etc/clickhouse-server/users.d/99-oelite-limits.xml.
+    K8s form: config/clickhouse/k8s/clickhouse-hardening-patch.yaml.
+    Authorization: oelite/uranus/origin-auth#1859 (notes 102543, 102600);
+    standard hardening tracked by oelite/coding-standards#146.
+  -->
   <profiles>
     <default>
       <max_memory_usage>1073741824</max_memory_usage>
