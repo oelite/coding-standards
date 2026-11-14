@@ -18,10 +18,33 @@ ok()   { printf "  ${GREEN}[OK]${NC}  %s\n" "$1"; }
 fail() { printf "  ${RED}[FAIL]${NC} %s\n" "$1"; }
 warn() { printf "  ${YEL}[WARN]${NC} %s\n" "$1"; }
 
+# Hard-rule violations that MUST fail this script (Grace review on MR !160, #146).
+# Only owner-declared HARD RULES gate the exit code; ordinary [FAIL] checks stay
+# advisory (exit 0) for backward compatibility with existing callers/CI.
+HARD_RULE_VIOLATIONS=0
+hard_fail() { HARD_RULE_VIOLATIONS=$((HARD_RULE_VIOLATIONS + 1)); fail "$1"; }
+
 check() {
   local name="$1"; local cmd="$2"
-  if eval "$cmd" >/dev/null 2>&1; then ok "$name"; else fail "$name"; return 1; fi
+  # `|| true` keeps an ordinary operational failure from aborting the whole script
+  # under `set -e` — all later checks (including the fail-closed HARD RULE gate) must
+  # still run. Ordinary [FAIL]s remain advisory; only HARD RULE violations exit non-zero.
+  if eval "$cmd" >/dev/null 2>&1; then ok "$name"; else fail "$name"; return 0; fi
 }
+
+# Fail-closed enforcement (Grace review on MR !160, #146). An EXIT trap is used so a
+# HARD RULE violation fails the script non-zero even if an unrelated operational check
+# aborts the run early under `set -e`. Ordinary [FAIL]s never change the exit code.
+finalize() {
+  local rc=$?
+  if [ "$HARD_RULE_VIOLATIONS" -gt 0 ]; then
+    echo ""
+    echo "  ${RED}HARD RULE VIOLATION(S): ${HARD_RULE_VIOLATIONS} — exiting non-zero.${NC}"
+    exit 1
+  fi
+  exit "$rc"
+}
+trap finalize EXIT
 
 echo "============================================================"
 echo "  OElite shared infrastructure health check"
@@ -44,35 +67,47 @@ check "RedisInsight UI (5540)" "curl -sf http://localhost:5540 >/dev/null 2>&1" 
 
 # ClickHouse — run an actual query (SELECT 1) so a memory-starved server
 # (Code 241 MEMORY_LIMIT_EXCEEDED) fails this check, unlike the old unauth /ping.
+# Missing credentials must not abort the script (set -u): they only fail this check.
 check "ClickHouse (8123)" \
-  "docker exec oelite-clickhouse clickhouse-client --user '${CLICKHOUSE_ADMIN_USER:-oelite}' --password '${CLICKHOUSE_ADMIN_PASSWORD}' -q 'SELECT 1' >/dev/null 2>&1"
+  "docker exec oelite-clickhouse clickhouse-client --user '${CLICKHOUSE_ADMIN_USER:-oelite}' --password '${CLICKHOUSE_ADMIN_PASSWORD:-}' -q 'SELECT 1' >/dev/null 2>&1"
 
 # ClickHouse HARD RULE compliance (owner-declared 2026-11-14): minimum 4 GiB RAM and
 # the memory-bounding config MUST be present. A 2 GiB (or smaller) limit is a defect —
 # auto-sized caches exhaust the budget and SELECT 1 starts returning Code 241.
 # Citation: oelite/uranus/origin-auth#1859 notes 102543/102600; this repo #146.
+# Grace review (MR !160): this gate is FAIL-CLOSED — a violation exits the script
+# non-zero; ordinary operational checks remain advisory.
 # K8s equivalent (UAT/Production):
 #   kubectl -n default get statefulset clickhouse -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}'
 check_clickhouse_memory() {
   local limit_bytes required_bytes
+  local container="${OELITE_CLICKHOUSE_CONTAINER:-oelite-clickhouse}"
   required_bytes=$((4 * 1024 * 1024 * 1024))
-  limit_bytes="$(docker inspect oelite-clickhouse --format '{{.HostConfig.Memory}}' 2>/dev/null || echo 0)"
+
+  # Test hook (non-mutating): OELITE_CLICKHOUSE_MEMORY_LIMIT_OVERRIDE_BYTES lets an
+  # operator/caller dry-run the gate against a synthetic limit without touching the
+  # live container/cluster. Unset in normal operation.
+  if [ -n "${OELITE_CLICKHOUSE_MEMORY_LIMIT_OVERRIDE_BYTES:-}" ]; then
+    limit_bytes="$OELITE_CLICKHOUSE_MEMORY_LIMIT_OVERRIDE_BYTES"
+  else
+    limit_bytes="$(docker inspect "$container" --format '{{.HostConfig.Memory}}' 2>/dev/null || echo 0)"
+  fi
 
   if [ -z "$limit_bytes" ] || [ "$limit_bytes" = "0" ]; then
-    fail "ClickHouse memory HARD RULE: container has NO memory limit set (needs >= 4 GiB)"
+    hard_fail "ClickHouse memory HARD RULE: container has NO memory limit set (needs >= 4 GiB)"
     return 1
   fi
   if [ "$limit_bytes" -lt "$required_bytes" ]; then
-    fail "ClickHouse memory HARD RULE: limit is $((limit_bytes / 1024 / 1024)) MiB, must be >= 4096 MiB (defect per #1859)"
+    hard_fail "ClickHouse memory HARD RULE: limit is $((limit_bytes / 1024 / 1024)) MiB, must be >= 4096 MiB (defect per #1859)"
     return 1
   fi
 
-  if ! docker exec oelite-clickhouse test -f /etc/clickhouse-server/config.d/99-oelite-memory.xml >/dev/null 2>&1; then
-    fail "ClickHouse memory HARD RULE: config.d/99-oelite-memory.xml NOT mounted (bounding config is mandatory)"
+  if ! docker exec "$container" test -f /etc/clickhouse-server/config.d/99-oelite-memory.xml >/dev/null 2>&1; then
+    hard_fail "ClickHouse memory HARD RULE: config.d/99-oelite-memory.xml NOT mounted (bounding config is mandatory)"
     return 1
   fi
-  if ! docker exec oelite-clickhouse test -f /etc/clickhouse-server/users.d/99-oelite-limits.xml >/dev/null 2>&1; then
-    fail "ClickHouse memory HARD RULE: users.d/99-oelite-limits.xml NOT mounted (per-query bound is mandatory)"
+  if ! docker exec "$container" test -f /etc/clickhouse-server/users.d/99-oelite-limits.xml >/dev/null 2>&1; then
+    hard_fail "ClickHouse memory HARD RULE: users.d/99-oelite-limits.xml NOT mounted (per-query bound is mandatory)"
     return 1
   fi
 
@@ -127,7 +162,7 @@ case "$os_status" in
 esac
 
 # OpenSearch Dashboards UI (optional)
-check "OpenSearch Dashboards UI (5601)" "curl -sf -u 'admin:${OPENSEARCH_PASSWORD}' http://localhost:5601/api/status >/dev/null 2>&1" || true
+check "OpenSearch Dashboards UI (5601)" "curl -sf -u 'admin:${OPENSEARCH_PASSWORD:-}' http://localhost:5601/api/status >/dev/null 2>&1" || true
 
 # Mailpit — REST API on 8025 (SMTP on 1025)
 check "Mailpit API (8025)" "curl -sf 'http://localhost:8025/api/v1/messages?limit=1' >/dev/null 2>&1"
@@ -215,3 +250,6 @@ echo ""
 echo "============================================================"
 echo "  Done."
 echo "============================================================"
+
+# Final exit is governed by the EXIT trap above: HARD RULE violations → exit 1;
+# otherwise the run's own status (ordinary [FAIL]s stay advisory, backward compat).

@@ -39,7 +39,7 @@
       instance (shared dev stack, UAT, Production). It is not profile-gated and must
       never be moved behind an optional flag. Mount path:
       /etc/clickhouse-server/config.d/99-oelite-memory.xml.
-      K8s form: infrastructure/oelite-stack/config/clickhouse/k8s/clickhouse-hardening.yaml
+      K8s form: infrastructure/oelite-stack/config/clickhouse/k8s/clickhouse-hardening-patch.yaml
     * The server soft cap below (`max_server_memory_usage`) MUST stay STRICTLY BELOW
       the container limit, with >= ~0.5 GiB kernel margin, so an oversized query
       hits the recoverable soft 241 before the cgroup OOM-killer fires.
