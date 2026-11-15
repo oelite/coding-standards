@@ -1,10 +1,10 @@
 # M2M Sandbox/Live Two-Mode Account Model — Definitive Product Specification
 
 > **Repository**: coding-standards
-> **Last Updated**: 2026-11-11
+> **Last Updated**: 2026-11-15
 > **Maintained by**: Isabella (Business Analyst) — authored by Emma (Product & Delivery Coordination) per stakeholder directive
-> **Status**: Draft (pending Marcus + Ethan review concurrence; gates finalization)
-> **Version**: 1.0.0-draft
+> **Status**: Ratified/Final — Marcus concurrence (note 105156) + Ethan concurrence (note 105160) + Maya §11 PASS (note 105155) all recorded on oelite/helios/kortex #388. **This finalization does NOT unblock implementation** — implementation remains gated on the verified provider lane (origin-auth #1693/#1833) per Marcus ruling 103093.
+> **Version**: 1.0.0
 
 ---
 
@@ -31,9 +31,9 @@ It implements the stakeholder directive (2026-11-11, verbatim intent):
 8. [Quota and ceiling semantics per mode](#8-quota-and-ceiling-semantics)
 9. [Protocol artifacts](#9-protocol-artifacts)
 10. [Ratified security conditions carried verbatim](#10-ratified-security-conditions)
-11. [New security surfaces flagged for Maya supplementary glance](#11-new-security-surfaces)
+11. [New security surfaces (Maya supplementary glance — PASSED)](#11-new-security-surfaces)
 12. [Testing and conformance additions](#12-testing-and-conformance)
-13. [Open review questions (Marcus + Ethan)](#13-open-review-questions)
+13. [Review questions (RESOLVED — Marcus + Ethan concurrence recorded)](#13-open-review-questions)
 14. [Related documentation](#14-related-documentation)
 
 ---
@@ -312,14 +312,16 @@ Marcus ruling 95677 carries verbatim: inverted trust order (immediate sandbox is
 
 ---
 
-## 11. New security surfaces flagged for Maya supplementary glance
+## 11. New security surfaces (Maya supplementary glance — PASSED)
 
-Maya's adjudication (95710) is NOT reopened. These surfaces are NEW relative to her ruling and require a supplementary glance before finalization:
+**RESOLVED (2026-11-15)**: Maya's supplementary glance PASSED all four surfaces as **ADEQUATE** with confirmed mitigations — note 105155 on oelite/helios/kortex #388. Ruling 95710 is NOT reopened and remains unchanged (no weakening trigger met: no sandbox ceiling rise, no TTL lengthening beyond 30d, challenge not disabled).
 
-1. **Portal activation ceremony** (§4): the first human-authentication path bound to a machine-provisioned account. Questions: enrollment-secret-as-portal-factor sufficiency; activation-token design (§9.3); brute-force posture on the secret entry point; session handling for the ceremony.
-2. **Enrollment-secret replacement flow** (§4.3 rationale): email-bound reissuance of a capability-unlocking secret — abuse window if the contact mailbox is compromised. Proposed mitigations: re-verification of PoW/challenge posture, velocity caps on replacement, revocation of outstanding secret on replacement, audit + human attribution.
-3. **Deep-link activation token** (§9.3): signed single-use URL token — replay/forwarding risk; mitigations: ≤10 min TTL, single-use, enrollment-bound, no secret material.
-4. **`ENROLLMENT_SECRET_INVALID` generic error**: confirm no enumeration oracle across invalid/expired/revoked states.
+1. **Portal activation ceremony** (§4): **ADEQUATE** (note 105155). Two-factor floor sufficient; brute-force posture confirmed (32-byte RNG, Argon2id, constant-time, never logged, fail-closed rate limiting); session handling confirmed (≤15 min single-use magic link, ceilings never relax mid-ceremony, atomic unlock at completion).
+2. **Enrollment-secret replacement flow** (§4 rationale): **ADEQUATE** (note 105155). Mitigations confirmed: PoW/challenge re-verification, velocity caps on replacement, revocation of outstanding secret on replacement, show-once re-delivery only to the verified enrolled contact email, full audit + human attribution (GR9). Residual risk (compromised mailbox can request replacement) is inherent and bounded — a stolen replacement secret alone cannot reach Live (Factor 1 + Factor 2 still required); machine client credentials independent.
+3. **Deep-link activation token** (§9.3): **ADEQUATE** (note 105155). Signed, single-use, ≤10 min TTL, enrollmentId-bound, no secret material; replay/forwarding bounded. Doc 20 §5.1's rotating activation-token signing keys with fail-closed stale-token rejection included in implementation and the §12 "Ceremony auth" suite.
+4. **`ENROLLMENT_SECRET_INVALID` generic error** (§9.5): **ADEQUATE** (note 105155). Generic constant-response across unknown/expired/replaced/incorrect states — no enumeration oracle; combined with §4 rate-limit posture, guessing not viable.
+
+**Implementer requirement (Maya, note 105155 — normative)**: all four surfaces land in the §12 conformance suites (Ceremony auth row) and the doc 20 §9 adoption checklist before Maya sign-off on the adopting platform's MR (Origin Auth #1833 first, Kortex fourth per doc 20 §10.2 rollout ordering).
 
 ---
 
@@ -335,22 +337,26 @@ Extends doc 19 §14 — every M2M product implementing this spec adds:
 | Transition security | mode flip requires ceremony completion — no API/delegation/config path bypasses it (GR8); revert is provider-initiated only |
 | Timer integration | ratified TTL/quarantine/velocity controls fire per §10; email-verification item completion resets timer; disposable-domain 48h path |
 | Webhooks/events | `m2m.account.mode_changed` envelope, signature, replay detection; statusUrl state machine conformance |
-| Ceremony auth | enrollment secret verification (constant-time, Argon2id, never logged); activation token single-use/expiry; replacement flow revokes outstanding secret |
+| Ceremony auth | enrollment secret verification (constant-time, Argon2id, never logged); activation token single-use/expiry; **activation-token signing-key rotation with fail-closed stale-token rejection (doc 20 §5.1 — Maya note 105155)**; replacement flow revokes outstanding secret; **replacement secret delivered ONLY to the verified enrolled contact email — never to an address supplied in-request (Maya note 105155)**; **`ENROLLMENT_SECRET_INVALID` identical response shape, timing, and HTTP status across all failure states (unknown/expired/replaced/incorrect) — no distinguishing detail in `details` or correlation handling (Maya note 105155)**. All four §11 surfaces MUST appear in this suite AND the doc 20 §9 adoption checklist before Maya sign-off on the adopting platform's MR. |
 
 ---
 
-## 13. Open review questions (Marcus + Ethan — concurrence gates finalization)
+## 13. Review questions (RESOLVED — Marcus + Ethan concurrence recorded on kortex #388)
 
-**Marcus (architecture):**
-1. Does the two-mode model disturb the ratified XIP-1 pair lane (note 95677 §6: UAT #1119 unaffected)? — Spec position: NO; XIP-1 first-party pairs bypass open enrollment entirely and are unaffected; Sandbox/Live governs the third-party open lane only.
-2. Does it disturb the #1831 trusted grant lane? — Spec position: NO; #1831 remains the verified-partner grant lane; a trusted-lane account MAY be born Live (verified partners skip open enrollment) — flagged for your confirmation as it's a NEW statement not in prior rulings.
-3. Does mode as a separate lifecycle dimension (§2.1) conflict with doc 19 §9.2's separate-dimensions mandate? — Spec position: it IS that mandate applied; confirm.
-4. AC-1 boundary (origin-auth #1833): does the spec's §6.4 (failed activation never revokes) alter any #1833/#973/#210 AC? — Spec position: it refines the action_required semantics; no AC inversion.
+**All questions RESOLVED 2026-11-15.** Marcus concurrence note 105156; Ethan concurrence note 105160. Spec finalization only — implementation remains gated on the verified provider lane (origin-auth #1693/#1833) per ruling 103093; nothing here unblocks implementation.
 
-**Ethan (infrastructure/ops):**
-1. Portal-activation ceremony: auth ceremony hosting (portal + M2M same services, doc 19 §8.1), activation-token signing/rotation, enrollment-secret entry-point rate limiting — deployment/ops requirements?
-2. Audit: ceremony event volume and retention (`m2m.account.*` family) — monitoring dashboards/alerts per §10.3?
-3. Per-provider checklist config storage: `M2m:Activation:Checklist` in `BaseAppConfig` configs-only pattern (doc 19 §8.3) vs versioned config documents — recommendation and fail-closed startup validation semantics?
+**Marcus (architecture) — CONCUR, note 105156:**
+1. **RESOLVED (105156)**: two-mode model does NOT disturb the ratified XIP-1 pair lane (note 95677 §6, UAT #1119 unaffected). XIP-1 first-party pairs bypass open enrollment entirely (operator-minted Provisioning Token, doc 19 §1.3 Scenario A); Sandbox/Live governs the third-party open lane only. Consistent with ruling 103093 Ruling 1.
+2. **RESOLVED (105156)**: #1831 trusted grant lane NOT disturbed — ACs untouched. The NEW statement is CONFIRMED: a trusted-lane account MAY be born Live (verified partners skip open enrollment). Additive only.
+3. **RESOLVED (105156)**: mode as a separate lifecycle dimension (§2.1) is doc 19 §9.2's mandate APPLIED — account mode composes orthogonally with provisioning, compliance, machine-client, and credential dimensions; never one status field. No conflict.
+4. **RESOLVED (105156)**: no AC inversion on #1833/#973/#210. #1833 AC-1 (unverified enrollment → client registration rejected, no credential) is unchanged; §6.4 refines action_required semantics and aligns with #1833's unverified-account expiry (tombstone + revoke-never-delete).
+
+Marcus also verified §10 ratified conditions VERBATIM against rulings 95677/95710 — nothing weakened.
+
+**Ethan (infrastructure/ops) — CONCUR, note 105160:**
+1. **RESOLVED (105160)**: ceremony hosting per doc 19 §8.1 — admin portal and M2M API invoke the same application services inside the existing product deployment (Origin Auth dashboard, Apex dashboard, etc.); no separate host, no new cluster, no per-ceremony infra. Activation-token signing: K8s secret with rotation + key versioning + fail-closed rejection of tokens signed with superseded keys. Secret entry-point rate limiting enforced at the product layer (plus Kortex edge for Kortex-hosted portals), fail-closed 429.
+2. **RESOLVED (105160)**: audit via existing append-only store (doc 19 §10.1), tamper-evident, no secrets in logs. Ops: per-event-type counters via product /metrics endpoint, Prometheus scrape through existing Kortex prometheus/ stack; alerts on activation-failure-rate spikes, ceremony latency SLO, rate-limit triggers, anomalous mode_change volume; retention follows the shared stack (ClickHouse via IRestme) — no per-repo retention store; ceremony funnel + mode-transition dashboards on existing Prometheus/Grafana. Product must surface the ceremony metrics.
+3. **RESOLVED (105160, now NORMATIVE)**: `M2m:Activation:Checklist` stored in **BaseAppConfig configs-only pattern** (doc 19 §8.3) — per-deployment env config; versioning via the `checklistVersion` field within the config (matching §9.1) with audited config-change records, NOT separate versioned config documents. **Fail-closed startup validation (structural clamp) is normative**: on startup (OeApp.RunWebAppAsync), validate the checklist is present, non-empty, well-formed (each item has valid id/kind/required/evidenceClass) with at least one required item; missing/invalid config refuses startup — a product cannot safely reach Live activation without a valid checklist.
 
 ---
 
@@ -369,3 +375,4 @@ Extends doc 19 §14 — every M2M product implementing this spec adds:
 | Date | Author | Version | Changes |
 |------|--------|---------|---------|
 | 2026-11-11 | Emma | 1.0.0-draft | Definitive Sandbox/Live two-mode product spec per stakeholder directive; adopts stakeholder terminology over Tier-N; portal activation ceremony; per-provider checklists; additive transition + never-delete; carries rulings 95677/95710 verbatim. |
+| 2026-11-15 | Isabella | 1.0.0 | **Ratified/Final** — concurrence gates recorded on oelite/helios/kortex #388: Marcus CONCUR (note 105156 — §13 Q1–Q4 resolved, §10 verified verbatim), Ethan CONCUR (note 105160 — §13 ops Q1–Q3 resolved; BaseAppConfig configs-only checklist storage + fail-closed startup validation now normative), Maya PASS §11 (note 105155 — all 4 surfaces adequate; implementation notes carried into §12 Ceremony auth suite + doc 20 §9 checklist requirement). No ratified control altered. Implementation remains gated on the verified provider lane (origin-auth #1693/#1833) per ruling 103093. |
