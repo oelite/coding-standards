@@ -2003,6 +2003,7 @@ cmd_mr_update() {
   local agent="$3"
   local title="$4"
   local description="${5:-}"
+  local target_branch="${6:-}"
 
   validate_agent "$agent" || return 1
 
@@ -2022,8 +2023,10 @@ if t:
     payload['title'] = t
 if desc:
     payload['description'] = desc
+if sys.argv[1]:
+    payload['target_branch'] = sys.argv[1]
 print(json.dumps(payload))
-")
+" "$target_branch")
 
   local pat
   pat=$(get_pat "$agent")
@@ -2031,6 +2034,9 @@ print(json.dumps(payload))
 
   if [[ "$_API_STATUS" == "200" ]]; then
     echo "[OK] MR !$mr_iid updated by $agent"
+    if [[ -n "$target_branch" ]]; then
+      echo "  Target branch: $target_branch"
+    fi
   else
     echo "[ERROR] Failed to update MR !$mr_iid (HTTP $_API_STATUS)" >&2
     api_error_hint "$_API_STATUS" "$project_path"
@@ -4279,9 +4285,10 @@ COMMANDS:
     Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 grace
     Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 emma --keep-source-branch
 
-  mr-update <project-path> <mr-iid> <agent> <title> [description]
-    Update MR title and description. Pass empty quotes for title to keep current title.
+  mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
+    Update MR title, description, or target branch. Empty arguments preserve existing fields.
     Example: oelite-gitlab.sh mr-update uranus/origin-auth 420 isabella "fix: new title" "New description"
+    Example: oelite-gitlab.sh mr-update oelite/uranus/orion 124 ethan "" "" develop
 
   mr-reviewer <project-path> <mr-iid> <agent> <reviewer>...
     Add one or more reviewers to an MR (reviewer agents resolved via registry).
