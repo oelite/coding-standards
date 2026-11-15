@@ -15,11 +15,16 @@ data:
                 <profile>default</profile>
                 <quota>default</quota>
             </default>
-            <!-- Admin account with access_management. Password stored as SHA-256 hash,
-                 never plaintext. Credential value lives only in the cluster secret store
-                 (clickhouse-admin-secret, ns default). Ref: origin-auth #1683. -->
+            <!-- Admin account with access_management. NO password element here:
+                 the credential is provided ONLY via the cluster Secret
+                 (clickhouse-admin-secret, ns default) as CLICKHOUSE_USER /
+                 CLICKHOUSE_PASSWORD env, which the image entrypoint renders into
+                 users.d/default-user.xml. A password/password_sha256_hex element
+                 HERE creates a second auth method and ClickHouse 26.5 fails to
+                 boot with Code 36 "Cannot specify multiple authentication methods
+                 for user admin" (PROD incident 2026-11-14, exit 91 restart loop).
+                 Rotation: update the Secret, then restart the pod. Ref: origin-auth #1683, #1859. -->
             <admin>
-                <password_sha256_hex>0c8ea75cd3d87000def59711ba61c4b25581c408d831c6bade18e0e863d568c0</password_sha256_hex>
                 <networks>
                     <ip>::/0</ip>
                 </networks>
