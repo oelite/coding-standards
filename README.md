@@ -192,10 +192,17 @@ The OElite standards are automatically applied via `AGENTS.md` at the project ro
 
 Non-mocked CAPTCHA/Turnstile outage E2E harness. `scripts/egress-deny.sh` blocks
 egress to `challenges.cloudflare.com` **inside a single named Docker container's
-network namespace only** (iptables `OUTPUT` rules, `/32` + dport 443, comment
-marker `OE-EGRESS-DENY-<container>`), producing a REAL transport failure — no
-siteverify stub, no Playwright route interception, no config switch pretending
-an outage.
+network namespace only** (iptables `OUTPUT` rules, IPv4 `/32` + IPv6 `/128`,
+dport 443, comment marker `OE-EGRESS-DENY-<container>`), producing a REAL
+transport failure — no siteverify stub, no Playwright route interception, no
+config switch pretending an outage.
+
+**Dual-stack resolution (issue #142):** DNS is resolved inside the container's
+netns per family — `getent ahostsv4` for A records and `getent ahostsv6` for AAAA
+records. `getent hosts` alone can return IPv6-only in dual-stack netns, so it is
+used only as a family-filtered fallback. Any family that resolves is denied
+(v4 as `/32`, v6 as `/128`) and self-verified per family via `curl -4` / `curl -6`:
+a resolving family is never silently left open.
 
 ```bash
 ./oelite-stack.sh egress-deny on  <test-container>                 # toggle ON + self-verify unreachable

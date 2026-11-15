@@ -22,7 +22,7 @@
 #     rules are ever listed/removed.
 #   - State file per container under STATE_DIR (default /tmp/oelite-egress-deny)
 #     records exactly which rules were applied → idempotent, crash-safe cleanup.
-#   - /32 destination matches only; dport 443 only; OUTPUT chain only.
+#   - /32 destination matches for IPv4, /128 for IPv6; dport 443 only; OUTPUT chain only.
 #   - No secrets, tokens, env values, or .env contents are ever logged —
 #     only container name, fqdn, IPs and rule indices.
 set -euo pipefail
@@ -65,9 +65,21 @@ session_token() {
 }
 
 resolve_in_container() {
-  local c="$1" fqdn="$2"
+  local c="$1" fqdn="$2" family="$3"
   # Resolve from inside the container's netns so we deny what THAT container sees.
-  docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}'" || true
+  # Prefer address-family-specific lookups (ahostsv4 / ahostsv6) so a dual-stack
+  # netns that returns IPv6-only from `getent hosts` still yields IPv4 A records,
+  # and vice-versa. Fall back to getent hosts filtered by family.
+  case "$family" in
+    4)
+      docker exec "$c" sh -c "getent ahostsv4 '$fqdn' 2>/dev/null | awk '{print \$1}' | sort -u" \
+        || docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}' | grep -E '^[0-9]' | sort -u" || true
+      ;;
+    6)
+      docker exec "$c" sh -c "getent ahostsv6 '$fqdn' 2>/dev/null | awk '{print \$1}' | sort -u" \
+        || docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}' | grep ':' | sort -u" || true
+      ;;
+  esac
 }
 
 cmd_on() {
@@ -85,42 +97,73 @@ cmd_on() {
     exit 1
   fi
 
-  local ips
-  ips="$(resolve_in_container "$c" "$fqdn")"
-  [ -n "$ips" ] || die "could not resolve '$fqdn' from inside container '$c'"
+  # Resolve both families from inside the container's netns. Prefer ahostsv4 /
+  # ahostsv6 so an IPv6-only `getent hosts` answer no longer starves IPv4 denial,
+  # and never silently leave a resolving family open.
+  local ips4 ips6
+  ips4="$(resolve_in_container "$c" "$fqdn" 4)"
+  ips6="$(resolve_in_container "$c" "$fqdn" 6)"
+  [ -n "$ips4" ] || [ -n "$ips6" ] \
+    || die "no IPv4 or IPv6 addresses resolved for '$fqdn' from inside container '$c'"
 
   mkdir -p "$STATE_DIR"
   local sf
   sf="$(state_file "$c")"
   : > "$sf"
 
-  local applied=0
+  local applied=0 ip prefix
+
+  # Deny IPv4 A records as /32.
   local ip
   while IFS= read -r ip; do
     [ -n "$ip" ] || continue
-    case "$ip" in *:* ) continue ;; esac   # skip IPv6 (container egress here is IPv4-mapped via docker NAT)
-    # Insert at top of OUTPUT so nothing earlier can bypass it.
-    container_iptables "$c" -I OUTPUT 1 -d "$ip/32" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
+    case "$ip" in *:* ) continue ;; esac   # skip any v6 leakage into v4 list
+    prefix="/32"
+    container_iptables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
       || die "failed to insert iptables rule in '$c' (needs NET_ADMIN)"
-    echo "$ip" >> "$sf"
+    echo "IP4=$ip" >> "$sf"
     applied=$((applied+1))
-    log "DENY  $fqdn ($ip) tcp/$DENY_PORT inside '$c'"
+    log "DENY  $fqdn ($ip$prefix) tcp/$DENY_PORT inside '$c'"
   done <<EOF
-$ips
+$ips4
 EOF
 
-  [ "$applied" -gt 0 ] || die "no IPv4 addresses resolved for '$fqdn' — nothing to deny"
+  # Deny IPv6 AAAA records as /128 (never silently leave v6 open when v6 resolves).
+  while IFS= read -r ip; do
+    [ -n "$ip" ] || continue
+    case "$ip" in *[!0-9a-fA-F:]* ) continue ;; esac   # skip non-v6 leakage
+    prefix="/128"
+    container_iptables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
+      || die "failed to insert iptables rule in '$c' (needs NET_ADMIN)"
+    echo "IP6=$ip" >> "$sf"
+    applied=$((applied+1))
+    log "DENY  $fqdn ($ip$prefix) tcp/$DENY_PORT inside '$c'"
+  done <<EOF
+$ips6
+EOF
+
+  [ "$applied" -gt 0 ] || die "no addresses resolved for '$fqdn' — nothing to deny"
   echo "RULES=$applied" >> "$sf"
   echo "FQDN=$fqdn" >> "$sf"
 
-  # Real-transport self-verification from INSIDE the container.
-  if docker exec "$c" sh -c "command -v curl >/dev/null 2>&1 && curl -sS --connect-timeout 3 -o /dev/null 'https://$fqdn/' 2>/dev/null"; then
-    # curl succeeded → the deny did NOT take effect
-    log "verification FAILED: https://$fqdn/ is still reachable inside '$c' — rolling back"
-    cmd_off "$c" >/dev/null 2>&1 || true
-    die "egress deny did not take effect; state rolled back"
+  # Real-transport self-verification from INSIDE the container, per family that
+  # resolved. HTTPS must fail over every denied family; otherwise roll back.
+  if [ -n "$ips4" ]; then
+    if docker exec "$c" sh -c "command -v curl >/dev/null 2>&1 && curl -4 -sS --connect-timeout 3 -o /dev/null 'https://$fqdn/' 2>/dev/null"; then
+      log "verification FAILED: https://$fqdn/ still reachable over IPv4 inside '$c' — rolling back"
+      cmd_off "$c" >/dev/null 2>&1 || true
+      die "egress deny did not take effect over IPv4; state rolled back"
+    fi
+    log "VERIFIED: https://$fqdn/ unreachable over IPv4 from '$c' (real transport failure)"
   fi
-  log "VERIFIED: https://$fqdn/ unreachable from '$c' (real transport failure)"
+  if [ -n "$ips6" ]; then
+    if docker exec "$c" sh -c "command -v curl >/dev/null 2>&1 && curl -6 -sS --connect-timeout 3 -o /dev/null 'https://$fqdn/' 2>/dev/null"; then
+      log "verification FAILED: https://$fqdn/ still reachable over IPv6 inside '$c' — rolling back"
+      cmd_off "$c" >/dev/null 2>&1 || true
+      die "egress deny did not take effect over IPv6; state rolled back"
+    fi
+    log "VERIFIED: https://$fqdn/ unreachable over IPv6 from '$c' (real transport failure)"
+  fi
   log "cleanup: $0 off $c  (or $0 off --all)"
 }
 
@@ -156,16 +199,21 @@ cmd_off() {
   local token
   token="$(session_token "$c")"
 
-  # Remove by spec (rule is fully identified by ip+dport+comment) — order-independent.
-  local ip removed=0
+  # Remove by spec (rule is fully identified by ip+prefix+dport+comment) — order-independent.
+  local ip removed=0 k v prefix
   while IFS='=' read -r k v; do
     [ "$k" = "RULES" ] && continue
     [ "$k" = "FQDN" ] && continue
     ip="$v"
     [ -n "$ip" ] || continue
-    if container_iptables "$c" -D OUTPUT -d "$ip/32" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1; then
+    case "$k" in
+      IP4) prefix="/32" ;;
+      IP6) prefix="/128" ;;
+      *)   continue ;;   # ignore unrecognised state keys
+    esac
+    if container_iptables "$c" -D OUTPUT -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1; then
       removed=$((removed+1))
-      log "restored  $ip tcp/$DENY_PORT inside '$c'"
+      log "restored  $ip$prefix tcp/$DENY_PORT inside '$c'"
     fi
   done < "$sf"
   rm -f "$sf"
