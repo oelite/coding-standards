@@ -1,0 +1,50 @@
+#!/usr/bin/env zsh
+# ==============================================================
+#  oelite-gitlab — self-locating launcher for oelite-gitlab.sh
+#
+#  Resolves the real wrapper from THIS SCRIPT'S OWN physical location
+#  (not the caller's CWD), so it works identically from the workspace
+#  root, a sub-repo checkout, any .worktrees/<role>-<iid>/ worktree,
+#  or when symlinked onto PATH.
+#
+#  Install (optional): symlink this file onto PATH, e.g.
+#    ln -sf <workspace>/coding-standards/scripts/oelite-gitlab ~/.local/bin/oelite-gitlab
+#  Then invoke simply: oelite-gitlab <command> [args...]
+#
+#  Without PATH setup, call it by its workspace path:
+#    <workspace>/coding-standards/scripts/oelite-gitlab <command> [args...]
+# ==============================================================
+emulate -L zsh
+set -euo pipefail
+
+# ${0:A} is the absolute, symlink-resolved path to this file; :h is its dir.
+# Because the wrapper lives beside this launcher, this is CWD-independent.
+LAUNCHER_DIR="${0:A:h}"
+WRAPPER="$LAUNCHER_DIR/oelite-gitlab.sh"
+
+if [[ ! -x "$WRAPPER" ]]; then
+  # Fallback: the launcher may have been copied (not symlinked) elsewhere.
+  # Walk up from the launcher dir looking for coding-standards/scripts/oelite-gitlab.sh.
+  search_dir="$LAUNCHER_DIR"
+  while [[ "$search_dir" != "/" ]]; do
+    candidate="$search_dir/coding-standards/scripts/oelite-gitlab.sh"
+    if [[ -x "$candidate" ]]; then
+      WRAPPER="$candidate"
+      break
+    fi
+    search_dir="${search_dir:h}"
+  done
+fi
+
+if [[ ! -x "$WRAPPER" ]]; then
+  echo "[ERROR] Cannot locate oelite-gitlab.sh from launcher: ${0:A}" >&2
+  echo "  Tried: $LAUNCHER_DIR/oelite-gitlab.sh" >&2
+  echo "  Supported invocation forms:" >&2
+  echo "    1. <workspace>/coding-standards/scripts/oelite-gitlab <command>   (this launcher)" >&2
+  echo "    2. oelite-gitlab <command>                                        (after symlinking onto PATH)" >&2
+  echo "    3. <workspace>/coding-standards/scripts/oelite-gitlab.sh <command> (the wrapper directly)" >&2
+  echo "  From a repo worktree, ../../coding-standards/... is NOT valid; use one of the above." >&2
+  exit 1
+fi
+
+exec "$WRAPPER" "$@"

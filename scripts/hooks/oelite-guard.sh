@@ -238,6 +238,13 @@ worktree_toplevel() {
 }
 
 # ── Block messaging ─────────────────────────────────────────────────────────
+# Build a CWD-independent wrapper hint once; all block messages reuse it.
+if [[ -x "$ROOT/coding-standards/scripts/oelite-gitlab" ]]; then
+  _block_wrapper_hint="$ROOT/coding-standards/scripts/oelite-gitlab"
+else
+  _block_wrapper_hint="$ROOT/coding-standards/scripts/oelite-gitlab.sh"
+fi
+
 block() {
   local target="$1" reason="$2" via="$3"
   local body
@@ -275,7 +282,7 @@ It is human-maintained. AI agents work only in project sub-repo worktrees.
 
 Fix:
   1. cd into your project sub-repo (see manifest.yaml), e.g. helios/core/
-  2. ../../coding-standards/scripts/oelite-gitlab.sh worktree-create <role> feature/<branch> --issue <iid>
+  2. $_block_wrapper_hint worktree-create <role> feature/<branch> --issue <iid>
   3. cd .worktrees/<role>-<iid>/   and work there.
 
 If this is an intentional workspace-manifest change, run with OELITE_HUMAN=1."
@@ -287,7 +294,7 @@ AI agents MUST work in .worktrees/<agent>-<iid>/.
 
 Fix:
   cd <target-repo>/
-  ../../coding-standards/scripts/oelite-gitlab.sh worktree-create <role> feature/<branch> --issue <iid>
+  $_block_wrapper_hint worktree-create <role> feature/<branch> --issue <iid>
   cd .worktrees/<role>-<iid>/
   # Now retry your edit here."
       ;;

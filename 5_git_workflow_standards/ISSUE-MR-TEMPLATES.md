@@ -36,7 +36,7 @@ The templates enforce consistent, detailed, and verifiable task information so t
 > 
 > To create a **new issue ticket** on the remote GitLab server during daily workflow, use:
 > ```bash
-> ../../coding-standards/scripts/oelite-gitlab.sh issue-create <project> <agent> "<title>" "<description>"
+> coding-standards/scripts/oelite-gitlab issue-create <project> <agent> "<title>" "<description>"
 > ```
 > 
 > The templates below define the **content format** for issue descriptions. Do NOT create 

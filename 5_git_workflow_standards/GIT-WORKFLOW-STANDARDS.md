@@ -44,7 +44,7 @@ When agents push feature branches and create MRs, they need to branch from the l
 
 | Scenario | Action |
 |----------|--------|
-| Starting a new task session | `../../coding-standards/scripts/oelite-gitlab.sh worktree-sync` — safe sync, never checks out develop; worktrees branch from the refreshed `origin/develop` |
+| Starting a new task session | `coding-standards/scripts/oelite-gitlab worktree-sync` — safe sync, never checks out develop; worktrees branch from the refreshed `origin/develop` |
 | Switching between tasks | Re-sync before creating a new worktree |
 | Emma doing planning | Refresh `origin/develop` before creating tasks or assigning issues |
 | Human developer working | Already on `develop` — pull before any commit: `git checkout develop && git pull origin develop` |
@@ -59,7 +59,7 @@ After an MR is merged into `develop` (via GitLab), refresh `origin/develop` befo
 
 ```bash
 # After your MR is merged (or any MR is merged)
-../../coding-standards/scripts/oelite-gitlab.sh worktree-sync
+coding-standards/scripts/oelite-gitlab worktree-sync
 ```
 
 ### Sync Responsibilities

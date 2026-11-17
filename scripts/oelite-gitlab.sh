@@ -1142,11 +1142,12 @@ OE_SCOPE
     echo "  Executor: $agent (using owner's GitLab identity)"
   fi
   echo ""
-  echo "  To update scope after task assignment:"
+  echo "  To update scope after task assignment (use the self-locating launcher — works from any CWD):"
+  local _launcher="$SCRIPT_DIR/oelite-gitlab"
   if [[ -n "$issue" ]]; then
-    echo "    ../../coding-standards/scripts/oelite-gitlab.sh oe-scope $agent $issue --task-type backend-impl --desc 'Implement JWT refresh'"
+    echo "    $_launcher oe-scope $agent $issue --task-type backend-impl --desc 'Implement JWT refresh'"
   else
-    echo "    ../../coding-standards/scripts/oelite-gitlab.sh oe-scope $agent --task-type backend-impl --desc 'Implement JWT refresh'"
+    echo "    $_launcher oe-scope $agent --task-type backend-impl --desc 'Implement JWT refresh'"
   fi
   echo ""
   echo "  ⚠️  IMPORTANT: After sync, do NOT work in the main directory."
