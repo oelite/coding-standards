@@ -27,6 +27,24 @@ git_dir=$(git rev-parse --git-dir 2>/dev/null) || exit 0
 common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || exit 0
 toplevel=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 
+# ── Resolve the wrapper path (CWD-independent) ──
+# Walk up from the git common dir to find coding-standards/scripts/oelite-gitlab.sh.
+# This works from any worktree, the repo root, or any subdirectory.
+_wrapper_path=""
+_search_dir="$(cd "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && pwd)"
+while [[ "$_search_dir" != "/" ]]; do
+  if [[ -x "$_search_dir/coding-standards/scripts/oelite-gitlab.sh" ]]; then
+    _wrapper_path="$_search_dir/coding-standards/scripts/oelite-gitlab.sh"
+    break
+  fi
+  _search_dir="$(dirname "$_search_dir")"
+done
+# Fallback: if the launcher exists beside the wrapper, prefer it (self-locating).
+if [[ -n "$_wrapper_path" && -x "${_wrapper_path%.sh}" ]]; then
+  _wrapper_path="${_wrapper_path%.sh}"
+fi
+_wrapper_hint="${_wrapper_path:-oelite-gitlab <command>}"
+
 # ── Check 1: Reject commits outside .worktrees/ ──
 if [[ "$toplevel" != *"/.worktrees/"* ]]; then
   cat >&2 <<EOF
@@ -37,7 +55,7 @@ if [[ "$toplevel" != *"/.worktrees/"* ]]; then
 
   To fix:
     1. Create a worktree:
-       ../../coding-standards/scripts/oelite-gitlab.sh worktree-create <agent> feature/<branch> --issue <iid>
+       $_wrapper_hint worktree-create <agent> feature/<branch> --issue <iid>
     2. cd into the worktree:
        cd .worktrees/<agent>-<iid>/
     3. Re-commit your changes there.
@@ -63,7 +81,7 @@ case "$current_branch" in
 
   To fix:
     1. Create a feature branch and worktree:
-       ../../coding-standards/scripts/oelite-gitlab.sh worktree-create <agent> feature/US-XXX-description --issue <iid>
+       $_wrapper_hint worktree-create <agent> feature/US-XXX-description --issue <iid>
     2. cd into the worktree:
        cd .worktrees/<agent>-<iid>/
     3. Commit on the feature branch, push, and create an MR.
@@ -119,7 +137,7 @@ else
   To verify your worktree:
     test -f .oe-scope && cat .oe-scope
   To recreate .oe-scope:
-    ../../coding-standards/scripts/oelite-gitlab.sh oe-scope <agent>-<iid> --task-type <type> --desc '<description>'
+    $_wrapper_hint oe-scope <agent>-<iid> --task-type <type> --desc '<description>'
 
   Commit will proceed, but verify you are in the correct worktree.
 EOF

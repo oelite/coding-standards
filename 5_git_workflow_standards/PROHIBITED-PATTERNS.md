@@ -939,7 +939,7 @@ cp ../../coding-standards/.gitlab/issue_templates/Feature.md .gitlab/issue_templ
 echo "# [US-042] ..." > .gitlab/issue_templates/Feature.md
 
 # ✅ CORRECT: Use the CLI to create issues on GitLab server
-../../coding-standards/scripts/oelite-gitlab.sh issue-create oelite/helios/core emma "[US-042] Add user dashboard" "Description..."
+coding-standards/scripts/oelite-gitlab issue-create oelite/helios/core emma "[US-042] Add user dashboard" "Description..."
 ```
 
 **❌ FORBIDDEN — Creating issue/task files in `.ai/` directories:**
@@ -968,22 +968,22 @@ work-items/
 
 ```bash
 # Create issue
-../../coding-standards/scripts/oelite-gitlab.sh issue-create <project> <agent> "<title>" "<description>"
+coding-standards/scripts/oelite-gitlab issue-create <project> <agent> "<title>" "<description>"
 
 # Assign issue
-../../coding-standards/scripts/oelite-gitlab.sh issue-assign <project> <iid> <agent>
+coding-standards/scripts/oelite-gitlab issue-assign <project> <iid> <agent>
 
 # Comment on issue
-../../coding-standards/scripts/oelite-gitlab.sh issue-comment <project> <iid> <agent> "<message>"
+coding-standards/scripts/oelite-gitlab issue-comment <project> <iid> <agent> "<message>"
 
 # Close issue
-../../coding-standards/scripts/oelite-gitlab.sh issue-status <project> <iid> <agent> closed
+coding-standards/scripts/oelite-gitlab issue-status <project> <iid> <agent> closed
 
 # List open issues
-../../coding-standards/scripts/oelite-gitlab.sh issues <project>
+coding-standards/scripts/oelite-gitlab issues <project>
 
 # Verify issue exists (bootstrap Step 0.5)
-../../coding-standards/scripts/oelite-gitlab.sh issues <project> | grep <iid>
+coding-standards/scripts/oelite-gitlab issues <project> | grep <iid>
 ```
 
 ### Why This Matters
