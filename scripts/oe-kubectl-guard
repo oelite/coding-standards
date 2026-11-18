@@ -11,52 +11,32 @@ set -euo pipefail
 #   to `oe-secret-meta`: run it before a suspicious kubectl call; a non-zero
 #   exit means "do not run that". It does NOT execute kubectl itself.
 #
+# DESIGN — INVERTED, FAIL-CLOSED (fixes MR !164 review bypasses B1–B5)
+#   The previous version tried to DETECT the secret noun (first non-flag
+#   token) and allowlist specific go-templates. Both are evadable:
+#   noun-after-flags, resource/name syntax, case/version variants, and
+#   go-templates that print values. Instead:
+#
+#   1. If the word "secret"/"secrets" (case-insensitive, incl. secret.v1 etc.)
+#      appears ANYWHERE in the argv, the invocation is in scope — no noun
+#      parsing to evade.
+#   2. A DENYLIST of value-emitting flags is then blocked unconditionally:
+#      every -o/--output format except `-o name`, ALL go-templates and
+#      --template*, --raw*, and `describe` on secrets.
+#   3. Only metadata-safe paths remain: no -o flag (default table prints
+#      NAME + AGE only) and `-o name` (resource names only). custom-columns
+#      is blocked entirely — fail closed.
+#
 # USAGE
 #   oe-kubectl-guard get secret my-secret -n prod -o yaml   # -> exit 2, BLOCKED
 #   oe-kubectl-guard get secret my-secret -n prod           # -> exit 0, OK
+#   oe-kubectl-guard get secret -o name                     # -> exit 0, OK
 #   oe-kubectl-guard get pods -n prod -o yaml               # -> exit 0, OK
-#
-# It only inspects `get secret[s]`. Any `-o`/`--output` format that can render
-# `.data` values (yaml, json, jsonpath, custom-columns, wide), any `--template`,
-# and any go-template that touches `.data` outside a key-only iteration are
-# blocked. Everything else passes through.
 
 if (( $# == 0 )); then
   print -u1 "Usage: oe-kubectl-guard <kubectl-args...>"
   print -u1 "Exit 2 (BLOCKED) if the invocation could emit secret values, else 0."
   exit 1
-fi
-
-# 1. Locate subcommand + resource noun.
-VERB=""
-NOUN=""
-FORMAT=""
-HAS_TEMPLATE=0
-ARGS=("$@")
-i=1
-while (( i <= ${#ARGS} )); do
-  a="${ARGS[$i]}"
-  if [[ -z "$VERB" && "$a" != -* ]]; then
-    VERB="$a"
-  elif [[ "$VERB" == "get" && -z "$NOUN" && "$a" != -* ]]; then
-    NOUN="$a"
-  fi
-  case "$a" in
-    -o|--output)
-      (( i + 1 <= ${#ARGS} )) && FORMAT="${ARGS[$((i+1))]}"
-      ;;
-    -o=*)      FORMAT="${a#-o=}" ;;
-    --output=*) FORMAT="${a#--output=}" ;;
-    --template) HAS_TEMPLATE=1 ;;
-    --template=*|-o=*go-template*|-o*jsonpath*) HAS_TEMPLATE=1 ;;
-  esac
-  (( i++ ))
-done
-
-# 2. Only `get secret` / `get secrets` is in scope.
-if [[ "$VERB" != "get" || ( "$NOUN" != "secret" && "$NOUN" != "secrets" ) ]]; then
-  print -u1 "[OK] oe-kubectl-guard: not a secret read; allowed."
-  exit 0
 fi
 
 block() {
@@ -65,28 +45,74 @@ block() {
   exit 2
 }
 
-# 3. --template can render arbitrary fields including .data values.
-(( HAS_TEMPLATE )) && block "'--template' on a secret can emit values."
+ARGS=("$@")
 
-# 4. Value-rendering output formats. Formats may carry an inline selector
-#    (e.g. 'jsonpath={.data.password}', 'custom-columns=A:.data.password'),
-#    so match on the format token before any '=' or '{'.
-case "$FORMAT" in
-  "" ) : ;; # no -o: default table of key names only, allowed
-  yaml|json|jsonpath|jsonpath-as-json|jsonpath-file|jsonpath=*|jsonpath-as-json=*|\
-  go-template-file|go-template-file=*|\
-  custom-columns|custom-columns=*|custom-columns-file|custom-columns-file=*|wide)
-      block "'-o $FORMAT' on a secret can emit values." ;;
-  go-template*)
-      # Allow ONLY a key-name iteration that never prints the value ($v unused).
-      if [[ "$FORMAT" == *".data"* ]]; then
-        if [[ "$FORMAT" != *'range $k, $v := .data'* && "$FORMAT" != *'range $k,$v := .data'* ]]; then
-          block "go-template touches '.data' without a key-only iteration."
-        fi
-      fi
-      ;;
-  *) : ;; # any other scalar format is not a known value renderer
-esac
+# 1. Case-insensitive presence of "secret" anywhere in the argv (B1–B4, B5
+#    root-cause fix: no noun-position parsing to evade). Matches bare
+#    secret/secrets, resource/name forms like secret/billing, and versioned
+#    forms like secret.v1 / secrets.v1beta1.
+IS_SECRET=0
+for a in "${ARGS[@]}"; do
+  if print -r -- "$a" | grep -qi 'secret'; then IS_SECRET=1; break; fi
+done
+
+if (( ! IS_SECRET )); then
+  print -u1 "[OK] oe-kubectl-guard: no secret resource in scope; allowed."
+  exit 0
+fi
+
+# 2. `describe secret` is blocked outright — it can print decoded hints.
+VERB=""
+for a in "${ARGS[@]}"; do
+  if [[ "$a" != -* && -z "$VERB" ]]; then VERB="$a"; break; fi
+done
+if [[ "$VERB" == "describe" ]]; then
+  block "'describe' on a secret can surface decoded values or hints."
+fi
+
+# 3. --raw is blocked: raw API paths can fetch secret payloads (B5).
+for a in "${ARGS[@]}"; do
+  case "$a" in
+    --raw|--raw=*) block "'--raw' can fetch secret payloads via the raw API path." ;;
+  esac
+done
+
+# 4. Output-format denylist. Every -o/--output spelling is checked; only
+#    `-o name` / `--output name` / `-o=name` / `--output=name` is allowed.
+FORMAT=""
+NEXT_IS_FORMAT=0
+for a in "${ARGS[@]}"; do
+  if (( NEXT_IS_FORMAT )); then FORMAT="$a"; NEXT_IS_FORMAT=0; continue; fi
+  case "$a" in
+    -o|--output) NEXT_IS_FORMAT=1 ;;
+    -o=*)        FORMAT="${a#-o=}" ;;
+    -o*)         FORMAT="${a#-o}" ;; # catches -oyaml, -ojson, etc.
+    --output=*)  FORMAT="${a#--output=}" ;;
+  esac
+done
+# A dangling -o/--output with no value is malformed — fail closed.
+(( NEXT_IS_FORMAT )) && block "dangling '-o' with no format — fail closed."
+
+if [[ -n "$FORMAT" ]]; then
+  lc="${FORMAT:l}"
+  if [[ "$lc" == "name" ]]; then
+    : # -o name prints resource names only — the one allowed format
+  elif [[ "$lc" == go-template* || "$lc" == jsonpath* || "$lc" == custom-columns* || \
+          "$lc" == "yaml" || "$lc" == "json" || "$lc" == "wide" || \
+          "$lc" == "yamlstream" || "$lc" == "name-only" ]]; then
+    block "'-o $FORMAT' on a secret can emit values."
+  else
+    # Unknown format — fail closed (B4 root-cause fix: no allowlist guessing).
+    block "unknown output format '-o $FORMAT' on a secret — fail closed."
+  fi
+fi
+
+# 5. --template / -t blocked in all spellings: go-templates can print values.
+for a in "${ARGS[@]}"; do
+  case "$a" in
+    --template|--template=*|-t|-t=*) block "'--template' on a secret can emit values." ;;
+  esac
+done
 
 print -u1 "[OK] oe-kubectl-guard: invocation is metadata-safe."
 exit 0

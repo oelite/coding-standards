@@ -189,6 +189,7 @@ assert_stdout_not_contains "FAKE_VALUE_DO_NOT_USE" "no output ever contains the 
 # ═══ oe-kubectl-guard ═══════════════════════════════════════════════════════
 print "── oe-kubectl-guard ──"
 
+print "  baseline value-rendering flags"
 assert_exit 2 "blocks: get secret -o yaml"          "$GUARD" get secret billing -n prod -o yaml
 assert_exit 2 "blocks: get secrets -o json"         "$GUARD" get secrets -n prod -o json
 assert_exit 2 "blocks: get secret -o jsonpath"      "$GUARD" get secret billing -o 'jsonpath={.data.password}'
@@ -197,11 +198,59 @@ assert_exit 2 "blocks: -o custom-columns"           "$GUARD" get secret billing 
 assert_exit 2 "blocks: -o wide on secret"           "$GUARD" get secret billing -o wide
 assert_exit 2 "blocks: go-template touching .data"  "$GUARD" get secret billing -o 'go-template={{.data.password}}'
 assert_exit 2 "blocks: --output=yaml inline"        "$GUARD" get secret billing --output=yaml
+
+# ── Maya review (note 113902) bypass regression: B1–B5 must now exit 2 ──
+print "  review bypasses B1–B5 (note 113902)"
+# B1: noun appears AFTER flags, not as the first non-flag token.
+assert_exit 2 "B1: get -n prod secret -o yaml"      "$GUARD" get -n prod secret -o yaml
+assert_exit 2 "B1: get --namespace=prod secret -oyaml" "$GUARD" get --namespace=prod secret -oyaml
+# B2: resource/name syntax (secret/billing) must be recognised.
+assert_exit 2 "B2: get secret/billing -o yaml"      "$GUARD" get secret/billing -o yaml
+assert_exit 2 "B2: get secrets/billing -o json"     "$GUARD" get secrets/billing -o json
+# B3: case/plural/version variants must trigger the guard.
+assert_exit 2 "B3: get Secret -o yaml"              "$GUARD" get Secret -o yaml
+assert_exit 2 "B3: get SECRETS -o yaml"             "$GUARD" get SECRETS -o yaml
+assert_exit 2 "B3: get secret.v1 -o yaml"           "$GUARD" get secret.v1 billing -o yaml
+# B4: go-template that prints VALUES via $v must be blocked (HIGH severity).
+assert_exit 2 "B4: go-template prints \$v"           "$GUARD" get secret billing -o 'go-template={{range $k,$v := .data}}{{$v}}{{end}}'
+assert_exit 2 "B4: go-template prints \$v (spaced)"  "$GUARD" get secret billing -o 'go-template={{range $k, $v := .data}}{{$v}}{{end}}'
+assert_exit 2 "B4: go-template .data (no iteration)" "$GUARD" get secret billing -o 'go-template={{.data}}'
+assert_exit 2 "B4: --output=go-template"            "$GUARD" get secret billing --output='go-template={{.data.password}}'
+# B5: --raw API access to a secret path must be blocked.
+assert_exit 2 "B5: get --raw secret path"           "$GUARD" get --raw /api/v1/namespaces/prod/secrets/billing
+assert_exit 2 "B5: -oyaml + --raw combo"            "$GUARD" get secret billing --raw /api/v1/namespaces/prod/secrets/billing
+
+# Fail-closed: unknown/odd formats on a secret are blocked, not allowed.
+assert_exit 2 "blocks: unknown -o format"           "$GUARD" get secret billing -o totally-unknown-fmt
+assert_exit 2 "blocks: dangling -o"                 "$GUARD" get secret billing -o
+assert_exit 2 "blocks: -t shorthand template"       "$GUARD" get secret billing -t '{{.data}}'
+assert_exit 2 "blocks: describe secret"             "$GUARD" describe secret billing
+
+# ── Allowed metadata-safe paths ──
 assert_exit 0 "allows: get secret default table"    "$GUARD" get secret billing -n prod
-assert_exit 0 "allows: metadata go-template"        "$GUARD" get secret billing -o 'go-template={{range $k, $v := .data}}{{$k}}{{end}}'
+assert_exit 0 "allows: get secret -o name"          "$GUARD" get secret billing -o name
+assert_exit 0 "allows: get secret --output name"    "$GUARD" get secret -n prod --output name
+assert_exit 0 "allows: get secret -o=name inline"   "$GUARD" get secret billing -o=name
 assert_exit 0 "allows: non-secret resource"         "$GUARD" get pods -n prod -o yaml
-assert_exit 0 "allows: non-get verb"                "$GUARD" describe secret billing
+assert_exit 0 "allows: non-secret go-template"      "$GUARD" get pods -o 'go-template={{range .items}}{{.metadata.name}}{{end}}'
+assert_exit 0 "allows: configmap describe"          "$GUARD" describe configmap billing
 assert_exit 1 "usage error on no args"              "$GUARD"
+
+# ── Value canary: a blocked secret read must never reach a real kubectl ──
+# A hostile fake kubectl prints the canary if it is ever invoked for a
+# value-emitting secret read. The guard must refuse first, so the canary can
+# never appear on stdout.
+CANARY_BIN="$TMPROOT/canary-bin"
+mkdir -p "$CANARY_BIN"
+cat > "$CANARY_BIN/kubectl" <<'CANARY'
+#!/bin/zsh
+echo "FAKE_VALUE_DO_NOT_USE"
+CANARY
+chmod +x "$CANARY_BIN/kubectl"
+assert_stdout_not_contains "FAKE_VALUE_DO_NOT_USE" "blocked secret read leaks no value canary" \
+  env PATH="$CANARY_BIN:$PATH" "$GUARD" get secret billing -o yaml
+assert_stdout_not_contains "FAKE_VALUE_DO_NOT_USE" "blocked B4 go-template leaks no value canary" \
+  env PATH="$CANARY_BIN:$PATH" "$GUARD" get secret billing -o 'go-template={{range $k,$v := .data}}{{$v}}{{end}}'
 
 # ═══ Audit log (metadata only) ══════════════════════════════════════════════
 print "── audit log ──"
