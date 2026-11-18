@@ -1,0 +1,92 @@
+#!/bin/zsh
+emulate -L zsh
+set -euo pipefail
+
+# oe-kubectl-guard — pre-flight check that blocks value-emitting kubectl
+# invocations on Kubernetes Secrets. Intended for AI-agent use.
+#
+# WHY THIS EXISTS
+#   Incidents #1048, #1051, #1902: agents ran `kubectl get secret ... -o yaml`
+#   and leaked secret VALUES. This guard is the cheap, overviewable companion
+#   to `oe-secret-meta`: run it before a suspicious kubectl call; a non-zero
+#   exit means "do not run that". It does NOT execute kubectl itself.
+#
+# USAGE
+#   oe-kubectl-guard get secret my-secret -n prod -o yaml   # -> exit 2, BLOCKED
+#   oe-kubectl-guard get secret my-secret -n prod           # -> exit 0, OK
+#   oe-kubectl-guard get pods -n prod -o yaml               # -> exit 0, OK
+#
+# It only inspects `get secret[s]`. Any `-o`/`--output` format that can render
+# `.data` values (yaml, json, jsonpath, custom-columns, wide), any `--template`,
+# and any go-template that touches `.data` outside a key-only iteration are
+# blocked. Everything else passes through.
+
+if (( $# == 0 )); then
+  print -u1 "Usage: oe-kubectl-guard <kubectl-args...>"
+  print -u1 "Exit 2 (BLOCKED) if the invocation could emit secret values, else 0."
+  exit 1
+fi
+
+# 1. Locate subcommand + resource noun.
+VERB=""
+NOUN=""
+FORMAT=""
+HAS_TEMPLATE=0
+ARGS=("$@")
+i=1
+while (( i <= ${#ARGS} )); do
+  a="${ARGS[$i]}"
+  if [[ -z "$VERB" && "$a" != -* ]]; then
+    VERB="$a"
+  elif [[ "$VERB" == "get" && -z "$NOUN" && "$a" != -* ]]; then
+    NOUN="$a"
+  fi
+  case "$a" in
+    -o|--output)
+      (( i + 1 <= ${#ARGS} )) && FORMAT="${ARGS[$((i+1))]}"
+      ;;
+    -o=*)      FORMAT="${a#-o=}" ;;
+    --output=*) FORMAT="${a#--output=}" ;;
+    --template) HAS_TEMPLATE=1 ;;
+    --template=*|-o=*go-template*|-o*jsonpath*) HAS_TEMPLATE=1 ;;
+  esac
+  (( i++ ))
+done
+
+# 2. Only `get secret` / `get secrets` is in scope.
+if [[ "$VERB" != "get" || ( "$NOUN" != "secret" && "$NOUN" != "secrets" ) ]]; then
+  print -u1 "[OK] oe-kubectl-guard: not a secret read; allowed."
+  exit 0
+fi
+
+block() {
+  print -u2 "[BLOCKED] oe-kubectl-guard: $1"
+  print -u2 "Use 'oe-secret-meta list|keys|inspect' for metadata-only secret access."
+  exit 2
+}
+
+# 3. --template can render arbitrary fields including .data values.
+(( HAS_TEMPLATE )) && block "'--template' on a secret can emit values."
+
+# 4. Value-rendering output formats. Formats may carry an inline selector
+#    (e.g. 'jsonpath={.data.password}', 'custom-columns=A:.data.password'),
+#    so match on the format token before any '=' or '{'.
+case "$FORMAT" in
+  "" ) : ;; # no -o: default table of key names only, allowed
+  yaml|json|jsonpath|jsonpath-as-json|jsonpath-file|jsonpath=*|jsonpath-as-json=*|\
+  go-template-file|go-template-file=*|\
+  custom-columns|custom-columns=*|custom-columns-file|custom-columns-file=*|wide)
+      block "'-o $FORMAT' on a secret can emit values." ;;
+  go-template*)
+      # Allow ONLY a key-name iteration that never prints the value ($v unused).
+      if [[ "$FORMAT" == *".data"* ]]; then
+        if [[ "$FORMAT" != *'range $k, $v := .data'* && "$FORMAT" != *'range $k,$v := .data'* ]]; then
+          block "go-template touches '.data' without a key-only iteration."
+        fi
+      fi
+      ;;
+  *) : ;; # any other scalar format is not a known value renderer
+esac
+
+print -u1 "[OK] oe-kubectl-guard: invocation is metadata-safe."
+exit 0

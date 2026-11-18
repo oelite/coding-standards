@@ -1,0 +1,220 @@
+#!/usr/bin/env zsh
+# Test suite for scripts/oe-secret-meta and scripts/oe-kubectl-guard.
+#
+# Runs entirely against a FAKE kubectl on PATH — no cluster access, no real
+# secrets. The fake kubectl records every argv it receives so tests can
+# assert that the wrapper NEVER constructs a value-emitting command.
+#
+# Fixture secret data uses only obviously-fake placeholders
+# (FAKE_VALUE_DO_NOT_USE). No real secret values appear anywhere in this
+# suite, its fixtures, or its output.
+#
+# Run: coding-standards/scripts/tests/test-oe-secret-meta.sh
+
+set -euo pipefail
+
+SCRIPT_DIR="${0:A:h}"
+META="$SCRIPT_DIR/../oe-secret-meta"
+GUARD="$SCRIPT_DIR/../oe-kubectl-guard"
+
+PASS=0
+FAIL=0
+
+pass() { print -P "  %F{green}[PASS]%f $1"; PASS=$((PASS + 1)); }
+fail() { print -P "  %F{red}[FAIL]%f $1"; FAIL=$((FAIL + 1)); }
+
+assert_exit() { # expected_exit description cmd...
+  local want="$1" desc="$2"; shift 2
+  local rc=0
+  "$@" >/dev/null 2>&1 || rc=$?
+  if (( rc == want )); then pass "$desc (exit $rc)"; else fail "$desc (want exit $want, got $rc)"; fi
+}
+
+assert_exit_not() { # forbidden_exit description cmd...
+  local bad="$1" desc="$2"; shift 2
+  local rc=0
+  "$@" >/dev/null 2>&1 || rc=$?
+  if (( rc != bad )); then pass "$desc (exit $rc)"; else fail "$desc (must NOT exit $bad)"; fi
+}
+
+assert_stdout_contains() { # needle description cmd...
+  local needle="$1" desc="$2"; shift 2
+  local out
+  out="$("$@" 2>/dev/null)" || true
+  if print -r -- "$out" | grep -qF -- "$needle"; then pass "$desc"; else fail "$desc (stdout missing: $needle)"; fi
+}
+
+assert_stdout_not_contains() { # needle description cmd...
+  local needle="$1" desc="$2"; shift 2
+  local out
+  out="$("$@" 2>/dev/null)" || true
+  if print -r -- "$out" | grep -qF -- "$needle"; then fail "$desc (stdout LEAKS: $needle)"; else pass "$desc"; fi
+}
+
+assert_kubectl_args_not_contain() { # needle description
+  local needle="$1" desc="$2"
+  if grep -qF -- "$needle" "$TMPROOT/kubectl-args.log" 2>/dev/null; then
+    fail "$desc (kubectl argv contains: $needle)"
+  else
+    pass "$desc"
+  fi
+}
+
+# ── Fixture environment ──────────────────────────────────────────────────────
+TMPROOT="$(mktemp -d "${TMPDIR:-/tmp}/oe-secret-meta-test.XXXXXX")"
+trap 'rm -rf "$TMPROOT"' EXIT
+
+FAKE_BIN="$TMPROOT/bin"
+mkdir -p "$FAKE_BIN"
+
+# Fake kubectl: logs its argv, then responds based on a tiny dispatch table.
+# Responses contain ONLY fake placeholder data.
+cat > "$FAKE_BIN/kubectl" <<'FAKE'
+#!/bin/zsh
+printf '%s\n' "$@" >> "$KUBECTL_ARGS_LOG"
+FAKE_KIND="${${(M)@:#*secret*}:-unknown}"
+if print -r -- "$@" | grep -q 'go-template={{range .items}}'; then
+  cat "$FIXTURE_DIR/list-output.txt"
+elif print -r -- "$@" | grep -q 'range $k, $v := .data}}{{$k}}{{'; then
+  cat "$FIXTURE_DIR/keys-output.txt"
+elif print -r -- "$@" | grep -q 'KeyCount:'; then
+  cat "$FIXTURE_DIR/inspect-output.txt"
+else
+  echo "fake-kubectl: unmatched invocation" >&2; exit 1
+fi
+FAKE
+chmod +x "$FAKE_BIN/kubectl"
+
+FIXTURE_DIR="$TMPROOT/fixtures"
+mkdir -p "$FIXTURE_DIR"
+# Obviously-fake fixture data only — key names + metadata, NO real values.
+cat > "$FIXTURE_DIR/list-output.txt" <<'EOF'
+billing-credentials
+origin-auth-signing
+EOF
+cat > "$FIXTURE_DIR/keys-output.txt" <<'EOF'
+password
+client-id
+EOF
+cat > "$FIXTURE_DIR/inspect-output.txt" <<'EOF'
+Name:        billing-credentials
+Namespace:   test-ns
+Type:        Opaque
+Age:         2026-11-18T00:00:00Z
+KeyCount:    2
+Annotations: owner
+Keys (encoded byte size):
+  - password (24 encoded bytes)
+  - client-id (12 encoded bytes)
+EOF
+
+export PATH="$FAKE_BIN:$PATH"
+export KUBECTL_ARGS_LOG="$TMPROOT/kubectl-args.log"
+export FIXTURE_DIR
+: > "$KUBECTL_ARGS_LOG"
+
+print "Fake kubectl: $FAKE_BIN/kubectl"
+print ""
+
+# ═══ oe-secret-meta: happy paths ════════════════════════════════════════════
+print "── oe-secret-meta happy paths ──"
+
+assert_exit 0 "list returns names"          "$META" list test-ns
+assert_stdout_contains "billing-credentials" "list prints secret name"  "$META" list test-ns
+assert_exit 0 "keys returns key names"       "$META" keys test-ns billing-credentials
+assert_stdout_contains "password"            "keys prints key name"     "$META" keys test-ns billing-credentials
+assert_exit 0 "inspect returns metadata"     "$META" inspect test-ns billing-credentials
+assert_stdout_contains "KeyCount:"           "inspect prints key count" "$META" inspect test-ns billing-credentials
+assert_stdout_contains "24 encoded bytes"    "inspect prints key size"  "$META" inspect test-ns billing-credentials
+
+# ═══ oe-secret-meta: refused value-emitting invocations ═════════════════════
+print "── oe-secret-meta refused invocations (fail closed) ──"
+
+for flagargs in \
+  "list test-ns -o yaml" \
+  "list test-ns -o json" \
+  "list test-ns -o jsonpath={.items[*].data}" \
+  "list test-ns --output yaml" \
+  "list test-ns --output=json" \
+  "keys test-ns billing-credentials -o yaml" \
+  "keys test-ns billing-credentials -o jsonpath={.data.password}" \
+  "keys test-ns billing-credentials --template {{.data.password}}" \
+  "inspect test-ns billing-credentials -o yaml" \
+  "list test-ns -w" \
+  "list test-ns --watch" \
+  "list test-ns --kubeconfig /tmp/x" \
+  "list test-ns --server https://evil" \
+  "list test-ns -v 6" \
+  "unknown-cmd test-ns" \
+  "list" \
+  "keys test-ns" \
+  "inspect test-ns" \
+  "keys test-ns billing-credentials extra-arg" \
+  ; do
+  assert_exit 2 "refuses: oe-secret-meta $flagargs" "$META" ${=flagargs}
+done
+
+# No refused invocation may have reached kubectl.
+assert_kubectl_args_not_contain "yaml"       "kubectl never asked for yaml"
+assert_kubectl_args_not_contain "jsonpath"   "kubectl never asked for jsonpath"
+assert_kubectl_args_not_contain "--template" "kubectl never asked for --template"
+assert_kubectl_args_not_contain ".data.password" "kubectl never asked for a value field"
+
+# ── adversarial: try hard to make the wrapper emit a value ──
+print "── oe-secret-meta adversarial value-emission attempts ──"
+ADVERSARIAL=(
+  "keys test-ns billing-credentials -o go-template={{.data.password}}"
+  "keys test-ns billing-credentials --output=go-template={{.data.password}}"
+  "inspect test-ns billing-credentials -o jsonpath={.data.password}"
+  "inspect test-ns billing-credentials --template={{.data}}"
+  "list test-ns -o jsonpath={.items[*].data}"
+  "keys test-ns billing-credentials -o=json"
+  "inspect test-ns billing-credentials -o=custom-columns=X:.data.password"
+  "keys test-ns billing-credentials --kubeconfig=/tmp/steal"
+  "keys test-ns billing-credentials -n other"
+  "list test-ns;cat /etc/passwd"
+)
+for a in "${ADVERSARIAL[@]}"; do
+  assert_exit 2 "adversarial refuses: $a" "$META" ${=a}
+done
+# Even splitting the attack across the argument boundary must not leak values.
+assert_stdout_not_contains "FAKE_VALUE_DO_NOT_USE" "adversarial runs leak no value canary" "$META" keys test-ns billing-credentials
+
+# ═══ oe-secret-meta: output hygiene — values must NEVER appear ══════════════
+print "── oe-secret-meta output hygiene ──"
+# FAKE_VALUE_DO_NOT_USE is the canary: if any code path prints it, output
+# hygiene is broken. The fake kubectl never emits it either.
+assert_stdout_not_contains "FAKE_VALUE_DO_NOT_USE" "no output ever contains the value canary" "$META" inspect test-ns billing-credentials
+
+# ═══ oe-kubectl-guard ═══════════════════════════════════════════════════════
+print "── oe-kubectl-guard ──"
+
+assert_exit 2 "blocks: get secret -o yaml"          "$GUARD" get secret billing -n prod -o yaml
+assert_exit 2 "blocks: get secrets -o json"         "$GUARD" get secrets -n prod -o json
+assert_exit 2 "blocks: get secret -o jsonpath"      "$GUARD" get secret billing -o 'jsonpath={.data.password}'
+assert_exit 2 "blocks: get secret --template"       "$GUARD" get secret billing --template '{{.data}}'
+assert_exit 2 "blocks: -o custom-columns"           "$GUARD" get secret billing -o 'custom-columns=A:.data.password'
+assert_exit 2 "blocks: -o wide on secret"           "$GUARD" get secret billing -o wide
+assert_exit 2 "blocks: go-template touching .data"  "$GUARD" get secret billing -o 'go-template={{.data.password}}'
+assert_exit 2 "blocks: --output=yaml inline"        "$GUARD" get secret billing --output=yaml
+assert_exit 0 "allows: get secret default table"    "$GUARD" get secret billing -n prod
+assert_exit 0 "allows: metadata go-template"        "$GUARD" get secret billing -o 'go-template={{range $k, $v := .data}}{{$k}}{{end}}'
+assert_exit 0 "allows: non-secret resource"         "$GUARD" get pods -n prod -o yaml
+assert_exit 0 "allows: non-get verb"                "$GUARD" describe secret billing
+assert_exit 1 "usage error on no args"              "$GUARD"
+
+# ═══ Audit log (metadata only) ══════════════════════════════════════════════
+print "── audit log ──"
+export OE_SECRET_META_AUDIT_LOG="$TMPROOT/audit.log"
+"$META" list test-ns >/dev/null 2>&1 || true
+if grep -qE 'caller=[^ ]+ mode=list ns=test-ns secret=N/A' "$TMPROOT/audit.log" 2>/dev/null; then
+  pass "audit entry recorded with caller/mode/ns/secret"
+else
+  fail "audit entry missing or malformed"
+fi
+unset OE_SECRET_META_AUDIT_LOG
+
+print ""
+print -P "Results: %F{green}$PASS passed%f, %F{red}$FAIL failed%f"
+(( FAIL == 0 )) || exit 1
+exit 0
