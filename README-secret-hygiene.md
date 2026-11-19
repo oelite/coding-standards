@@ -11,6 +11,7 @@
 |---|---|
 | `scripts/oe-secret-meta` | Metadata-only secret inspection wrapper (list / keys / inspect) |
 | `scripts/oe-kubectl-guard` | Pre-flight check that blocks value-emitting kubectl invocations on secrets |
+| `scripts/hooks/oelite-guard.sh` (Gate G) | PreToolUse guard: blocks Bash commands that emit secret values (always on for agents) |
 
 ## oe-secret-meta
 
@@ -56,7 +57,7 @@ oe-kubectl-guard get pods -n prod -o yaml                 # exit 0, OK (not a se
 | `-o custom-columns=…` / `-o wide` | refused | BLOCKED |
 | `--template {{.data.*}}` | refused | BLOCKED |
 | `go-template` that prints `.data` values | refused (no such path exists) | BLOCKED |
-| key-only iteration `range $k, $v := .data` printing `$k` | allowed (keys cmd) | allowed |
+| `go-template` key-only iteration (printing `$k`) | allowed (keys cmd) | BLOCKED (guard is conservative; use `oe-secret-meta keys` instead) |
 | unknown flags (`--kubeconfig`, `--server`, `-v`, `-w`, …) | refused (fail closed) | n/a |
 | unknown subcommands | refused (fail closed) | n/a |
 | non-secret resources (`get pods -o yaml`) | n/a | allowed |
@@ -67,7 +68,7 @@ oe-kubectl-guard get pods -n prod -o yaml                 # exit 0, OK (not a se
 coding-standards/scripts/tests/test-oe-secret-meta.sh
 ```
 
-56 assertions (all passing) run against a **fixture-driven fake kubectl** on `PATH` —
+96 assertions (all passing) run against a **fixture-driven fake kubectl** on `PATH` —
 no cluster access, no real secrets. Coverage includes:
 
 - happy paths for all three subcommands (names / keys / metadata + sizes)
@@ -76,7 +77,10 @@ no cluster access, no real secrets. Coverage includes:
 - **10 adversarial value-emission attempts** (inline `=go-template=`, split-argument,
   semicolon-injection shapes) — each refused, output never contains the
   `FAKE_VALUE_DO_NOT_USE` canary
-- oe-kubectl-guard block/allow matrix
+- oe-kubectl-guard block/allow matrix, including the option-placement regression
+  (`-n prod describe secret …` / `--namespace=prod describe secret …` must exit 2)
+- oelite-guard Gate G PreToolUse block/allow matrix (full dumps, `.data` selectors,
+  base64 decoding, `*-secrets` reads, and safe metadata paths)
 - audit-log metadata-only assertion
 
 ## Agent policy

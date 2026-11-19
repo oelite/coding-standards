@@ -26,6 +26,15 @@
 #                         If a shared service is down, the fix is to RESTART the
 #                         shared stack (`./oelite-stack.sh up`), never to create
 #                         a replacement container. See standard 16.
+#   G. SECRET-DATA-EMIT   — Bash commands that can emit Kubernetes Secret VALUES
+#                         (jsonpath/go-template over a `.data` map, `get secret
+#                         -o yaml|json`, `base64 -d` on secret material, direct
+#                         reads of a `*-secrets` data map) are blocked. Agents
+#                         must use the metadata-only wrapper
+#                         `scripts/oe-secret-meta list|keys|inspect`.
+#                         Conservative: fires only when a secret subject AND a
+#                         value-emitting shape are both present, so ordinary
+#                         kubectl use is unaffected. Incidents #1048/#1051/#1902.
 #
 # Payload shape (stdin, normalised by this script):
 #   Claude Code: { "tool_name": "Write|Edit|MultiEdit|Bash", "tool_input": {...} }
@@ -344,6 +353,26 @@ Fix (need the shared services up?):
 
 If the shared stack is down, RESTART IT — do not create a replacement.
 See standard 16-SHARED-LOCAL-INFRASTRUCTURE.md."
+      ;;
+    secret-data-emit)
+      body="This command can emit Kubernetes Secret data, or decode/base64 secret
+material. That is how secret values reach session transcripts and MR comments
+(incidents #1048, #1051, #1902).
+
+Agents MUST use the metadata-only wrapper instead — it prints key names and
+metadata ONLY and refuses every value-emitting flag:
+
+  coding-standards/scripts/oe-secret-meta list    <namespace>
+  coding-standards/scripts/oe-secret-meta keys    <namespace> <secret>
+  coding-standards/scripts/oe-secret-meta inspect <namespace> <secret>
+
+For a non-Kubernetes command, one can pre-check it with:
+  coding-standards/scripts/oe-kubectl-guard <kubectl-args...>
+
+Only key NAMES, encoded byte sizes, type, age and annotations are permitted.
+Never read, print, base64-decode or jsonpath a secret data map.
+
+HUMAN BYPASS: OELITE_HUMAN=1 (intentional human maintenance only)."
       ;;
     *)
       body="(unknown reason)"
@@ -680,6 +709,75 @@ if [[ -e "$ROOT/.git" ]] && is_ws_git_cmd; then
   if [[ "$ws_target" == "$ROOT" ]]; then
     block "$CMD" "workspace-root-git" "Bash(git)"
   fi
+fi
+
+# ── Gate G (Bash): block commands that can emit Kubernetes Secret VALUES ────
+# Incidents #1048, #1051, #1902: agents ran kubectl reads over secret data maps
+# and printed the values into session transcripts / MR comments. This gate
+# blocks the dangerous shapes:
+#   - kubectl ... secret ... -o yaml|json|wide           (full data-map dump)
+#   - kubectl ... secret ... jsonpath / go-template / --template over .data
+#   - kubectl ... describe secret ...                    (decoded hints)
+#   - kubectl ... secret ... --raw <api-path>
+#   - base64 -d / --decode fed with secret material
+#   - direct reads of a *-secrets data map with a value-rendering reader
+# Conservative: fires only when a secret SUBJECT and a value-emitting SHAPE
+# are both present. Ordinary kubectl use (pods, `get secret` table, `-o name`)
+# is unaffected. Companion pre-flight checker: scripts/oe-kubectl-guard.
+
+# lowercase helper (bash-3.2-safe: no ${var,,} on old bash)
+to_lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# (1) kubectl reading a secret resource with a value-emitting format.
+# Regexes are stored in variables to avoid bash parsing issues with
+# unquoted () in [[ =~ ]] (bash treats them as grouping, not regex).
+is_kubectl_secret_dump() {
+  local lc="$1"
+  local re_kubectl='(^|[[:space:]|;&])kubectl[[:space:]]'
+  local re_output='(-o|--output)[[:space:]]*=?[[:space:]]*(yaml|json|wide|yamlstream)'
+  local re_describe='(^|[[:space:]|;&])describe([[:space:]]|$)'
+  [[ "$lc" =~ $re_kubectl ]] || return 1
+  [[ "$lc" == *secret* ]] || return 1
+  # full data-map dump: -o yaml | json | wide | yamlstream (all spellings)
+  if [[ "$lc" =~ $re_output ]]; then return 0; fi
+  # selector over data: jsonpath / go-template / --template / custom-columns
+  # that touches .data
+  if [[ "$lc" == *data* ]]; then
+    if [[ "$lc" == *jsonpath* || "$lc" == *go-template* || "$lc" == *--template* || "$lc" == *custom-columns* ]]; then return 0; fi
+  fi
+  # describe a secret (any option placement), or --raw API access on a secret
+  if [[ "$lc" =~ $re_describe ]]; then return 0; fi
+  if [[ "$lc" == *--raw* ]]; then return 0; fi
+  return 1
+}
+
+# (2) base64-decode fed from secret material.
+is_secret_base64_decode() {
+  local lc="$1"
+  local re_b64='base64[[:space:]]+(-d|--decode|-d=|--decode=)'
+  [[ "$lc" == *base64* ]] || return 1
+  [[ "$lc" =~ $re_b64 ]] || return 1
+  # only when secret material is in scope (secret read, *-secrets resource,
+  # a *_B64 secret variable, or a pipeline from a secret command)
+  [[ "$lc" == *secret* || "$lc" == *_b64* ]] || return 1
+  return 0
+}
+
+# (3) direct read of a *-secrets data map with a value-rendering reader.
+is_secrets_map_read() {
+  local lc="$1"
+  local re_secrets='[a-z0-9_-]+-secrets'
+  local re_reader='(^|[[:space:]|;&])(cat|bat|less|more|head|tail|xxd|base64|jq|yq)[[:space:]]'
+  [[ "$lc" =~ $re_secrets ]] || return 1
+  [[ "$lc" =~ $re_reader ]] || return 1
+  return 0
+}
+
+CMD_LC="$(to_lower "$CMD")"
+if is_kubectl_secret_dump "$CMD_LC" \
+   || is_secret_base64_decode "$CMD_LC" \
+   || is_secrets_map_read "$CMD_LC"; then
+  block "$CMD" "secret-data-emit" "Bash(secret-data-map)"
 fi
 
 exit 0

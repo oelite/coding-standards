@@ -225,6 +225,8 @@ assert_exit 2 "blocks: unknown -o format"           "$GUARD" get secret billing 
 assert_exit 2 "blocks: dangling -o"                 "$GUARD" get secret billing -o
 assert_exit 2 "blocks: -t shorthand template"       "$GUARD" get secret billing -t '{{.data}}'
 assert_exit 2 "blocks: describe secret"             "$GUARD" describe secret billing
+assert_exit 2 "blocks: options before describe"       "$GUARD" -n prod describe secret billing
+assert_exit 2 "blocks: namespace flag before describe" "$GUARD" --namespace=prod describe secret billing
 
 # ── Allowed metadata-safe paths ──
 assert_exit 0 "allows: get secret default table"    "$GUARD" get secret billing -n prod
@@ -251,6 +253,52 @@ assert_stdout_not_contains "FAKE_VALUE_DO_NOT_USE" "blocked secret read leaks no
   env PATH="$CANARY_BIN:$PATH" "$GUARD" get secret billing -o yaml
 assert_stdout_not_contains "FAKE_VALUE_DO_NOT_USE" "blocked B4 go-template leaks no value canary" \
   env PATH="$CANARY_BIN:$PATH" "$GUARD" get secret billing -o 'go-template={{range $k,$v := .data}}{{$v}}{{end}}'
+
+# ═══ Gate G (oelite-guard.sh): block commands that emit secret values ═══════
+print "── Gate G (oelite-guard.sh) regression tests ──"
+
+# Exercise the REAL guard via its PreToolUse Bash payload contract. A command
+# that Gate G blocks exits 2 and names the reason "secret-data-emit" on stderr;
+# an allowed command exits 0. jq is a guard dependency (already required).
+REAL_GUARD="$SCRIPT_DIR/../hooks/oelite-guard.sh"
+
+assert_gate_g_blocks() {
+  local cmd="$1" desc="$2" rc=0 err=""
+  err="$(jq -nc --arg c "$cmd" '{tool_name:"Bash",tool_input:{command:$c}}' \
+        | bash "$REAL_GUARD" 2>&1 >/dev/null)" || rc=$?
+  if (( rc == 2 )) && print -r -- "$err" | grep -q 'secret-data-emit'; then
+    pass "$desc"
+  else
+    fail "$desc (rc=$rc, reason not secret-data-emit)"
+  fi
+}
+
+assert_gate_g_allows() {
+  local cmd="$1" desc="$2" rc=0
+  jq -nc --arg c "$cmd" '{tool_name:"Bash",tool_input:{command:$c}}' \
+    | bash "$REAL_GUARD" >/dev/null 2>&1 || rc=$?
+  if (( rc == 0 )); then pass "$desc"; else fail "$desc (rc=$rc)"; fi
+}
+
+# Blocked cases (Gate G — bite-proof: each MUST be blocked)
+assert_gate_g_blocks "kubectl get secret billing -o yaml"                          "G blocks: get secret -o yaml"
+assert_gate_g_blocks "kubectl get secrets -n oelite-uat -o json"                   "G blocks: get secrets -o json"
+assert_gate_g_blocks "kubectl get secret billing -o jsonpath='{.data.password}'"   "G blocks: jsonpath over .data"
+assert_gate_g_blocks "kubectl get secret billing --template '{{.data}}'"           "G blocks: --template over .data"
+assert_gate_g_blocks "kubectl get secret billing -o go-template='{{.data}}'"       "G blocks: go-template over .data"
+assert_gate_g_blocks "kubectl describe secret billing"                             "G blocks: describe secret"
+assert_gate_g_blocks "kubectl -n oelite-uat describe secret billing"               "G blocks: -n <ns> describe secret"
+assert_gate_g_blocks "kubectl --namespace=oelite-uat describe secret billing"      "G blocks: --namespace= describe secret"
+assert_gate_g_blocks "kubectl get secret billing --raw /api/v1/namespaces/x/secrets/billing" "G blocks: --raw secret path"
+assert_gate_g_blocks "echo \$MY_SECRET_B64 | base64 -d"                            "G blocks: base64 -d secret material"
+assert_gate_g_blocks "cat my-app-secrets.json | jq '.data'"                        "G blocks: read *-secrets data map"
+
+# Allowed cases (Gate G — safe paths MUST pass)
+assert_gate_g_allows "kubectl get pods -n prod -o yaml"        "G allows: kubectl get pods -o yaml"
+assert_gate_g_allows "kubectl get secret billing -n prod"      "G allows: get secret default table"
+assert_gate_g_allows "kubectl get secret billing -o name"      "G allows: get secret -o name"
+assert_gate_g_allows "kubectl describe configmap billing"      "G allows: describe configmap"
+assert_gate_g_allows "cat appsettings.json"                    "G allows: cat non-secrets file"
 
 # ═══ Audit log (metadata only) ══════════════════════════════════════════════
 print "── audit log ──"
