@@ -18,6 +18,9 @@
 #   6. no false VERIFIED when a resolving family has no pre-deny reachability
 #   7. post-deny verification failure reports a PROVEN rollback only when cleanup
 #      succeeds; otherwise state is retained and the run fails
+#   8. rule-insertion failure rolls back earlier rules when cleanup is proven, or
+#      retains state and returns a retry command when it is not
+#   9. a quote-containing FQDN is inert shell data (no inner command injection)
 #
 # These fixtures prove control flow only. Real IPv6 acceptance requires an
 # operator-provided IPv6-enabled network with routable IPv6 and pre-deny curl -6.
@@ -79,6 +82,9 @@ touch "\$rules"
 op="\$1"; shift
 case "\$op" in
   -I)
+    n=0; [ ! -f "\$SHIM_STATE/inserts" ] || n=\$(cat "\$SHIM_STATE/inserts")
+    n=\$((n + 1)); printf '%s\n' "\$n" > "\$SHIM_STATE/inserts"
+    [ "\${SHIM_FAIL_INSERT_AT:-0}" != "\$n" ] || exit 1
     [ "\${1:-}" = "OUTPUT" ] && shift
     [ "\${1:-}" = "1" ] && shift
     rest="\$*"
@@ -130,9 +136,9 @@ chmod +x "$SHIM_BIN/docker"
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 reset_shim() {
-  rm -f "$SHIM_STATE"/iptables.rules "$SHIM_STATE"/ip6tables.rules
+  rm -f "$SHIM_STATE"/iptables.rules "$SHIM_STATE"/ip6tables.rules "$SHIM_STATE"/inserts
   rm -rf "$STATE"; mkdir -p "$STATE"
-  unset SHIM_AHOSTSV4 SHIM_AHOSTSV6 SHIM_HOSTS SHIM_V4_OK SHIM_V6_OK SHIM_LIST_FAIL SHIM_DEL_FAIL SHIM_FORCE_REACHABLE SHIM_STICKY
+  unset SHIM_AHOSTSV4 SHIM_AHOSTSV6 SHIM_HOSTS SHIM_V4_OK SHIM_V6_OK SHIM_LIST_FAIL SHIM_DEL_FAIL SHIM_FORCE_REACHABLE SHIM_STICKY SHIM_FAIL_INSERT_AT
   unset OE_EGRESS_DENY_STRICT_FAMILIES
 }
 count_in() { local n; n="$(grep -c "$1" "$2" 2>/dev/null)"; echo "${n:-0}"; }
@@ -219,6 +225,33 @@ v6rules="$(count_in . "$SHIM_STATE/ip6tables.rules")"
 [ "$v6rules" = 1 ] && pass "expanded IPv6 denied as /128" || fail "expected 1 IPv6 rule, got $v6rules"
 if grep -q 'VERIFIED.*IPv6' <<<"$OUT"; then pass "expanded IPv6 verified"; else fail "expanded IPv6 not verified: $OUT"; fi
 
+echo "Scenario 3c: compressed IPv6 forms with empty sides are denied (Bash 3.2 set -u)"
+reset_shim
+export SHIM_AHOSTSV4="104.18.94.41"
+export SHIM_AHOSTSV6="::1 2606:4700:: 2001:db8::1 2606:4700:4700:0000:0000:0000:0000:1111"
+export SHIM_V4_OK=1 SHIM_V6_OK=1
+run_h on testctr
+[ "$RC" = 0 ] && pass "on succeeds with compressed and full IPv6 forms" || fail "on failed with compressed IPv6: $OUT"
+for address in ::1 2606:4700:: 2001:db8::1 2606:4700:4700:0000:0000:0000:0000:1111; do
+  if grep -Fq -- "-d $address/128" "$SHIM_STATE/ip6tables.rules" 2>/dev/null && grep -Fxq "IP6=$address" "$STATE/testctr.state"; then
+    pass "$address inserted and recorded as IPv6 /128"
+  else
+    fail "$address not inserted and recorded: $OUT"
+  fi
+done
+run_h off testctr
+[ "$RC" = 0 ] && [ ! -s "$SHIM_STATE/ip6tables.rules" ] && pass "compressed IPv6 rules removed" || fail "compressed IPv6 cleanup failed: $OUT"
+
+echo "Scenario 3d: quote-containing FQDN is inert shell data"
+reset_shim
+export SHIM_AHOSTSV4="104.18.94.41" SHIM_V4_OK=1
+injection_marker="$SANDBOX/injected-marker"
+malicious="example.com'; touch '$injection_marker'; : '"
+run_h on testctr "$malicious"
+[ "$RC" = 0 ] && [ ! -e "$injection_marker" ] && pass "FQDN quote cannot execute inner shell commands" || fail "FQDN injection test failed: $OUT"
+run_h off testctr
+[ "$RC" = 0 ] && pass "injection test rules cleaned" || fail "injection test cleanup failed: $OUT"
+
 # ── 4. cleanup del/sweep fail-closed ────────────────────────────────────────
 echo "Scenario 4: cleanup fail-closed when a rule listing errors"
 reset_shim
@@ -274,6 +307,23 @@ if grep -q 'rollback PROVEN' <<<"$OUT"; then fail "failed rollback falsely repor
 unset SHIM_DEL_FAIL SHIM_FORCE_REACHABLE
 run_h off testctr
 [ "$RC" = 0 ] && [ ! -f "$STATE/testctr.state" ] && pass "failed rollback can be retried" || fail "rollback cleanup retry failed: $OUT"
+
+echo "Scenario 4e: insertion failure rolls back proven or retains state"
+reset_shim
+export SHIM_AHOSTSV4="104.18.94.41" SHIM_FAIL_INSERT_AT=1
+run_h on testctr
+[ "$RC" != 0 ] && grep -q 'rollback PROVEN' <<<"$OUT" && [ ! -f "$STATE/testctr.state" ] && [ ! -s "$SHIM_STATE/iptables.rules" ] && pass "first-insert failure reports proven rollback" || fail "first-insert failure not proven: $OUT"
+reset_shim
+export SHIM_AHOSTSV4="104.18.94.41 104.18.95.41" SHIM_AHOSTSV6="2001:db8::1" SHIM_FAIL_INSERT_AT=3
+run_h on testctr
+[ "$RC" != 0 ] && grep -q 'rollback PROVEN' <<<"$OUT" && [ ! -f "$STATE/testctr.state" ] && [ ! -s "$SHIM_STATE/iptables.rules" ] && pass "later-insert failure rolls back earlier rules" || fail "later-insert failure not rolled back: $OUT"
+reset_shim
+export SHIM_AHOSTSV4="104.18.94.41 104.18.95.41" SHIM_AHOSTSV6="2001:db8::1" SHIM_FAIL_INSERT_AT=3 SHIM_DEL_FAIL=1
+run_h on testctr
+[ "$RC" != 0 ] && grep -q 'rollback could NOT be proven' <<<"$OUT" && [ -f "$STATE/testctr.state" ] && [ -s "$SHIM_STATE/iptables.rules" ] && pass "unproven rollback retains state and residual rules" || fail "unproven rollback masked: $OUT"
+unset SHIM_DEL_FAIL SHIM_FAIL_INSERT_AT
+run_h off testctr
+[ "$RC" = 0 ] && [ ! -f "$STATE/testctr.state" ] && pass "insertion-failure rollback can be retried" || fail "insertion rollback retry failed: $OUT"
 
 # ── 5. executable entrypoint ────────────────────────────────────────────────
 echo "Scenario 5: executable entrypoint"

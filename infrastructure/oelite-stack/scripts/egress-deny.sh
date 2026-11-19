@@ -89,7 +89,10 @@ family_reachable() {
     6) flag="-6" ;;
     *) return 1 ;;
   esac
-  docker exec "$c" sh -c "command -v curl >/dev/null 2>&1 && curl $flag -sS --connect-timeout 3 -o /dev/null 'https://$fqdn/' 2>/dev/null"
+  # The FQDN is passed as a positional argument, never interpolated into the
+  # inner shell text, so a quote-containing FQDN cannot alter the command.
+  docker exec "$c" sh -c 'command -v curl >/dev/null 2>&1 && curl "$1" -sS --connect-timeout 3 -o /dev/null "https://$2/" 2>/dev/null' \
+    _ "$flag" "$fqdn"
 }
 
 is_ipv4() {
@@ -106,6 +109,7 @@ is_ipv4() {
 # compression, group width, and hexadecimal case (e.g. ::0:ffff:1:2).
 ipv6_canonical() {
   local a="$1" left right group canon="" count=0 pad i
+  local left_count=0 right_count=0
   local IFS=:
   local -a left_groups=() right_groups=() groups=()
 
@@ -116,18 +120,29 @@ ipv6_canonical() {
   if [[ "$a" == *::* ]]; then
     left="${a%%::*}"
     right="${a#*::}"
-    [ -z "$left" ] || read -r -a left_groups <<< "$left"
-    [ -z "$right" ] || read -r -a right_groups <<< "$right"
-    count=$(( ${#left_groups[@]} + ${#right_groups[@]} ))
+    if [ -n "$left" ]; then
+      read -r -a left_groups <<< "$left"
+      left_count=${#left_groups[@]}
+    fi
+    if [ -n "$right" ]; then
+      read -r -a right_groups <<< "$right"
+      right_count=${#right_groups[@]}
+    fi
+    count=$((left_count + right_count))
     [ "$count" -le 7 ] || return 1
     pad=$((8 - count))
-    groups=("${left_groups[@]}")
+    groups=()
+    if [ "$left_count" -gt 0 ]; then
+      groups=("${left_groups[@]}")
+    fi
     i=0
     while [ "$i" -lt "$pad" ]; do
       groups+=(0)
       i=$((i + 1))
     done
-    groups+=("${right_groups[@]}")
+    if [ "$right_count" -gt 0 ]; then
+      groups+=("${right_groups[@]}")
+    fi
   else
     [[ "$a" != :* && "$a" != *: ]] || return 1
     read -r -a groups <<< "$a"
@@ -181,15 +196,19 @@ resolve_in_container() {
   # not merely when it fails.
   case "$family" in
     4)
-      addrs="$(docker exec "$c" sh -c "getent ahostsv4 '$fqdn' 2>/dev/null | awk '{print \$1}' | grep -v ':' | sort -u" || true)"
+      addrs="$(docker exec "$c" sh -c 'getent ahostsv4 "$1" 2>/dev/null | awk "{print \$1}" | grep -v ":" | sort -u' \
+        _ "$fqdn" || true)"
       if [ -z "$addrs" ]; then
-        addrs="$(docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}' | grep -v ':' | sort -u" || true)"
+        addrs="$(docker exec "$c" sh -c 'getent hosts "$1" 2>/dev/null | awk "{print \$1}" | grep -v ":" | sort -u' \
+          _ "$fqdn" || true)"
       fi
       ;;
     6)
-      addrs="$(docker exec "$c" sh -c "getent ahostsv6 '$fqdn' 2>/dev/null | awk '{print \$1}' | grep ':' | sort -u" || true)"
+      addrs="$(docker exec "$c" sh -c 'getent ahostsv6 "$1" 2>/dev/null | awk "{print \$1}" | grep ":" | sort -u' \
+        _ "$fqdn" || true)"
       if [ -z "$addrs" ]; then
-        addrs="$(docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}' | grep ':' | sort -u" || true)"
+        addrs="$(docker exec "$c" sh -c 'getent hosts "$1" 2>/dev/null | awk "{print \$1}" | grep ":" | sort -u' \
+          _ "$fqdn" || true)"
       fi
       ;;
   esac
@@ -237,6 +256,25 @@ $rules
 EOF
   done
   return $rc
+}
+
+# Insert one deny rule. On failure, attempt a PROVEN rollback of any rules already
+# applied (both families marker-free). If cleanup cannot be proven, retain state
+# and return a retry command — never leave partially applied rules undocumented.
+insert_or_rollback() {
+  local c="$1" family="$2" hint=""
+  shift 2
+  if [ "$family" = "6" ]; then
+    hint=" + ip6tables"
+    container_ip6tables "$c" -I OUTPUT 1 "$@" >/dev/null 2>&1 && return 0
+  else
+    container_iptables "$c" -I OUTPUT 1 "$@" >/dev/null 2>&1 && return 0
+  fi
+  err "failed to insert IPv$family deny rule in '$c' (needs NET_ADMIN$hint)"
+  if cmd_off "$c" >/dev/null 2>&1; then
+    die "rule insertion failed over IPv$family; rollback PROVEN — '$c' is marker-free"
+  fi
+  die "rule insertion failed over IPv$family AND rollback could NOT be proven — partial rules/state retained in '$c'; retry with: $0 off $c"
 }
 
 # After a post-deny verification failure, remove the rules we just applied.
@@ -328,8 +366,7 @@ EOF
   while IFS= read -r ip; do
     [ -n "$ip" ] || continue
     prefix="/32"
-    container_iptables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
-      || die "failed to insert iptables rule in '$c' (needs NET_ADMIN)"
+    insert_or_rollback "$c" 4 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT
     echo "IP4=$ip" >> "$sf"
     applied=$((applied+1))
     log "DENY  $fqdn ($ip$prefix) tcp/$DENY_PORT inside '$c'"
@@ -341,8 +378,7 @@ EOF
   while IFS= read -r ip; do
     [ -n "$ip" ] || continue
     prefix="/128"
-    container_ip6tables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
-      || die "failed to insert ip6tables rule in '$c' (needs NET_ADMIN + ip6tables)"
+    insert_or_rollback "$c" 6 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT
     echo "IP6=$ip" >> "$sf"
     applied=$((applied+1))
     log "DENY  $fqdn ($ip$prefix) tcp/$DENY_PORT inside '$c'"
