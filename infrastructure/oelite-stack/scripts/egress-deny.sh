@@ -1,5 +1,5 @@
 #!/bin/bash
-# OElite Shared Stack — Test-Only Egress Deny Harness (issue #222, parent #140 / BR-14-008)
+# OElite Shared Stack — Test-Only Egress Deny Harness (issue #222/#142, parent #140 / BR-14-008)
 #
 # Scoped network-layer egress deny for OUTAGE-journey E2E testing.
 # Deliberately NOT machine-wide: rules are injected INSIDE a named Docker
@@ -14,14 +14,37 @@
 #   ./egress-deny.sh status [container]        # list active deny rules
 #   ./egress-deny.sh verify-clean              # exit 0 iff no recorded deny rules remain anywhere
 #
-# Real-transport guarantee: `on` self-verifies from INSIDE the container that
-# HTTPS to the fqdn now fails; it refuses to report success otherwise.
+# Address families (issue #142):
+#   - IPv4 A records are denied as /32 with `iptables`.
+#   - IPv6 AAAA records are denied as /128 with `ip6tables` — the IPv4 `iptables`
+#     command rejects an IPv6 destination ("invalid mask `128' specified").
+#   - Family resolution prefers `getent ahostsv4` / `getent ahostsv6`; because
+#     glibc suppresses `getent ahostsv6` output when the host has no IPv6 address
+#     configured, the family-filtered `getent hosts` fallback runs whenever the
+#     preferred lookup returns NO output (not merely on non-zero exit).
+#   - IPv4-mapped IPv6 answers (::ffff:a.b.c.d / ::ffff:xxxx:xxxx) and malformed
+#     values are rejected and never turned into rules.
+#
+# Truthful verification (issue #142):
+#   - Each resolving family is probed for reachability BEFORE the deny. A family
+#     is only reported VERIFIED when it was reachable before and unreachable after
+#     — a real deny-caused transport failure, not a no-route false positive.
+#   - A family that resolves but has no pre-deny connectivity is recorded as
+#     NOT-EXERCISED (never reported as verified). Set OE_EGRESS_DENY_STRICT_FAMILIES=1
+#     to make such a run fail closed instead — required for both-family acceptance
+#     evidence.
+#   - A real dual-stack acceptance needs an IPv6-enabled Docker network with a
+#     routable global IPv6 address/route; without it, IPv6 denial cannot be proven.
 #
 # Safety properties:
 #   - Rules carry comment marker OE-EGRESS-DENY-<token>; only self-applied
 #     rules are ever listed/removed.
 #   - State file per container under STATE_DIR (default /tmp/oelite-egress-deny)
-#     records exactly which rules were applied → idempotent, crash-safe cleanup.
+#     records exactly which rules were actually inserted → idempotent, crash-safe cleanup.
+#   - Cleanup is fail-closed: a rule listing that errors (as opposed to returning
+#     no output) means cleanup cannot be proven; `off` returns non-zero and RETAINS
+#     the state file for retry. State is removed only after both families are
+#     proven marker-free.
 #   - /32 destination matches for IPv4, /128 for IPv6; dport 443 only; OUTPUT chain only.
 #   - No secrets, tokens, env values, or .env contents are ever logged —
 #     only container name, fqdn, IPs and rule indices.
@@ -49,6 +72,59 @@ container_iptables() {
   docker exec "$c" iptables "$@"
 }
 
+container_ip6tables() {
+  local c="$1"; shift
+  docker exec "$c" ip6tables "$@"
+}
+
+have_ip6tables() {
+  local c="$1"
+  docker exec "$c" sh -c 'command -v ip6tables >/dev/null 2>&1'
+}
+
+family_reachable() {
+  local c="$1" fqdn="$2" family="$3" flag
+  case "$family" in
+    4) flag="-4" ;;
+    6) flag="-6" ;;
+    *) return 1 ;;
+  esac
+  docker exec "$c" sh -c "command -v curl >/dev/null 2>&1 && curl $flag -sS --connect-timeout 3 -o /dev/null 'https://$fqdn/' 2>/dev/null"
+}
+
+is_ipv4() {
+  local a="$1" o
+  [[ "$a" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  for o in "${BASH_REMATCH[@]:1}"; do
+    [ "$o" -le 255 ] || return 1
+  done
+  return 0
+}
+
+is_ipv6() {
+  local a="$1" g
+  [ -n "$a" ] || return 1
+  case "$a" in
+    *.*) return 1 ;;                    # dotted quad — includes IPv4-mapped ::ffff:a.b.c.d
+    *[!0-9a-fA-F:]*) return 1 ;;        # only hex digits and colons
+    *:*) : ;;                           # must contain at least one colon
+    *) return 1 ;;
+  esac
+  case "$a" in
+    ::ffff:*) return 1 ;;               # IPv4-mapped IPv6 (hex form ::ffff:xxxx:xxxx)
+    ::)       return 1 ;;               # unspecified address
+  esac
+  local rest="${a/::/}"
+  case "$rest" in *::*) return 1 ;; esac          # at most one '::'
+  local dq="${a//[^:]/}"
+  [ "${#dq}" -le 8 ] || return 1                  # at most 8 colons
+  local IFS=':'
+  for g in $a; do
+    [ "${#g}" -le 4 ] || return 1
+  done
+  return 0
+}
+
 state_file() {
   local c="$1"
   # sanitize container name into a filesystem-safe token
@@ -65,26 +141,78 @@ session_token() {
 }
 
 resolve_in_container() {
-  local c="$1" fqdn="$2" family="$3"
+  local c="$1" fqdn="$2" family="$3" addrs=""
   # Resolve from inside the container's netns so we deny what THAT container sees.
-  # Prefer address-family-specific lookups (ahostsv4 / ahostsv6) so a dual-stack
-  # netns that returns IPv6-only from `getent hosts` still yields IPv4 A records,
-  # and vice-versa. Fall back to getent hosts filtered by family.
+  # Prefer the address-family-specific lookup (ahostsv4 / ahostsv6), but glibc
+  # SUPPRESSES ahostsv6 answers when the host has no IPv6 address configured
+  # (AI_ADDRCONFIG-like behaviour) — it exits 0 with NO output even though
+  # `getent hosts` still returns AAAA records. The family-filtered `getent hosts`
+  # fallback must therefore run whenever the preferred lookup yields no output,
+  # not merely when it fails.
   case "$family" in
     4)
-      docker exec "$c" sh -c "getent ahostsv4 '$fqdn' 2>/dev/null | awk '{print \$1}' | sort -u" \
-        || docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}' | grep -E '^[0-9]' | sort -u" || true
+      addrs="$(docker exec "$c" sh -c "getent ahostsv4 '$fqdn' 2>/dev/null | awk '{print \$1}' | grep -v ':' | sort -u" || true)"
+      if [ -z "$addrs" ]; then
+        addrs="$(docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}' | grep -v ':' | sort -u" || true)"
+      fi
       ;;
     6)
-      docker exec "$c" sh -c "getent ahostsv6 '$fqdn' 2>/dev/null | awk '{print \$1}' | sort -u" \
-        || docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}' | grep ':' | sort -u" || true
+      addrs="$(docker exec "$c" sh -c "getent ahostsv6 '$fqdn' 2>/dev/null | awk '{print \$1}' | grep ':' | sort -u" || true)"
+      if [ -z "$addrs" ]; then
+        addrs="$(docker exec "$c" sh -c "getent hosts '$fqdn' 2>/dev/null | awk '{print \$1}' | grep ':' | sort -u" || true)"
+      fi
       ;;
   esac
+  printf '%s\n' "$addrs"
+}
+
+# List marker-carrying OUTPUT rules for one family as `-D OUTPUT ...` lines.
+# Returns 0 only when the rule listing command itself succeeded (output may be
+# empty). Returns 1 when the listing errored — the caller must NOT treat that as
+# "no rules", because cleanup cannot be proven without a successful listing.
+list_marked_rules() {
+  local c="$1" family="$2" token out rc=0
+  token="$(session_token "$c")"
+  if [ "$family" = "6" ]; then
+    # A missing binary or failed exec cannot prove that no IPv6 rule exists.
+    have_ip6tables "$c" || return 1
+    out="$(container_ip6tables "$c" -S OUTPUT 2>/dev/null)" || rc=1
+  else
+    out="$(container_iptables "$c" -S OUTPUT 2>/dev/null)" || rc=1
+  fi
+  [ "$rc" -eq 0 ] || return 1
+  printf '%s\n' "$out" | grep -F -- "$token" | sed 's/^-A OUTPUT /-D OUTPUT /' || true
+  return 0
+}
+
+# Delete every marker-carrying rule in BOTH families. Returns 1 if a listing or a
+# deletion command errored. Never reports success when it could not verify.
+sweep_marked_rules() {
+  local c="$1" family del rules rc=0
+  for family in 4 6; do
+    if ! rules="$(list_marked_rules "$c" "$family")"; then
+      err "could not list marker rules (family $family) in '$c'"
+      rc=1
+      continue
+    fi
+    while IFS= read -r del; do
+      [ -n "$del" ] || continue
+      if [ "$family" = "6" ]; then
+        container_ip6tables "$c" $del >/dev/null 2>&1 || rc=1
+      else
+        container_iptables "$c" $del >/dev/null 2>&1 || rc=1
+      fi
+    done <<EOF
+$rules
+EOF
+  done
+  return $rc
 }
 
 cmd_on() {
   local c="$1"; shift
   local fqdn="${1:-$DEFAULT_FQDN}"
+  local strict="${OE_EGRESS_DENY_STRICT_FAMILIES:-0}"
 
   require_container "$c"
 
@@ -97,14 +225,35 @@ cmd_on() {
     exit 1
   fi
 
-  # Resolve both families from inside the container's netns. Prefer ahostsv4 /
-  # ahostsv6 so an IPv6-only `getent hosts` answer no longer starves IPv4 denial,
-  # and never silently leave a resolving family open.
+  # Resolve both families from inside the container's netns. An IPv6-only
+  # `getent hosts` answer must not starve IPv4 denial, and a resolving family is
+  # never silently left open.
   local ips4 ips6
   ips4="$(resolve_in_container "$c" "$fqdn" 4)"
   ips6="$(resolve_in_container "$c" "$fqdn" 6)"
   [ -n "$ips4" ] || [ -n "$ips6" ] \
     || die "no IPv4 or IPv6 addresses resolved for '$fqdn' from inside container '$c'"
+
+  if [ -n "$ips6" ]; then
+    have_ip6tables "$c" \
+      || die "IPv6 (AAAA) resolves for '$fqdn' but container '$c' has no ip6tables binary — cannot deny IPv6 /128 (install ip6tables)"
+  fi
+
+  # Pre-deny reachability baseline per resolving family. Without a reachable
+  # baseline a post-deny curl failure could be environmental (e.g. no IPv6 route)
+  # rather than deny-caused, which would be a false verification.
+  local v4_ok=0 v6_ok=0
+  if [ -n "$ips4" ] && family_reachable "$c" "$fqdn" 4; then v4_ok=1; fi
+  if [ -n "$ips6" ] && family_reachable "$c" "$fqdn" 6; then v6_ok=1; fi
+
+  if [ "$strict" = "1" ]; then
+    if [ -n "$ips4" ] && [ "$v4_ok" = "0" ]; then
+      die "strict: IPv4 resolves for '$fqdn' but is not reachable from '$c' before deny — cannot produce real IPv4 denial evidence"
+    fi
+    if [ -n "$ips6" ] && [ "$v6_ok" = "0" ]; then
+      die "strict: IPv6 (AAAA) resolves for '$fqdn' but is not reachable from '$c' before deny — cannot produce real IPv6 denial evidence. Required operator environment: an IPv6-enabled Docker network with a routable global IPv6 address/route"
+    fi
+  fi
 
   mkdir -p "$STATE_DIR"
   local sf
@@ -113,11 +262,13 @@ cmd_on() {
 
   local applied=0 ip prefix
 
-  # Deny IPv4 A records as /32.
-  local ip
+  # Deny IPv4 A records as /32 with iptables.
   while IFS= read -r ip; do
     [ -n "$ip" ] || continue
-    case "$ip" in *:* ) continue ;; esac   # skip any v6 leakage into v4 list
+    if ! is_ipv4 "$ip"; then
+      log "SKIP  malformed IPv4 candidate '$ip' for '$fqdn' (not denied)"
+      continue
+    fi
     prefix="/32"
     container_iptables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
       || die "failed to insert iptables rule in '$c' (needs NET_ADMIN)"
@@ -128,13 +279,16 @@ cmd_on() {
 $ips4
 EOF
 
-  # Deny IPv6 AAAA records as /128 (never silently leave v6 open when v6 resolves).
+  # Deny IPv6 AAAA records as /128 with ip6tables (iptables rejects IPv6 masks).
   while IFS= read -r ip; do
     [ -n "$ip" ] || continue
-    case "$ip" in *[!0-9a-fA-F:]* ) continue ;; esac   # skip non-v6 leakage
+    if ! is_ipv6 "$ip"; then
+      log "SKIP  malformed or IPv4-mapped IPv6 candidate '$ip' for '$fqdn' (not denied)"
+      continue
+    fi
     prefix="/128"
-    container_iptables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
-      || die "failed to insert iptables rule in '$c' (needs NET_ADMIN)"
+    container_ip6tables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
+      || die "failed to insert ip6tables rule in '$c' (needs NET_ADMIN + ip6tables)"
     echo "IP6=$ip" >> "$sf"
     applied=$((applied+1))
     log "DENY  $fqdn ($ip$prefix) tcp/$DENY_PORT inside '$c'"
@@ -142,27 +296,38 @@ EOF
 $ips6
 EOF
 
-  [ "$applied" -gt 0 ] || die "no addresses resolved for '$fqdn' — nothing to deny"
+  [ "$applied" -gt 0 ] || die "no valid IPv4 or IPv6 addresses resolved for '$fqdn' — nothing to deny"
   echo "RULES=$applied" >> "$sf"
   echo "FQDN=$fqdn" >> "$sf"
 
-  # Real-transport self-verification from INSIDE the container, per family that
-  # resolved. HTTPS must fail over every denied family; otherwise roll back.
+  # Real-transport self-verification, per family. The pre-deny baselines above
+  # make a post-deny failure a genuine deny-caused transport failure; a family
+  # with no baseline is recorded NOT-EXERCISED, never VERIFIED.
   if [ -n "$ips4" ]; then
-    if docker exec "$c" sh -c "command -v curl >/dev/null 2>&1 && curl -4 -sS --connect-timeout 3 -o /dev/null 'https://$fqdn/' 2>/dev/null"; then
+    if family_reachable "$c" "$fqdn" 4; then
       log "verification FAILED: https://$fqdn/ still reachable over IPv4 inside '$c' — rolling back"
       cmd_off "$c" >/dev/null 2>&1 || true
       die "egress deny did not take effect over IPv4; state rolled back"
     fi
-    log "VERIFIED: https://$fqdn/ unreachable over IPv4 from '$c' (real transport failure)"
+    if [ "$v4_ok" = "1" ]; then
+      log "VERIFIED: https://$fqdn/ unreachable over IPv4 from '$c' (reachable pre-deny)"
+    else
+      echo "IP4_UNEXERCISED=1" >> "$sf"
+      log "NOT-EXERCISED: IPv4 deny rule applied in '$c' but IPv4 was unreachable before deny — no real IPv4 denial evidence"
+    fi
   fi
   if [ -n "$ips6" ]; then
-    if docker exec "$c" sh -c "command -v curl >/dev/null 2>&1 && curl -6 -sS --connect-timeout 3 -o /dev/null 'https://$fqdn/' 2>/dev/null"; then
+    if family_reachable "$c" "$fqdn" 6; then
       log "verification FAILED: https://$fqdn/ still reachable over IPv6 inside '$c' — rolling back"
       cmd_off "$c" >/dev/null 2>&1 || true
       die "egress deny did not take effect over IPv6; state rolled back"
     fi
-    log "VERIFIED: https://$fqdn/ unreachable over IPv6 from '$c' (real transport failure)"
+    if [ "$v6_ok" = "1" ]; then
+      log "VERIFIED: https://$fqdn/ unreachable over IPv6 from '$c' (reachable pre-deny)"
+    else
+      echo "IP6_UNEXERCISED=1" >> "$sf"
+      log "NOT-EXERCISED: IPv6 deny rule applied in '$c' but IPv6 was unreachable before deny (no IPv6 route in netns) — no real IPv6 denial evidence; provide a dual-stack operator environment"
+    fi
   fi
   log "cleanup: $0 off $c  (or $0 off --all)"
 }
@@ -173,7 +338,7 @@ cmd_off() {
     if [ ! -d "$STATE_DIR" ]; then log "no state dir — nothing to clean"; return 0; fi
     local f name
     for f in "$STATE_DIR"/*.state; do
-      [ -f "$f" ] || return 0
+      [ -e "$f" ] || continue
       name="$(basename "$f" .state)"
       cmd_off "$name" || rc=1
     done
@@ -184,12 +349,10 @@ cmd_off() {
   local sf
   sf="$(state_file "$c")"
   if [ ! -f "$sf" ]; then
-    # Crash-safe sweep: even with no state file, purge any rules carrying our marker.
+    # Crash-safe sweep: even with no state file, purge any rules carrying our
+    # marker in BOTH families. Fail closed if the sweep cannot prove itself.
     if docker inspect "$c" >/dev/null 2>&1; then
-      local token
-      token="$(session_token "$c")"
-      container_iptables "$c" -S OUTPUT 2>/dev/null | grep -F -- "$token" | sed 's/^-A OUTPUT /-D OUTPUT /' \
-        | while IFS= read -r del; do container_iptables "$c" $del >/dev/null 2>&1 || true; done
+      sweep_marked_rules "$c" || { err "cannot prove cleanup in '$c' (rule listing/deletion failed)"; return 1; }
       log "swept any residual marked rules in '$c' (no state file existed)"
     fi
     return 0
@@ -200,28 +363,44 @@ cmd_off() {
   token="$(session_token "$c")"
 
   # Remove by spec (rule is fully identified by ip+prefix+dport+comment) — order-independent.
+  # IPv4 /32 rules live in iptables; IPv6 /128 rules live in ip6tables.
   local ip removed=0 k v prefix
   while IFS='=' read -r k v; do
-    [ "$k" = "RULES" ] && continue
-    [ "$k" = "FQDN" ] && continue
-    ip="$v"
-    [ -n "$ip" ] || continue
     case "$k" in
       IP4) prefix="/32" ;;
       IP6) prefix="/128" ;;
-      *)   continue ;;   # ignore unrecognised state keys
+      *)   continue ;;   # ignore RULES/FQDN/UNEXERCISED/any unrecognised state key
     esac
-    if container_iptables "$c" -D OUTPUT -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1; then
-      removed=$((removed+1))
-      log "restored  $ip$prefix tcp/$DENY_PORT inside '$c'"
+    ip="$v"
+    [ -n "$ip" ] || continue
+    if [ "$k" = "IP6" ]; then
+      if container_ip6tables "$c" -D OUTPUT -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1; then
+        removed=$((removed+1)); log "restored  $ip$prefix tcp/$DENY_PORT inside '$c'"
+      fi
+    else
+      if container_iptables "$c" -D OUTPUT -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1; then
+        removed=$((removed+1)); log "restored  $ip$prefix tcp/$DENY_PORT inside '$c'"
+      fi
     fi
   done < "$sf"
+
+  # Belt-and-braces: purge any residual marked rule in either family.
+  sweep_marked_rules "$c" || { err "cannot prove cleanup in '$c' (rule listing/deletion failed); state retained"; return 1; }
+
+  # Cleanup enforcement: prove both families are marker-free before dropping state.
+  local residual4 residual6
+  residual4="$(list_marked_rules "$c" 4)" || { err "cannot verify IPv4 cleanup in '$c'; state retained"; return 1; }
+  if [ -n "$residual4" ]; then
+    err "residual IPv4 deny rule still present in '$c'; state retained"
+    return 1
+  fi
+  residual6="$(list_marked_rules "$c" 6)" || { err "cannot verify IPv6 cleanup in '$c'; state retained"; return 1; }
+  if [ -n "$residual6" ]; then
+    err "residual IPv6 deny rule still present in '$c'; state retained"
+    return 1
+  fi
+
   rm -f "$sf"
-
-  # Belt-and-braces: purge any residual marked rule for this container.
-  container_iptables "$c" -S OUTPUT 2>/dev/null | grep -F -- "$token" | sed 's/^-A OUTPUT /-D OUTPUT /' \
-    | while IFS= read -r del; do container_iptables "$c" $del >/dev/null 2>&1 || true; done
-
   log "CLEAN: $removed rule(s) removed from '$c'; marker '$token' absent"
 }
 
@@ -231,16 +410,20 @@ cmd_status() {
     if [ ! -d "$STATE_DIR" ]; then log "no active deny sessions"; return 0; fi
     local f
     for f in "$STATE_DIR"/*.state; do
-      [ -f "$f" ] || return 0
-      log "active: $(basename "$f" .state)  $(grep -c '^[0-9]' "$f") ip(s)  ($(grep '^FQDN=' "$f" | cut -d= -f2))"
+      [ -e "$f" ] || continue
+      log "active: $(basename "$f" .state)  $(grep -cE '^IP[46]=' "$f") ip(s)  ($(grep '^FQDN=' "$f" | cut -d= -f2))"
     done
     return 0
   fi
   require_container "$c"
   local token
   token="$(session_token "$c")"
-  log "rules in '$c' carrying marker:"
+  log "rules in '$c' carrying marker (IPv4):"
   container_iptables "$c" -S OUTPUT 2>/dev/null | grep -F -- "$token" || log "  (none)"
+  if have_ip6tables "$c"; then
+    log "rules in '$c' carrying marker (IPv6):"
+    container_ip6tables "$c" -S OUTPUT 2>/dev/null | grep -F -- "$token" || log "  (none)"
+  fi
 }
 
 cmd_verify_clean() {

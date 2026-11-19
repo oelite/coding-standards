@@ -199,10 +199,15 @@ config switch pretending an outage.
 
 **Dual-stack resolution (issue #142):** DNS is resolved inside the container's
 netns per family — `getent ahostsv4` for A records and `getent ahostsv6` for AAAA
-records. `getent hosts` alone can return IPv6-only in dual-stack netns, so it is
-used only as a family-filtered fallback. Any family that resolves is denied
-(v4 as `/32`, v6 as `/128`) and self-verified per family via `curl -4` / `curl -6`:
-a resolving family is never silently left open.
+records. Some glibc environments return success with empty `ahostsv6` output
+when no IPv6 interface is configured, so `getent hosts` is also used as a
+family-filtered fallback whenever the preferred result is empty. IPv4 uses
+`iptables` `/32`; IPv6 uses `ip6tables` `/128`. IPv4-mapped IPv6 and malformed
+answers are rejected. A family is reported VERIFIED only when it was reachable
+before the deny and unreachable afterward; otherwise it is explicitly
+NOT-EXERCISED, never falsely verified. Set
+`OE_EGRESS_DENY_STRICT_FAMILIES=1` for acceptance runs that must fail closed
+unless every resolving family has real pre-deny connectivity.
 
 ```bash
 ./oelite-stack.sh egress-deny on  <test-container>                 # toggle ON + self-verify unreachable
@@ -221,10 +226,27 @@ shared stack is a machine-wide singleton, so a machine-wide mechanism (host
 `/etc/hosts`, DNS blackhole, host firewall) was **rejected as primary** — it
 could affect every project on this machine. The chosen mechanism injects rules
 inside one container's netns and therefore cannot affect other containers, the
-host, or production egress. Container needs `iptables` + `NET_ADMIN`
+host, or production egress. Container needs `iptables` + `ip6tables` + `NET_ADMIN`
 (start the test container with `--cap-add NET_ADMIN`). Fallback (Maya-acceptable
 per #222): container-scoped hosts/DNS blackhole scoped to the Orion test
 container — recorded here as fallback ONLY; never machine-wide.
+
+**Cleanup is fail-closed (issue #142):** `off` only drops its state file after
+both families are proven marker-free. A rule listing that *errors* (as opposed
+to returning no output) means cleanup cannot be proven: `off` returns non-zero
+and retains the state file for retry, and `off --all` propagates that failure.
+
+**Real dual-stack acceptance environment (operator-owned, issue #142):** the
+fixture suite (`tests/test-egress-deny.sh`) proves control flow only. Verifying
+real IPv6 denial requires an operator-provided **isolated Test container** with:
+
+1. A and AAAA records resolving for the target (real DNS).
+2. `iptables` + `ip6tables` binaries and `--cap-add NET_ADMIN`.
+3. An IPv6-enabled Docker network **with a routable global IPv6 address/route**.
+
+Precondition: `curl -4` **and** `curl -6` must both succeed from inside the
+container before the deny. Without routable IPv6, IPv6 denial cannot be proven
+and strictly-mode runs fail closed by design.
 
 **BR-14-008 parity:** with deny ON the API makes a real siteverify HTTPS request
 that cannot connect → non-prod config (`failOpen: true`, `.dev/Test|.dev/Development`)
