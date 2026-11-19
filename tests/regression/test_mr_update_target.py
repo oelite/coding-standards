@@ -98,7 +98,8 @@ api_get() {
 
 def build_harness():
     parts = [PRELUDE]
-    for name in ("api_header", "api_header_count", "mr_update_branch_is_protected",
+    for name in ("api_header", "api_header_count", "mr_update_link_rel",
+                 "mr_update_branch_is_protected",
                  "mr_update_protected_branches_json", "mr_update_branch_exists",
                  "mr_update_guard_project_scope", "mr_update_guard_target", "cmd_mr_update"):
         parts.append(f"{name}() {{\n{_function(name)}\n}}\n")
@@ -110,6 +111,20 @@ HARNESS = build_harness()
 
 TERMINAL_HEADER = "x-next-page:\nx-total-pages: 1\n"
 SECOND_PAGE_TERMINAL_HEADER = "x-next-page:\nx-total-pages: 2\n"
+
+# Realistic GitLab offset-pagination header sets, including Link and the
+# non-authoritative X-Prev-Page/X-Per-Page/X-Total fields.
+_LINK_BASE = "https://gitlab.test/api/v4/projects/42/protected_branches?per_page=100&page="
+PAGE1_FULL_HEADER = (
+    "x-next-page: 2\nx-page: 1\nx-per-page: 100\nx-total: 2\nx-total-pages: 2\n"
+    "x-prev-page: \n"
+    f'link: <{_LINK_BASE}2>; rel="next", <{_LINK_BASE}2>; rel="last"\n'
+)
+PAGE2_FULL_HEADER = (
+    "x-next-page:\nx-page: 2\nx-per-page: 100\nx-total: 2\nx-total-pages: 2\n"
+    "x-prev-page: 1\n"
+    f'link: <{_LINK_BASE}1>; rel="prev", <{_LINK_BASE}1>; rel="first"\n'
+)
 
 
 class MrUpdateTargetTests(unittest.TestCase):
@@ -319,15 +334,101 @@ class MrUpdateTargetTests(unittest.TestCase):
 
     def test_duplicate_x_page_is_refused(self):
         pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nx-page: 1\nx-page: 1\n"}]
-        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination X-Page is inconsistent")
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "duplicate x-page")
 
-    def test_unsupported_link_metadata_is_refused(self):
-        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nlink: <https://example.test?page=1>; rel=\"last\"\n"}]
-        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "unsupported pagination metadata link")
+    # -- allowed: ordinary GitLab pagination metadata -----------------------
+    def test_realistic_multi_page_link_walk_is_allowed(self):
+        pages = [
+            {"body": json.dumps([{"name": "release/*"}]), "header": PAGE1_FULL_HEADER},
+            {"body": json.dumps([{"name": "hotfix/*"}]), "header": PAGE2_FULL_HEADER},
+        ]
+        self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
 
-    def test_unsupported_related_pagination_metadata_is_refused(self):
-        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nx-prev-page: 0\n"}]
-        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "unsupported pagination metadata x-prev-page")
+    def test_terminal_link_with_matching_total_pages_is_allowed(self):
+        header = (
+            "x-next-page:\nx-page: 1\nx-per-page: 100\nx-total: 1\nx-total-pages: 1\n"
+            f'link: <{_LINK_BASE}1>; rel="first", <{_LINK_BASE}1>; rel="last"\n'
+        )
+        pages = [{"body": "[]", "header": header}]
+        self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
+
+    def test_prev_page_pointing_to_previous_page_is_allowed(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\n"},
+            {"body": "[]", "header": "x-next-page:\nx-total-pages: 2\nx-prev-page: 1\n"},
+        ]
+        self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
+
+    # -- refused: malformed / contradictory Link metadata -------------------
+    def test_malformed_link_on_nonterminal_page_is_refused(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\nlink: not-a-link\n"},
+            {"body": "[]", "header": SECOND_PAGE_TERMINAL_HEADER},
+        ]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination Link header was malformed")
+
+    def test_unparseable_link_at_terminal_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nlink: <oops\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination Link header was malformed")
+
+    def test_link_next_conflicting_with_x_next_page_is_refused(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 3\n"
+             f'link: <{_LINK_BASE}3>; rel="next"\n'},
+            {"body": "[]", "header": SECOND_PAGE_TERMINAL_HEADER},
+        ]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination Link and X-Next-Page conflict")
+
+    def test_link_next_with_terminal_x_next_page_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\n"
+                  f'link: <{_LINK_BASE}2>; rel="next"\n'}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination Link and X-Next-Page conflict")
+
+    def test_link_and_total_pages_conflict_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 3\n"
+                  f'link: <{_LINK_BASE}2>; rel="last"\n'}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination Link and X-Total-Pages conflict")
+
+    def test_duplicate_link_header_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\n"
+                  f'link: <{_LINK_BASE}1>; rel="first"\n'
+                  f'link: <{_LINK_BASE}1>; rel="first"\n'}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "duplicate link")
+
+    def test_link_duplicate_next_relation_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\n"
+                  f'link: <{_LINK_BASE}2>; rel="next", <{_LINK_BASE}2>; rel="next"\n'}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination Link header was ambiguous")
+
+    # -- refused: consolidated X-Prev-Page / X-Per-Page / X-Total checks ----
+    def test_prev_page_conflict_on_later_page_is_refused(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\n"},
+            {"body": "[]", "header": "x-next-page:\nx-total-pages: 2\nx-prev-page: 5\n"},
+        ]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination X-Prev-Page is inconsistent")
+
+    def test_per_page_changing_across_pages_is_refused(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\nx-per-page: 100\n"},
+            {"body": "[]", "header": "x-next-page:\nx-total-pages: 2\nx-per-page: 50\n"},
+        ]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination X-Per-Page is inconsistent")
+
+    def test_malformed_per_page_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nx-per-page: lots\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination X-Per-Page is inconsistent")
+
+    def test_total_items_changing_across_pages_is_refused(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\nx-total: 105\n"},
+            {"body": "[]", "header": "x-next-page:\nx-total-pages: 2\nx-total: 104\n"},
+        ]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination X-Total is inconsistent")
+
+    def test_non_array_body_is_refused(self):
+        pages = [{"body": "{}", "header": TERMINAL_HEADER}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "empty or malformed")
 
     def test_duplicate_total_pages_on_later_page_is_refused(self):
         pages = [

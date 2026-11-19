@@ -232,6 +232,40 @@ api_header_count() {
   '
 }
 
+# Extract one RFC 5988 relation from a Link header. Prints the relation's page
+# number, "" when it is absent, "ERR" when it appears more than once or without
+# a parseable page parameter, and "UNPARSE" when the header itself is not a
+# well-formed list of "<url>; rel=\"x\"" values. Callers fail closed on both
+# ERR and UNPARSE.
+mr_update_link_rel() {
+  python3 -c '
+import re, sys
+
+rel = sys.argv[1]
+raw = sys.stdin.read().strip()
+value = "<[^>]*>\\s*;\\s*rel=\"[^\"]+\""
+if not raw:
+    print("UNPARSE")
+    sys.exit(0)
+segments = [s.strip() for s in re.split(",(?=\\s*<)", raw) if s.strip()]
+if not segments or any(not re.fullmatch(value, s) for s in segments):
+    print("UNPARSE")
+    sys.exit(0)
+pages = []
+for url, found in re.findall("<([^>]*)>\\s*;\\s*rel=\"([^\"]+)\"", raw):
+    if found != rel:
+        continue
+    match = re.search("[?&]page=(\\d+)(?:&|$)", url)
+    pages.append(match.group(1) if match else None)
+if not pages:
+    print("")
+elif len(pages) == 1 and pages[0] is not None:
+    print(pages[0])
+else:
+    print("ERR")
+' "$1"
+}
+
 api_get() {
   api_call "GET" "$1" "$2"
 }
@@ -2093,9 +2127,14 @@ emit("clear")
 mr_update_protected_branches_json() {
   local project_path="$1"
   local agent="$2"
-  local pat encoded_path page next_page response merged expected_total total_count total header current_page
+  local pat encoded_path page next_page response merged
+  local expected_total expected_per_page expected_items
+  local total per_page_value items_value current_page prev_header link_value
+  local link_present link_next link_prev link_last header
   local max_pages=100
   expected_total=""
+  expected_per_page=""
+  expected_items=""
 
   pat=$(get_pat "$agent")
   encoded_path=$(url_encode_path "$project_path")
@@ -2127,69 +2166,154 @@ print(json.dumps(first + second))
       echo "[ERROR] mr-update: protected-branch page was empty or malformed; refusing (failing closed)." >&2
       return 1
     }
+    # GitLab offset pagination: X-Next-Page is authoritative and mandatory
+    # (exactly one header line). Optional metadata is accepted only when it is
+    # unique, parseable, stable, and consistent with the page walk. Link is
+    # parsed on every page; malformed or contradictory relations fail closed.
     if ! printf '%s\n' "$_API_HEADERS" | grep -qi '^x-next-page:'; then
       echo "[ERROR] mr-update: protected-branch pagination metadata unavailable; refusing (failing closed)." >&2
       return 1
     fi
-    # Duplicate metadata is contradictory evidence, never authoritative.
     if [[ "$(api_header_count x-next-page)" != "1" ]]; then
-      echo "[ERROR] mr-update: protected-branch pagination metadata was conflicting; refusing (failing closed)." >&2
+      echo "[ERROR] mr-update: pagination metadata was conflicting; refusing (failing closed)." >&2
       return 1
     fi
+    for header in x-total-pages x-page x-prev-page x-per-page x-total link; do
+      if [[ "$(api_header_count "$header")" -gt 1 ]]; then
+        echo "[ERROR] mr-update: pagination metadata was inconsistent (duplicate $header); refusing (failing closed)." >&2
+        return 1
+      fi
+    done
 
-    # Reconcile X-Total-Pages within this page and across all pages seen so far.
-    total_count=$(api_header_count x-total-pages)
-    if [[ "$total_count" != "0" ]]; then
+    if [[ "$(api_header_count x-total-pages)" == "1" ]]; then
       total=$(api_header x-total-pages)
-      if [[ "$total_count" != "1" || "$total" != <-> || "$total" -lt "1" ]]; then
-        echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+      if [[ "$total" != <-> || "$total" -lt "1" ]]; then
+        echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
         return 1
       fi
       if [[ -n "$expected_total" && "$total" != "$expected_total" ]]; then
-        echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+        echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
         return 1
       fi
       expected_total="$total"
     elif [[ -n "$expected_total" ]]; then
-      # A total was established earlier; its disappearance is contradictory.
-      echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+      echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
       return 1
     fi
 
-    # Only X-Next-Page, X-Total-Pages and X-Page are supported. Other
-    # pagination signals are not interpreted; their presence fails closed.
-    for header in link x-prev-page x-per-page x-total; do
-      if [[ "$(api_header_count "$header")" != 0 ]]; then
-        echo "[ERROR] mr-update: unsupported pagination metadata $header; refusing (failing closed)." >&2
+    if [[ "$(api_header_count x-per-page)" == "1" ]]; then
+      per_page_value=$(api_header x-per-page)
+      if [[ "$per_page_value" != <-> || "$per_page_value" -lt "1" ]]; then
+        echo "[ERROR] mr-update: pagination X-Per-Page is inconsistent; refusing (failing closed)." >&2
         return 1
       fi
-    done
-    if [[ "$(api_header_count x-page)" != 0 ]]; then
+      if [[ -n "$expected_per_page" && "$per_page_value" != "$expected_per_page" ]]; then
+        echo "[ERROR] mr-update: pagination X-Per-Page is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      expected_per_page="$per_page_value"
+    elif [[ -n "$expected_per_page" ]]; then
+      echo "[ERROR] mr-update: pagination X-Per-Page is inconsistent; refusing (failing closed)." >&2
+      return 1
+    fi
+
+    if [[ "$(api_header_count x-total)" == "1" ]]; then
+      items_value=$(api_header x-total)
+      if [[ "$items_value" != <-> ]]; then
+        echo "[ERROR] mr-update: pagination X-Total is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$expected_items" && "$items_value" != "$expected_items" ]]; then
+        echo "[ERROR] mr-update: pagination X-Total is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      expected_items="$items_value"
+    elif [[ -n "$expected_items" ]]; then
+      echo "[ERROR] mr-update: pagination X-Total is inconsistent; refusing (failing closed)." >&2
+      return 1
+    fi
+
+    if [[ "$(api_header_count x-page)" == "1" ]]; then
       current_page=$(api_header x-page)
-      if [[ "$(api_header_count x-page)" != 1 || "$current_page" != <-> || "$current_page" -ne "$page" ]]; then
+      if [[ "$current_page" != <-> || "$current_page" -ne "$page" ]]; then
         echo "[ERROR] mr-update: pagination X-Page is inconsistent; refusing (failing closed)." >&2
         return 1
       fi
     fi
 
+    prev_header=""
+    if [[ "$(api_header_count x-prev-page)" == "1" ]]; then
+      prev_header=$(api_header x-prev-page)
+      if [[ -n "$prev_header" ]]; then
+        if [[ "$prev_header" != <-> || "$prev_header" -ne $(( page - 1 )) ]]; then
+          echo "[ERROR] mr-update: pagination X-Prev-Page is inconsistent; refusing (failing closed)." >&2
+          return 1
+        fi
+      elif (( page != 1 )); then
+        echo "[ERROR] mr-update: pagination X-Prev-Page is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+    fi
+
+    # Link is parsed on every page. A malformed or ambiguous header, or one that
+    # contradicts X-Total-Pages/X-Prev-Page, is never trusted as completeness
+    # evidence.
+    link_present=0
+    link_next=""
+    link_prev=""
+    link_last=""
+    if [[ "$(api_header_count link)" == "1" ]]; then
+      link_present=1
+      link_value=$(api_header link)
+      link_next=$(printf '%s' "$link_value" | mr_update_link_rel next)
+      link_prev=$(printf '%s' "$link_value" | mr_update_link_rel prev)
+      link_last=$(printf '%s' "$link_value" | mr_update_link_rel last)
+      if [[ "$link_next" == "UNPARSE" || "$link_prev" == "UNPARSE" || "$link_last" == "UNPARSE" ]]; then
+        echo "[ERROR] mr-update: pagination Link header was malformed; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ "$link_next" == "ERR" || "$link_prev" == "ERR" || "$link_last" == "ERR" ]]; then
+        echo "[ERROR] mr-update: pagination Link header was ambiguous; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$link_last" && -n "$expected_total" && "$link_last" != "$expected_total" ]]; then
+        echo "[ERROR] mr-update: pagination Link and X-Total-Pages conflict; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$link_prev" && -n "$prev_header" && "$link_prev" != "$prev_header" ]]; then
+        echo "[ERROR] mr-update: pagination Link and X-Prev-Page conflict; refusing (failing closed)." >&2
+        return 1
+      fi
+    fi
+
     next_page=$(api_header x-next-page)
+    if (( link_present )); then
+      if [[ -n "$next_page" && "$link_next" != "$next_page" ]]; then
+        echo "[ERROR] mr-update: pagination Link and X-Next-Page conflict; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -z "$next_page" && -n "$link_next" ]]; then
+        echo "[ERROR] mr-update: pagination Link and X-Next-Page conflict; refusing (failing closed)." >&2
+        return 1
+      fi
+    fi
+
     if [[ -z "$next_page" ]]; then
-      # A terminal (empty) X-Next-Page is only authoritative if the reconciled
-      # total equals the current page. This rejects e.g. an empty X-Next-Page
-      # alongside X-Total-Pages: 2.
+      # A terminal (empty) X-Next-Page is only authoritative when the reconciled
+      # total equals the current page, e.g. it rejects X-Total-Pages: 2 on page 1.
       if [[ -n "$expected_total" && "$expected_total" != "$page" ]]; then
-        echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+        echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
         return 1
       fi
       printf '%s' "$merged"
       return 0
     fi
     if [[ "$next_page" != <-> || "$next_page" -ne $(( page + 1 )) ]]; then
-      echo "[ERROR] mr-update: protected-branch pagination metadata was ambiguous; refusing (failing closed)." >&2
+      echo "[ERROR] mr-update: pagination metadata was ambiguous; refusing (failing closed)." >&2
       return 1
     fi
     if [[ -n "$expected_total" && "$next_page" -gt "$expected_total" ]]; then
-      echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+      echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
       return 1
     fi
     page="$next_page"
