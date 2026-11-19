@@ -18,6 +18,7 @@ AGENT_DISPLAY_NAMES=(emma Emma marcus Marcus daniel Daniel sophia Sophia jonatha
 
 _API_RESPONSE=""
 _API_STATUS=""
+_API_HEADERS=""
 
 json_get() {
   # Robust extraction of a top-level key from a GitLab API JSON response.
@@ -183,12 +184,15 @@ api_call() {
     return 1
   fi
 
-  local tmpfile
+  local tmpfile headerfile
   tmpfile=$(mktemp)
+  headerfile=$(mktemp)
+  _API_HEADERS=""
 
   local -a curl_args
   curl_args=(
     -s -w "%{http_code}"
+    -D "$headerfile"
     -o "$tmpfile"
     --header "PRIVATE-TOKEN: $pat"
     --header "Content-Type: application/json"
@@ -202,7 +206,64 @@ api_call() {
 
   _API_STATUS=$(printf '%s' "$data" | curl "${curl_args[@]}")
   _API_RESPONSE=$(<"$tmpfile")
-  rm -f "$tmpfile"
+  _API_HEADERS=$(<"$headerfile")
+  rm -f "$tmpfile" "$headerfile"
+}
+
+api_header() {
+  local wanted="${1:l}"
+  printf '%s\n' "$_API_HEADERS" | awk -v wanted="$wanted" '
+    tolower($1) == wanted ":" {
+      sub(/^[^:]*:[[:space:]]*/, "")
+      gsub(/[[:space:]]*\r$/, "")
+      print
+      exit
+    }
+  '
+}
+
+# Count occurrences of a response header. Used to fail closed on duplicate /
+# conflicting pagination metadata instead of trusting the first occurrence.
+api_header_count() {
+  local wanted="${1:l}"
+  printf '%s\n' "$_API_HEADERS" | awk -v wanted="$wanted" '
+    tolower($1) == wanted ":" { count++ }
+    END { print count + 0 }
+  '
+}
+
+# Extract one RFC 5988 relation from a Link header. Prints the relation's page
+# number, "" when it is absent, "ERR" when it appears more than once or without
+# a parseable page parameter, and "UNPARSE" when the header itself is not a
+# well-formed list of "<url>; rel=\"x\"" values. Callers fail closed on both
+# ERR and UNPARSE.
+mr_update_link_rel() {
+  python3 -c '
+import re, sys
+
+rel = sys.argv[1]
+raw = sys.stdin.read().strip()
+value = "<[^>]*>\\s*;\\s*rel=\"[^\"]+\""
+if not raw:
+    print("UNPARSE")
+    sys.exit(0)
+segments = [s.strip() for s in re.split(",(?=\\s*<)", raw) if s.strip()]
+if not segments or any(not re.fullmatch(value, s) for s in segments):
+    print("UNPARSE")
+    sys.exit(0)
+pages = []
+for url, found in re.findall("<([^>]*)>\\s*;\\s*rel=\"([^\"]+)\"", raw):
+    if found != rel:
+        continue
+    match = re.search("[?&]page=(\\d+)(?:&|$)", url)
+    pages.append(match.group(1) if match else None)
+if not pages:
+    print("")
+elif len(pages) == 1 and pages[0] is not None:
+    print(pages[0])
+else:
+    print("ERR")
+' "$1"
 }
 
 api_get() {
@@ -1998,6 +2059,405 @@ cmd_mr_reviewer() {
   fi
 }
 
+# ---- mr-update protected-target guard (fail closed — issue #130) ----------
+# The platform core branches (main, master, develop, uat — GIT-WORKFLOW-
+# STANDARDS §2.1.1) are immutable protected defaults and are never allowed as an
+# MR destination. For any other target, the project's branch rules are read
+# completely (following X-Next-Page) before the target is accepted.
+#
+# The target must additionally pass an authoritative exact-branch existence
+# lookup (GET /projects/:id/repository/branches/:branch): only a 200 whose body
+# identifies the exact branch is accepted; 404/403/transport error/non-200/
+# malformed or ambiguous bodies refuse. Qualified Git refs (refs/heads/*,
+# refs/tags/*, refs/remotes/*, refs/notes/*) are rejected explicitly rather than
+# normalized, whereas a literal branch named e.g. refs/feature is a valid branch
+# and stays byte-for-byte identical through validation, lookup, and payload.
+#
+# Pagination contract: X-Next-Page is mandatory and unique; X-Total-Pages and
+# X-Page are optional but, if present, must be unique and consistent across
+# pages. Link, X-Prev-Page, X-Per-Page and X-Total are unsupported and cause
+# refusal even when valid. This can disable retargeting on servers emitting them.
+#
+# A retarget also requires the MR to be a same-project MR: the supplied project
+# id, the MR target_project_id, and the MR source_project_id must all agree, so
+# the protection and branch-existence lookups provably examine the MR's own
+# target project. Fork/cross-project or unverifiable MR scope refuses.
+#
+# Fail closed (refuse before any update) on: protected exact/wildcard targets,
+# inherited protected rules, empty/malformed/conflicting/inconsistent page
+# bodies or metadata, cross-project/unverifiable MR scope,
+# missing/nonexistent/inaccessible branches, and any missing / incomplete /
+# ambiguous / unreadable protection evidence. No protected-target override
+# exists unless Emma/Marcus ratify one on issue #130; the original driver
+# (Orion !124 → develop) is obsolete, so none is authorized.
+mr_update_branch_is_protected() {
+  python3 -c '
+import fnmatch, json, sys
+
+def emit(verdict):
+    sys.stdout.write(verdict + "\n")
+    sys.exit(0)
+
+branch = sys.argv[1]
+raw = sys.stdin.read()
+if not raw.strip():
+    emit("unknown")
+try:
+    entries = json.loads(raw)
+except (ValueError, TypeError):
+    emit("unknown")
+if not isinstance(entries, list):
+    emit("unknown")
+for entry in entries:
+    if not isinstance(entry, dict):
+        emit("unknown")
+    pattern = entry.get("name")
+    if not isinstance(pattern, str) or not pattern:
+        emit("unknown")
+    # Inherited rules (entry["inherited"] == true) are evaluated exactly like
+    # project rules: a match refuses the retarget.
+    if any(marker in pattern for marker in ("{", "}", "\\")):
+        emit("unknown")
+    if pattern == branch or fnmatch.fnmatchcase(branch, pattern):
+        emit("protected")
+emit("clear")
+' "$1"
+}
+
+mr_update_protected_branches_json() {
+  local project_path="$1"
+  local agent="$2"
+  local pat encoded_path page next_page response merged
+  local expected_total expected_per_page expected_items
+  local total per_page_value items_value current_page prev_header link_value
+  local link_present link_next link_prev link_last header
+  local max_pages=100
+  expected_total=""
+  expected_per_page=""
+  expected_items=""
+
+  pat=$(get_pat "$agent")
+  encoded_path=$(url_encode_path "$project_path")
+  page=1
+  merged='[]'
+
+  while (( page <= max_pages )); do
+    api_get "/projects/$encoded_path/protected_branches?per_page=100&page=$page" "$pat"
+    if [[ "$_API_STATUS" != "200" ]]; then
+      echo "[ERROR] mr-update: protected-branch lookup failed on page $page (HTTP $_API_STATUS); refusing (failing closed)." >&2
+      return 1
+    fi
+    response="$_API_RESPONSE"
+    merged=$(printf '%s\n%s' "$merged" "$response" | python3 -c '
+import json, sys
+raw_merged = sys.stdin.readline()
+raw_page = sys.stdin.read()
+if not raw_page.strip():
+    sys.exit(2)
+try:
+    first = json.loads(raw_merged or "[]")
+    second = json.loads(raw_page)
+except (ValueError, TypeError):
+    sys.exit(2)
+if not isinstance(first, list) or not isinstance(second, list):
+    sys.exit(2)
+print(json.dumps(first + second))
+') || {
+      echo "[ERROR] mr-update: protected-branch page was empty or malformed; refusing (failing closed)." >&2
+      return 1
+    }
+    # GitLab offset pagination: X-Next-Page is authoritative and mandatory
+    # (exactly one header line). Optional metadata is accepted only when it is
+    # unique, parseable, stable, and consistent with the page walk. Link is
+    # parsed on every page; malformed or contradictory relations fail closed.
+    if ! printf '%s\n' "$_API_HEADERS" | grep -qi '^x-next-page:'; then
+      echo "[ERROR] mr-update: protected-branch pagination metadata unavailable; refusing (failing closed)." >&2
+      return 1
+    fi
+    if [[ "$(api_header_count x-next-page)" != "1" ]]; then
+      echo "[ERROR] mr-update: pagination metadata was conflicting; refusing (failing closed)." >&2
+      return 1
+    fi
+    for header in x-total-pages x-page x-prev-page x-per-page x-total link; do
+      if [[ "$(api_header_count "$header")" -gt 1 ]]; then
+        echo "[ERROR] mr-update: pagination metadata was inconsistent (duplicate $header); refusing (failing closed)." >&2
+        return 1
+      fi
+    done
+
+    if [[ "$(api_header_count x-total-pages)" == "1" ]]; then
+      total=$(api_header x-total-pages)
+      if [[ "$total" != <-> || "$total" -lt "1" ]]; then
+        echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$expected_total" && "$total" != "$expected_total" ]]; then
+        echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      expected_total="$total"
+    elif [[ -n "$expected_total" ]]; then
+      echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
+      return 1
+    fi
+
+    if [[ "$(api_header_count x-per-page)" == "1" ]]; then
+      per_page_value=$(api_header x-per-page)
+      if [[ "$per_page_value" != <-> || "$per_page_value" -lt "1" ]]; then
+        echo "[ERROR] mr-update: pagination X-Per-Page is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$expected_per_page" && "$per_page_value" != "$expected_per_page" ]]; then
+        echo "[ERROR] mr-update: pagination X-Per-Page is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      expected_per_page="$per_page_value"
+    elif [[ -n "$expected_per_page" ]]; then
+      echo "[ERROR] mr-update: pagination X-Per-Page is inconsistent; refusing (failing closed)." >&2
+      return 1
+    fi
+
+    if [[ "$(api_header_count x-total)" == "1" ]]; then
+      items_value=$(api_header x-total)
+      if [[ "$items_value" != <-> ]]; then
+        echo "[ERROR] mr-update: pagination X-Total is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$expected_items" && "$items_value" != "$expected_items" ]]; then
+        echo "[ERROR] mr-update: pagination X-Total is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      expected_items="$items_value"
+    elif [[ -n "$expected_items" ]]; then
+      echo "[ERROR] mr-update: pagination X-Total is inconsistent; refusing (failing closed)." >&2
+      return 1
+    fi
+
+    if [[ "$(api_header_count x-page)" == "1" ]]; then
+      current_page=$(api_header x-page)
+      if [[ "$current_page" != <-> || "$current_page" -ne "$page" ]]; then
+        echo "[ERROR] mr-update: pagination X-Page is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+    fi
+
+    prev_header=""
+    if [[ "$(api_header_count x-prev-page)" == "1" ]]; then
+      prev_header=$(api_header x-prev-page)
+      if [[ -n "$prev_header" ]]; then
+        if [[ "$prev_header" != <-> || "$prev_header" -ne $(( page - 1 )) ]]; then
+          echo "[ERROR] mr-update: pagination X-Prev-Page is inconsistent; refusing (failing closed)." >&2
+          return 1
+        fi
+      elif (( page != 1 )); then
+        echo "[ERROR] mr-update: pagination X-Prev-Page is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+    fi
+
+    # Link is parsed on every page. A malformed or ambiguous header, or one that
+    # contradicts X-Total-Pages/X-Prev-Page, is never trusted as completeness
+    # evidence.
+    link_present=0
+    link_next=""
+    link_prev=""
+    link_last=""
+    if [[ "$(api_header_count link)" == "1" ]]; then
+      link_present=1
+      link_value=$(api_header link)
+      link_next=$(printf '%s' "$link_value" | mr_update_link_rel next)
+      link_prev=$(printf '%s' "$link_value" | mr_update_link_rel prev)
+      link_last=$(printf '%s' "$link_value" | mr_update_link_rel last)
+      if [[ "$link_next" == "UNPARSE" || "$link_prev" == "UNPARSE" || "$link_last" == "UNPARSE" ]]; then
+        echo "[ERROR] mr-update: pagination Link header was malformed; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ "$link_next" == "ERR" || "$link_prev" == "ERR" || "$link_last" == "ERR" ]]; then
+        echo "[ERROR] mr-update: pagination Link header was ambiguous; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$link_last" && -n "$expected_total" && "$link_last" != "$expected_total" ]]; then
+        echo "[ERROR] mr-update: pagination Link and X-Total-Pages conflict; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$link_prev" && -n "$prev_header" && "$link_prev" != "$prev_header" ]]; then
+        echo "[ERROR] mr-update: pagination Link and X-Prev-Page conflict; refusing (failing closed)." >&2
+        return 1
+      fi
+    fi
+
+    next_page=$(api_header x-next-page)
+    if (( link_present )); then
+      if [[ -n "$next_page" && "$link_next" != "$next_page" ]]; then
+        echo "[ERROR] mr-update: pagination Link and X-Next-Page conflict; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -z "$next_page" && -n "$link_next" ]]; then
+        echo "[ERROR] mr-update: pagination Link and X-Next-Page conflict; refusing (failing closed)." >&2
+        return 1
+      fi
+    fi
+
+    if [[ -z "$next_page" ]]; then
+      # A terminal (empty) X-Next-Page is only authoritative when the reconciled
+      # total equals the current page, e.g. it rejects X-Total-Pages: 2 on page 1.
+      if [[ -n "$expected_total" && "$expected_total" != "$page" ]]; then
+        echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      printf '%s' "$merged"
+      return 0
+    fi
+    if [[ "$next_page" != <-> || "$next_page" -ne $(( page + 1 )) ]]; then
+      echo "[ERROR] mr-update: pagination metadata was ambiguous; refusing (failing closed)." >&2
+      return 1
+    fi
+    if [[ -n "$expected_total" && "$next_page" -gt "$expected_total" ]]; then
+      echo "[ERROR] mr-update: pagination metadata was inconsistent; refusing (failing closed)." >&2
+      return 1
+    fi
+    page="$next_page"
+  done
+
+  echo "[ERROR] mr-update: protected-branch lookup exceeded pagination bound; refusing (failing closed)." >&2
+  return 1
+}
+
+# Authoritative exact-branch existence lookup. Returns 0 only when GitLab
+# answers 200 with a body whose "name" equals the requested branch.
+mr_update_branch_exists() {
+  local project_path="$1"
+  local agent="$2"
+  local branch="$3"
+  local pat encoded_path encoded_branch
+
+  pat=$(get_pat "$agent")
+  encoded_path=$(url_encode_path "$project_path")
+  encoded_branch=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$branch") || return 1
+  if ! api_get "/projects/$encoded_path/repository/branches/$encoded_branch" "$pat"; then
+    echo "[ERROR] mr-update: branch lookup failed; refusing (failing closed)." >&2
+    return 1
+  fi
+
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] mr-update: target branch '$branch' does not resolve to an existing branch (HTTP ${_API_STATUS:-none}); refusing (failing closed)." >&2
+    return 1
+  fi
+
+  if ! printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+
+expected = sys.argv[1]
+try:
+    data = json.loads(sys.stdin.read() or "null")
+except (ValueError, TypeError):
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+name = data.get("name")
+if not isinstance(name, str) or name != expected:
+    sys.exit(2)
+sys.exit(0)
+' "$branch"; then
+    echo "[ERROR] mr-update: existence response for '$branch' was malformed or did not identify the exact branch; refusing (failing closed)." >&2
+    return 1
+  fi
+  return 0
+}
+
+# Verify that both MR projects match the project used for protection checks.
+# Fork/cross-project MRs are unsupported and fail closed.
+mr_update_guard_project_scope() {
+  local project_path="$1" mr_iid="$2" agent="$3"
+  local pat encoded_path project_response
+  pat=$(get_pat "$agent")
+  encoded_path=$(url_encode_path "$project_path")
+  api_get "/projects/$encoded_path" "$pat"
+  [[ "$_API_STATUS" == 200 ]] || { echo '[ERROR] mr-update: project lookup failed; refusing.' >&2; return 1; }
+  project_response="$_API_RESPONSE"
+  api_get "/projects/$encoded_path/merge_requests/$mr_iid" "$pat"
+  [[ "$_API_STATUS" == 200 ]] || { echo '[ERROR] mr-update: MR lookup failed; refusing.' >&2; return 1; }
+  if ! printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    project = json.loads(sys.argv[1])
+    mr = json.loads(sys.stdin.read())
+    ident = project["id"]
+    if type(ident) is not int or ident <= 0:
+        raise ValueError()
+    if type(mr["target_project_id"]) is not int or type(mr["source_project_id"]) is not int:
+        raise ValueError()
+    if mr["target_project_id"] != ident or mr["source_project_id"] != ident:
+        raise ValueError()
+except (ValueError, TypeError, KeyError):
+    sys.exit(1)
+' "$project_response"; then
+    echo '[ERROR] mr-update: MR target project is unverifiable or cross-project; refusing.' >&2
+    return 1
+  fi
+}
+
+mr_update_guard_target() {
+  local project_path="$1"
+  local agent="$2"
+  local target_branch="$3"
+  local name core protected_json
+
+  [[ -z "$target_branch" ]] && return 0
+
+  # Qualified Git refs are rejected explicitly rather than silently normalized.
+  # A literal branch such as refs/feature is valid and remains byte-for-byte
+  # identical through validation, lookup, and the target_branch payload.
+  case "$target_branch" in
+    refs/heads/*|refs/tags/*|refs/remotes/*|refs/notes/*)
+      echo "[ERROR] mr-update: refusing qualified ref '$target_branch'; pass a branch name, not a refs/heads, refs/tags, refs/remotes, or refs/notes ref." >&2
+      return 1
+      ;;
+  esac
+
+  name="$target_branch"
+  if [[ -z "$name" || "$name" != "${name//[[:space:]]/}" || \
+        "$name" == -* || "$name" == *".."* || "$name" == *"@{"* || \
+        "$name" == *"//"* || "$name" == "." || "$name" == ".." || \
+        "$name" == .* || "$name" == /* || "$name" == */ || "$name" == *. || \
+        "$name" == *.lock || "$name" == *'~'* || "$name" == *'^'* || \
+        "$name" == *':'* || "$name" == *'?'* || "$name" == *'*'* || \
+        "$name" == *'['* || "$name" == *'\'* ]]; then
+    echo "[ERROR] mr-update: refusing target branch '$target_branch' — not a valid branch name (failing closed)." >&2
+    return 1
+  fi
+
+  for core in main master develop uat; do
+    if [[ "$name" == "$core" ]]; then
+      echo "[ERROR] mr-update: refusing protected target branch '$name'; no override is authorized." >&2
+      return 1
+    fi
+  done
+
+  protected_json=$(mr_update_protected_branches_json "$project_path" "$agent") || return 1
+
+  # Only an explicit "clear" verdict from the matcher may allow the update; any
+  # other output (protected/unknown/empty) — including an unexpected interpreter
+  # failure — refuses. Exit codes are not used for the allow decision.
+  local branch_verdict
+  branch_verdict=$(printf '%s' "$protected_json" | mr_update_branch_is_protected "$name") || branch_verdict="unknown"
+  case "$branch_verdict" in
+    protected)
+      echo "[ERROR] mr-update: refusing protected target branch '$name'; no override is authorized." >&2
+      return 1
+      ;;
+    clear)
+      ;;
+    *)
+      echo "[ERROR] mr-update: protection status for '$name' is unverifiable; refusing (failing closed)." >&2
+      return 1
+      ;;
+  esac
+
+  mr_update_branch_exists "$project_path" "$agent" "$name" || return 1
+  return 0
+}
+
 cmd_mr_update() {
   local project_path="$1"
   local mr_iid="$2"
@@ -2007,6 +2467,15 @@ cmd_mr_update() {
   local target_branch="${6:-}"
 
   validate_agent "$agent" || return 1
+  if (( $# > 6 )); then
+    echo "[ERROR] mr-update: unexpected arguments; no target override is supported." >&2
+    return 1
+  fi
+
+  if [[ -n "$target_branch" ]]; then
+    mr_update_guard_project_scope "$project_path" "$mr_iid" "$agent" || return 1
+  fi
+  mr_update_guard_target "$project_path" "$agent" "$target_branch" || return 1
 
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
@@ -4287,9 +4756,13 @@ COMMANDS:
     Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 emma --keep-source-branch
 
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
-    Update MR title, description, or target branch. Empty arguments preserve existing fields.
+    Update MR title, description, or a verifiably non-protected, existing target.
+    Empty arguments preserve existing fields. main/master/develop/uat, other
+    protected exact/wildcard/inherited targets, qualified refs (refs/heads/...),
+    branches that cannot be verified to exist, cross-project MRs, and incomplete,
+    conflicting, or unavailable protection evidence are refused. No protected-
+    target override is supported.
     Example: oelite-gitlab.sh mr-update uranus/origin-auth 420 isabella "fix: new title" "New description"
-    Example: oelite-gitlab.sh mr-update oelite/uranus/orion 124 ethan "" "" develop
 
   mr-reviewer <project-path> <mr-iid> <agent> <reviewer>...
     Add one or more reviewers to an MR (reviewer agents resolved via registry).
