@@ -2021,36 +2021,49 @@ cmd_mr_reviewer() {
 # MR destination. For any other target, the project's branch rules are read
 # completely (following X-Next-Page) before the target is accepted.
 #
+# The target must additionally pass an authoritative exact-branch existence
+# lookup (GET /projects/:id/repository/branches/:branch): only a 200 whose body
+# identifies the exact branch is accepted; 404/403/transport error/non-200/
+# malformed or ambiguous bodies refuse. A `refs/`-prefixed target is rejected
+# explicitly so the validated name is exactly the value sent as target_branch.
+#
 # Fail closed (refuse before any update) on: protected exact/wildcard targets,
-# inherited protected rules, and any missing / incomplete / ambiguous /
-# unreadable protection evidence. No protected-target override exists unless
-# Emma/Marcus ratify one on issue #130; the original driver (Orion !124 → develop)
-# is obsolete, so no override is currently authorized.
+# inherited protected rules, empty/malformed page bodies,
+# missing/nonexistent/inaccessible branches, and any missing / incomplete /
+# ambiguous / unreadable protection evidence. No protected-target override
+# exists unless Emma/Marcus ratify one on issue #130; the original driver
+# (Orion !124 → develop) is obsolete, so none is authorized.
 mr_update_branch_is_protected() {
   python3 -c '
 import fnmatch, json, sys
 
+def emit(verdict):
+    sys.stdout.write(verdict + "\n")
+    sys.exit(0)
+
 branch = sys.argv[1]
 raw = sys.stdin.read()
+if not raw.strip():
+    emit("unknown")
 try:
-    entries = json.loads(raw or "[]")
+    entries = json.loads(raw)
 except (ValueError, TypeError):
-    sys.exit(2)
+    emit("unknown")
 if not isinstance(entries, list):
-    sys.exit(2)
+    emit("unknown")
 for entry in entries:
     if not isinstance(entry, dict):
-        sys.exit(2)
+        emit("unknown")
     pattern = entry.get("name")
     if not isinstance(pattern, str) or not pattern:
-        sys.exit(2)
+        emit("unknown")
     # Inherited rules (entry["inherited"] == true) are evaluated exactly like
     # project rules: a match refuses the retarget.
     if any(marker in pattern for marker in ("{", "}", "\\")):
-        sys.exit(2)
+        emit("unknown")
     if pattern == branch or fnmatch.fnmatchcase(branch, pattern):
-        sys.exit(0)
-sys.exit(1)
+        emit("protected")
+emit("clear")
 ' "$1"
 }
 
@@ -2074,16 +2087,20 @@ mr_update_protected_branches_json() {
     response="$_API_RESPONSE"
     merged=$(printf '%s\n%s' "$merged" "$response" | python3 -c '
 import json, sys
+raw_merged = sys.stdin.readline()
+raw_page = sys.stdin.read()
+if not raw_page.strip():
+    sys.exit(2)
 try:
-    first = json.loads(sys.stdin.readline() or "[]")
-    second = json.loads(sys.stdin.read() or "[]")
+    first = json.loads(raw_merged or "[]")
+    second = json.loads(raw_page)
 except (ValueError, TypeError):
-    sys.exit(1)
+    sys.exit(2)
 if not isinstance(first, list) or not isinstance(second, list):
-    sys.exit(1)
+    sys.exit(2)
 print(json.dumps(first + second))
 ') || {
-      echo "[ERROR] mr-update: protected-branch response was malformed; refusing (failing closed)." >&2
+      echo "[ERROR] mr-update: protected-branch page was empty or malformed; refusing (failing closed)." >&2
       return 1
     }
     if ! printf '%s\n' "$_API_HEADERS" | grep -qi '^x-next-page:'; then
@@ -2106,15 +2123,65 @@ print(json.dumps(first + second))
   return 1
 }
 
+# Authoritative exact-branch existence lookup. Returns 0 only when GitLab
+# answers 200 with a body whose "name" equals the requested branch.
+mr_update_branch_exists() {
+  local project_path="$1"
+  local agent="$2"
+  local branch="$3"
+  local pat encoded_path encoded_branch
+
+  pat=$(get_pat "$agent")
+  encoded_path=$(url_encode_path "$project_path")
+  encoded_branch=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$branch") || return 1
+  if ! api_get "/projects/$encoded_path/repository/branches/$encoded_branch" "$pat"; then
+    echo "[ERROR] mr-update: branch lookup failed; refusing (failing closed)." >&2
+    return 1
+  fi
+
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] mr-update: target branch '$branch' does not resolve to an existing branch (HTTP ${_API_STATUS:-none}); refusing (failing closed)." >&2
+    return 1
+  fi
+
+  if ! printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+
+expected = sys.argv[1]
+try:
+    data = json.loads(sys.stdin.read() or "null")
+except (ValueError, TypeError):
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+name = data.get("name")
+if not isinstance(name, str) or name != expected:
+    sys.exit(2)
+sys.exit(0)
+' "$branch"; then
+    echo "[ERROR] mr-update: existence response for '$branch' was malformed or did not identify the exact branch; refusing (failing closed)." >&2
+    return 1
+  fi
+  return 0
+}
+
 mr_update_guard_target() {
   local project_path="$1"
   local agent="$2"
   local target_branch="$3"
-  local name core protected_json match_status
+  local name core protected_json
 
   [[ -z "$target_branch" ]] && return 0
-  name="${target_branch#refs/heads/}"
 
+  # The wrapper contract takes a plain branch name. A ref path (refs/...) is
+  # rejected explicitly rather than silently normalized, so the value that is
+  # validated is exactly the value that is sent as target_branch.
+  if [[ "$target_branch" == refs/* ]]; then
+    echo "[ERROR] mr-update: refusing target '$target_branch'; pass a plain branch name without a refs/ prefix." >&2
+    return 1
+  fi
+
+  name="$target_branch"
   if [[ -z "$name" || "$name" != "${name//[[:space:]]/}" || \
         "$name" == -* || "$name" == *".."* || "$name" == *"@{"* || \
         "$name" == *"//"* || "$name" == "." || "$name" == ".." || \
@@ -2134,16 +2201,26 @@ mr_update_guard_target() {
   done
 
   protected_json=$(mr_update_protected_branches_json "$project_path" "$agent") || return 1
-  if printf '%s' "$protected_json" | mr_update_branch_is_protected "$name"; then
-    echo "[ERROR] mr-update: refusing protected target branch '$name'; no override is authorized." >&2
-    return 1
-  else
-    match_status=$?
-  fi
-  if [[ "$match_status" != "1" ]]; then
-    echo "[ERROR] mr-update: protection status for '$name' is unverifiable; refusing (failing closed)." >&2
-    return 1
-  fi
+
+  # Only an explicit "clear" verdict from the matcher may allow the update; any
+  # other output (protected/unknown/empty) — including an unexpected interpreter
+  # failure — refuses. Exit codes are not used for the allow decision.
+  local branch_verdict
+  branch_verdict=$(printf '%s' "$protected_json" | mr_update_branch_is_protected "$name") || branch_verdict="unknown"
+  case "$branch_verdict" in
+    protected)
+      echo "[ERROR] mr-update: refusing protected target branch '$name'; no override is authorized." >&2
+      return 1
+      ;;
+    clear)
+      ;;
+    *)
+      echo "[ERROR] mr-update: protection status for '$name' is unverifiable; refusing (failing closed)." >&2
+      return 1
+      ;;
+  esac
+
+  mr_update_branch_exists "$project_path" "$agent" "$name" || return 1
   return 0
 }
 
@@ -4444,9 +4521,9 @@ COMMANDS:
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected target branch.
     Empty arguments preserve existing fields. main/master/develop/uat, other
-    protected exact/wildcard/inherited targets, and incomplete, ambiguous, or
-    unavailable protection evidence are refused. No protected-target override
-    is supported.
+    protected exact/wildcard/inherited targets, refs/-prefixed inputs, branches
+    that cannot be verified to exist, and incomplete, ambiguous, or unavailable
+    protection evidence are refused. No protected-target override is supported.
     Example: oelite-gitlab.sh mr-update uranus/origin-auth 420 isabella "fix: new title" "New description"
 
   mr-reviewer <project-path> <mr-iid> <agent> <reviewer>...

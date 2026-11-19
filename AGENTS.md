@@ -556,7 +556,7 @@ The wrapper is the only supported interface for issues, worktrees, MRs, comments
 | `mr-comment <project> <iid> <agent> <msg>` | Comment on MR as agent |
 | `mr-approve <project> <iid> <agent>` | Approve MR as agent |
 | `mr-unapprove <project> <iid> <agent>` | Revoke the caller's own approval on an MR (self-revocation only — GitLab does not allow revoking another user's approval) |
-| `mr-update <project> <iid> <agent> <title> [desc] [target-branch]` | Update title, description, or a verifiably non-protected target; protected or unverifiable targets fail closed. |
+| `mr-update <project> <iid> <agent> <title> [desc] [target-branch]` | Update title, description, or a verifiably non-protected, existing target; protected, refs/-prefixed, nonexistent, or unverifiable targets fail closed. |
 | `mr-status <project> <iid>` | Report merge readiness, pipeline evidence, and approvals independently (fail-closed) — used for merge verification |
 | `mr-show <project> <iid> [--raw]` | Read MR description and authoritative status fields through the wrapper |
 | `project-approvals <project> [agent]` | Read project-level approval settings (approvals required, reset-on-push, named approvers/groups); read-only |

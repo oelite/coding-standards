@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Exercise mr-update payload compatibility, literal encoding, and the
-fail-closed protected-target guard.
+fail-closed protection + branch-existence guard.
 
 Fully offline: the wrapper functions are extracted from
 scripts/oelite-gitlab.sh and executed against transport doubles, so no
-credentials and no network calls are used. Protected-branch evidence is served
-from per-page fixture files so pagination, error, and ambiguity paths are
-covered deterministically.
+credentials and no network calls are used. Protected-branch evidence and the
+exact-branch lookup are served from fixture files so pagination, error,
+ambiguity, and non-existent-branch paths are covered deterministically.
 """
 import json
 import os
@@ -29,25 +29,43 @@ PRELUDE = """
 validate_agent() { return 0; }
 url_encode_path() { printf '%s' "$1"; }
 get_pat() { printf 'unused'; }
-api_put() { printf '%s\\n' "$3"; _API_STATUS=200; }
+api_put() { printf '%s\\n' "$3"; printf '%s\\n' "$3" > "$TEST_PAGEDIR/put.calls"; _API_STATUS=200; }
 api_error_hint() { :; }
 api_get() {
-  _PROT_PAGE=$(( ${_PROT_PAGE:-0} + 1 ))
-  if [[ -f "$TEST_PAGEDIR/status.$_PROT_PAGE" ]]; then
-    _API_STATUS=$(<"$TEST_PAGEDIR/status.$_PROT_PAGE")
-  else
-    _API_STATUS=200
-  fi
-  if [[ -f "$TEST_PAGEDIR/page.$_PROT_PAGE" ]]; then
-    _API_RESPONSE=$(<"$TEST_PAGEDIR/page.$_PROT_PAGE")
-  else
-    _API_RESPONSE='[]'
-  fi
-  if [[ -f "$TEST_PAGEDIR/hdr.$_PROT_PAGE" ]]; then
-    _API_HEADERS=$(<"$TEST_PAGEDIR/hdr.$_PROT_PAGE")
-  else
-    _API_HEADERS=''
-  fi
+  case "$1" in
+    */repository/branches/*)
+      _PROT_BRANCH_ENC="${1##*/repository/branches/}"
+      if [[ -f "$TEST_PAGEDIR/branch_status" ]]; then
+        _API_STATUS=$(<"$TEST_PAGEDIR/branch_status")
+      else
+        _API_STATUS=200
+      fi
+      if [[ -f "$TEST_PAGEDIR/branch_body" ]]; then
+        _API_RESPONSE=$(<"$TEST_PAGEDIR/branch_body")
+      else
+        _API_RESPONSE=$(python3 -c 'import json,urllib.parse,sys; print(json.dumps({"name": urllib.parse.unquote(sys.argv[1])}))' "$_PROT_BRANCH_ENC")
+      fi
+      _API_HEADERS=''
+      ;;
+    *)
+      _PROT_PAGE=$(( ${_PROT_PAGE:-0} + 1 ))
+      if [[ -f "$TEST_PAGEDIR/status.$_PROT_PAGE" ]]; then
+        _API_STATUS=$(<"$TEST_PAGEDIR/status.$_PROT_PAGE")
+      else
+        _API_STATUS=200
+      fi
+      if [[ -f "$TEST_PAGEDIR/page.$_PROT_PAGE" ]]; then
+        _API_RESPONSE=$(<"$TEST_PAGEDIR/page.$_PROT_PAGE")
+      else
+        _API_RESPONSE='[]'
+      fi
+      if [[ -f "$TEST_PAGEDIR/hdr.$_PROT_PAGE" ]]; then
+        _API_HEADERS=$(<"$TEST_PAGEDIR/hdr.$_PROT_PAGE")
+      else
+        _API_HEADERS=''
+      fi
+      ;;
+  esac
 }
 """
 
@@ -55,8 +73,8 @@ api_get() {
 def build_harness():
     parts = [PRELUDE]
     for name in ("api_header", "mr_update_branch_is_protected",
-                 "mr_update_protected_branches_json", "mr_update_guard_target",
-                 "cmd_mr_update"):
+                 "mr_update_protected_branches_json", "mr_update_branch_exists",
+                 "mr_update_guard_target", "cmd_mr_update"):
         parts.append(f"{name}() {{\n{_function(name)}\n}}\n")
     parts.append('cmd_mr_update "$@"\n')
     return "".join(parts)
@@ -83,8 +101,16 @@ class MrUpdateTargetTests(unittest.TestCase):
             if "status" in page:
                 Path(self.tmp, f"status.{index}").write_text(str(page["status"]))
 
-    def run_wrapper(self, title="", description="", target=None, extra=(), pages=None):
+    def _stage_branch(self, status=None, body=None):
+        if status is not None:
+            Path(self.tmp, "branch_status").write_text(str(status))
+        if body is not None:
+            Path(self.tmp, "branch_body").write_text(body)
+
+    def run_wrapper(self, title="", description="", target=None, extra=(),
+                    pages=None, branch_status=None, branch_body=None):
         self._stage_pages(pages)
+        self._stage_branch(branch_status, branch_body)
         args = ["zsh", "-c", HARNESS, "test", "oelite/uranus/orion", "124", "ethan", title, description]
         if target is not None:
             args.append(target)
@@ -92,24 +118,33 @@ class MrUpdateTargetTests(unittest.TestCase):
         env = dict(os.environ, TEST_PAGEDIR=self.tmp)
         return subprocess.run(args, text=True, capture_output=True, env=env)
 
-    def payload(self, title="", description="", target=None, pages=None):
-        result = self.run_wrapper(title=title, description=description, target=target, pages=pages)
+    def _put_payloads(self):
+        path = Path(self.tmp, "put.calls")
+        if not path.exists():
+            return []
+        return [line for line in path.read_text().splitlines() if line]
+
+    def payload(self, title="", description="", target=None, pages=None, branch_status=None, branch_body=None):
+        result = self.run_wrapper(title=title, description=description, target=target,
+                                  pages=pages, branch_status=branch_status, branch_body=branch_body)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self._put_payloads()), 1, "expected exactly one api_put")
         return json.loads(result.stdout.splitlines()[0])
 
     def assertRefused(self, result, fragment):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(fragment, result.stderr)
         self.assertEqual(result.stdout, "")
+        self.assertEqual(self._put_payloads(), [], "no api_put may occur on refusal")
 
-    # -- allowed: non-protected retargeting ---------------------------------
+    # -- allowed: non-protected, existing retargeting -----------------------
     def test_existing_title_description_call(self):
         self.assertEqual(self.payload("title", "description"), {"title": "title", "description": "description"})
 
     def test_empty_arguments_are_omitted(self):
         self.assertEqual(self.payload(), {})
 
-    def test_non_protected_target_only_changes_target(self):
+    def test_non_protected_existing_target_only_changes_target(self):
         pages = [{"body": json.dumps([{"name": "release/*"}])}]
         self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
 
@@ -153,7 +188,7 @@ class MrUpdateTargetTests(unittest.TestCase):
 
     # -- refused: protected exact / wildcard / core -------------------------
     def test_core_branches_are_refused(self):
-        for branch in ("main", "master", "develop", "uat", "refs/heads/main"):
+        for branch in ("main", "master", "develop", "uat"):
             with self.subTest(branch=branch):
                 self.assertRefused(self.run_wrapper(target=branch), "no override is authorized")
 
@@ -176,7 +211,32 @@ class MrUpdateTargetTests(unittest.TestCase):
         pages = [{"body": json.dumps([{"name": "release/*", "inherited": True}])}]
         self.assertRefused(self.run_wrapper(target="release/1.0", pages=pages), "no override is authorized")
 
-    # -- refused: unknown / unverifiable evidence ---------------------------
+    # -- refused: ref path input --------------------------------------------
+    def test_refs_prefixed_target_is_rejected(self):
+        for branch in ("refs/heads/feature/x", "refs/heads/main", "refs/tags/v1"):
+            with self.subTest(branch=branch):
+                self.assertRefused(self.run_wrapper(target=branch), "without a refs/ prefix")
+
+    # -- refused: branch existence verification -----------------------------
+    def test_missing_branch_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/gone", branch_status=404), "does not resolve to an existing branch")
+
+    def test_inaccessible_branch_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/secret", branch_status=403), "does not resolve to an existing branch")
+
+    def test_transport_error_branch_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", branch_status=""), "does not resolve to an existing branch")
+
+    def test_malformed_branch_response_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", branch_body="this is not json"), "did not identify the exact branch")
+
+    def test_branch_name_mismatch_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", branch_body=json.dumps({"name": "other"})), "did not identify the exact branch")
+
+    def test_branch_list_response_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", branch_body=json.dumps([{"name": "feature/x"}])), "did not identify the exact branch")
+
+    # -- refused: unknown / unverifiable protection evidence ----------------
     def test_lookup_error_is_refused(self):
         pages = [{"body": "[]", "status": 500}]
         self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "lookup failed")
@@ -193,16 +253,27 @@ class MrUpdateTargetTests(unittest.TestCase):
         pages = [{"body": "[]", "header": "x-next-page: not-a-number\n"}]
         self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was ambiguous")
 
+    def test_skipped_page_number_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page: 5\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was ambiguous")
+
     def test_malformed_response_is_refused(self):
         pages = [{"body": "this is not json"}]
         self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "malformed")
+
+    def test_empty_first_page_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=[{"body": ""}]), "empty or malformed")
+
+    def test_empty_later_page_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page: 2\n"}, {"body": ""}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "empty or malformed")
 
     def test_unverifiable_pattern_is_refused(self):
         pages = [{"body": json.dumps([{"name": "{main,develop}"}])}]
         self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "unverifiable")
 
     def test_malformed_target_is_refused(self):
-        for branch in ("bad branch", "feature/../evil", "refs/heads/", "trailing.", "ends.lock", "has:colon", "a~b"):
+        for branch in ("bad branch", "feature/../evil", "trailing.", "ends.lock", "has:colon", "a~b"):
             with self.subTest(branch=branch):
                 self.assertRefused(self.run_wrapper(target=branch), "not a valid branch name")
 
@@ -210,8 +281,39 @@ class MrUpdateTargetTests(unittest.TestCase):
         self.assertRefused(self.run_wrapper(target=None, extra=["--nope"]), "not a valid branch name")
 
     def test_override_argument_is_rejected(self):
-        result = self.run_wrapper(target="develop", extra=["--allow-protected-target"])
-        self.assertRefused(result, "no target override is supported")
+        self.assertRefused(self.run_wrapper(target="develop", extra=["--allow-protected-target"]), "no target override is supported")
+
+
+class MatcherVerdictTests(unittest.TestCase):
+    """The protection matcher must emit an explicit verdict token; only a
+    verified non-match ("clear") may allow an update. Unexpected errors must
+    never emit "clear"."""
+
+    SCRIPT_TEXT = (
+        "mr_update_branch_is_protected() {\n"
+        + _function("mr_update_branch_is_protected")
+        + "\n}\nmr_update_branch_is_protected \"$1\"\n"
+    )
+
+    def verdict(self, branch, payload):
+        result = subprocess.run(
+            ["zsh", "-c", self.SCRIPT_TEXT, "test", branch],
+            input=payload, text=True, capture_output=True,
+        )
+        return result.stdout.strip()
+
+    def test_clear_only_for_verified_non_match(self):
+        self.assertEqual(self.verdict("feature/x", "[]"), "clear")
+        self.assertEqual(self.verdict("feature/x", '[{"name": "release/*"}]'), "clear")
+
+    def test_protected_on_exact_and_wildcard_match(self):
+        self.assertEqual(self.verdict("release/1.0", '[{"name": "release/*"}]'), "protected")
+        self.assertEqual(self.verdict("feature/x", '[{"name": "feature/x"}]'), "protected")
+
+    def test_unknown_on_unverifiable_evidence(self):
+        for payload in ("", "   ", "not json", "{}", '"str"', "[1]", '[{"noname": "x"}]', '[{"name": "{a,b}"}]'):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.verdict("feature/x", payload), "unknown")
 
 
 if __name__ == "__main__":
