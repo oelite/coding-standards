@@ -2024,8 +2024,10 @@ cmd_mr_reviewer() {
 # The target must additionally pass an authoritative exact-branch existence
 # lookup (GET /projects/:id/repository/branches/:branch): only a 200 whose body
 # identifies the exact branch is accepted; 404/403/transport error/non-200/
-# malformed or ambiguous bodies refuse. A `refs/`-prefixed target is rejected
-# explicitly so the validated name is exactly the value sent as target_branch.
+# malformed or ambiguous bodies refuse. Qualified Git refs (refs/heads/*,
+# refs/tags/*, refs/remotes/*, refs/notes/*) are rejected explicitly rather than
+# normalized, whereas a literal branch named e.g. refs/feature is a valid branch
+# and stays byte-for-byte identical through validation, lookup, and payload.
 #
 # Fail closed (refuse before any update) on: protected exact/wildcard targets,
 # inherited protected rules, empty/malformed page bodies,
@@ -2173,13 +2175,15 @@ mr_update_guard_target() {
 
   [[ -z "$target_branch" ]] && return 0
 
-  # The wrapper contract takes a plain branch name. A ref path (refs/...) is
-  # rejected explicitly rather than silently normalized, so the value that is
-  # validated is exactly the value that is sent as target_branch.
-  if [[ "$target_branch" == refs/* ]]; then
-    echo "[ERROR] mr-update: refusing target '$target_branch'; pass a plain branch name without a refs/ prefix." >&2
-    return 1
-  fi
+  # Qualified Git refs are rejected explicitly rather than silently normalized.
+  # A literal branch such as refs/feature is valid and remains byte-for-byte
+  # identical through validation, lookup, and the target_branch payload.
+  case "$target_branch" in
+    refs/heads/*|refs/tags/*|refs/remotes/*|refs/notes/*)
+      echo "[ERROR] mr-update: refusing qualified ref '$target_branch'; pass a branch name, not a refs/heads, refs/tags, refs/remotes, or refs/notes ref." >&2
+      return 1
+      ;;
+  esac
 
   name="$target_branch"
   if [[ -z "$name" || "$name" != "${name//[[:space:]]/}" || \
@@ -4521,8 +4525,8 @@ COMMANDS:
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected target branch.
     Empty arguments preserve existing fields. main/master/develop/uat, other
-    protected exact/wildcard/inherited targets, refs/-prefixed inputs, branches
-    that cannot be verified to exist, and incomplete, ambiguous, or unavailable
+    protected exact/wildcard/inherited targets, qualified refs (refs/heads/...),
+    branches that cannot be verified to exist, and incomplete, ambiguous, or unavailable
     protection evidence are refused. No protected-target override is supported.
     Example: oelite-gitlab.sh mr-update uranus/origin-auth 420 isabella "fix: new title" "New description"
 

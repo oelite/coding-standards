@@ -148,6 +148,10 @@ class MrUpdateTargetTests(unittest.TestCase):
         pages = [{"body": json.dumps([{"name": "release/*"}])}]
         self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
 
+    def test_literal_refs_feature_is_verified_and_sent_unchanged(self):
+        self.assertEqual(self.payload(target="refs/feature", branch_body=json.dumps({"name": "refs/feature"})),
+                         {"target_branch": "refs/feature"})
+
     def test_combined_update_sends_only_requested_fields(self):
         pages = [{"body": "[]"}]
         self.assertEqual(
@@ -211,11 +215,12 @@ class MrUpdateTargetTests(unittest.TestCase):
         pages = [{"body": json.dumps([{"name": "release/*", "inherited": True}])}]
         self.assertRefused(self.run_wrapper(target="release/1.0", pages=pages), "no override is authorized")
 
-    # -- refused: ref path input --------------------------------------------
-    def test_refs_prefixed_target_is_rejected(self):
-        for branch in ("refs/heads/feature/x", "refs/heads/main", "refs/tags/v1"):
+    # -- refused: qualified ref inputs --------------------------------------
+    def test_qualified_ref_targets_are_rejected(self):
+        for branch in ("refs/heads/feature/x", "refs/heads/main", "refs/tags/v1",
+                       "refs/remotes/origin/main", "refs/notes/commits"):
             with self.subTest(branch=branch):
-                self.assertRefused(self.run_wrapper(target=branch), "without a refs/ prefix")
+                self.assertRefused(self.run_wrapper(target=branch), "refusing qualified ref")
 
     # -- refused: branch existence verification -----------------------------
     def test_missing_branch_is_refused(self):
