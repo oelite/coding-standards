@@ -18,6 +18,7 @@ AGENT_DISPLAY_NAMES=(emma Emma marcus Marcus daniel Daniel sophia Sophia jonatha
 
 _API_RESPONSE=""
 _API_STATUS=""
+_API_HEADERS=""
 
 json_get() {
   # Robust extraction of a top-level key from a GitLab API JSON response.
@@ -183,12 +184,15 @@ api_call() {
     return 1
   fi
 
-  local tmpfile
+  local tmpfile headerfile
   tmpfile=$(mktemp)
+  headerfile=$(mktemp)
+  _API_HEADERS=""
 
   local -a curl_args
   curl_args=(
     -s -w "%{http_code}"
+    -D "$headerfile"
     -o "$tmpfile"
     --header "PRIVATE-TOKEN: $pat"
     --header "Content-Type: application/json"
@@ -202,7 +206,20 @@ api_call() {
 
   _API_STATUS=$(printf '%s' "$data" | curl "${curl_args[@]}")
   _API_RESPONSE=$(<"$tmpfile")
-  rm -f "$tmpfile"
+  _API_HEADERS=$(<"$headerfile")
+  rm -f "$tmpfile" "$headerfile"
+}
+
+api_header() {
+  local wanted="${1:l}"
+  printf '%s\n' "$_API_HEADERS" | awk -v wanted="$wanted" '
+    tolower($1) == wanted ":" {
+      sub(/^[^:]*:[[:space:]]*/, "")
+      gsub(/[[:space:]]*\r$/, "")
+      print
+      exit
+    }
+  '
 }
 
 api_get() {
@@ -1998,8 +2015,140 @@ cmd_mr_reviewer() {
   fi
 }
 
-# The existing protected-branch list helper does not establish a complete,
-# paginated protection verdict. Refuse retargeting rather than guess.
+# ---- mr-update protected-target guard (fail closed — issue #130) ----------
+# The platform core branches (main, master, develop, uat — GIT-WORKFLOW-
+# STANDARDS §2.1.1) are immutable protected defaults and are never allowed as an
+# MR destination. For any other target, the project's branch rules are read
+# completely (following X-Next-Page) before the target is accepted.
+#
+# Fail closed (refuse before any update) on: protected exact/wildcard targets,
+# inherited protected rules, and any missing / incomplete / ambiguous /
+# unreadable protection evidence. No protected-target override exists unless
+# Emma/Marcus ratify one on issue #130; the original driver (Orion !124 → develop)
+# is obsolete, so no override is currently authorized.
+mr_update_branch_is_protected() {
+  python3 -c '
+import fnmatch, json, sys
+
+branch = sys.argv[1]
+raw = sys.stdin.read()
+try:
+    entries = json.loads(raw or "[]")
+except (ValueError, TypeError):
+    sys.exit(2)
+if not isinstance(entries, list):
+    sys.exit(2)
+for entry in entries:
+    if not isinstance(entry, dict):
+        sys.exit(2)
+    pattern = entry.get("name")
+    if not isinstance(pattern, str) or not pattern:
+        sys.exit(2)
+    # Inherited rules (entry["inherited"] == true) are evaluated exactly like
+    # project rules: a match refuses the retarget.
+    if any(marker in pattern for marker in ("{", "}", "\\")):
+        sys.exit(2)
+    if pattern == branch or fnmatch.fnmatchcase(branch, pattern):
+        sys.exit(0)
+sys.exit(1)
+' "$1"
+}
+
+mr_update_protected_branches_json() {
+  local project_path="$1"
+  local agent="$2"
+  local pat encoded_path page next_page response merged
+  local max_pages=100
+
+  pat=$(get_pat "$agent")
+  encoded_path=$(url_encode_path "$project_path")
+  page=1
+  merged='[]'
+
+  while (( page <= max_pages )); do
+    api_get "/projects/$encoded_path/protected_branches?per_page=100&page=$page" "$pat"
+    if [[ "$_API_STATUS" != "200" ]]; then
+      echo "[ERROR] mr-update: protected-branch lookup failed on page $page (HTTP $_API_STATUS); refusing (failing closed)." >&2
+      return 1
+    fi
+    response="$_API_RESPONSE"
+    merged=$(printf '%s\n%s' "$merged" "$response" | python3 -c '
+import json, sys
+try:
+    first = json.loads(sys.stdin.readline() or "[]")
+    second = json.loads(sys.stdin.read() or "[]")
+except (ValueError, TypeError):
+    sys.exit(1)
+if not isinstance(first, list) or not isinstance(second, list):
+    sys.exit(1)
+print(json.dumps(first + second))
+') || {
+      echo "[ERROR] mr-update: protected-branch response was malformed; refusing (failing closed)." >&2
+      return 1
+    }
+    next_page=$(api_header x-next-page)
+    if [[ -z "$next_page" || "$next_page" == "0" ]]; then
+      # A paginated response must expose an explicit terminal marker. This
+      # avoids treating a missing header as proof that the list is complete.
+      if [[ -z "$_API_HEADERS" ]]; then
+        echo "[ERROR] mr-update: protected-branch pagination metadata unavailable; refusing (failing closed)." >&2
+        return 1
+      fi
+      printf '%s' "$merged"
+      return 0
+    fi
+    if [[ "$next_page" != <-> || "$next_page" -le "$page" ]]; then
+      echo "[ERROR] mr-update: protected-branch pagination metadata was ambiguous; refusing (failing closed)." >&2
+      return 1
+    fi
+    page="$next_page"
+  done
+
+  echo "[ERROR] mr-update: protected-branch lookup exceeded pagination bound; refusing (failing closed)." >&2
+  return 1
+}
+
+mr_update_guard_target() {
+  local project_path="$1"
+  local agent="$2"
+  local target_branch="$3"
+  local name core protected_json match_status
+
+  [[ -z "$target_branch" ]] && return 0
+  name="${target_branch#refs/heads/}"
+
+  if [[ -z "$name" || "$name" != "${name//[[:space:]]/}" || \
+        "$name" == -* || "$name" == *".."* || "$name" == *"@{"* || \
+        "$name" == *"//"* || "$name" == "." || "$name" == ".." || \
+        "$name" == .* || "$name" == /* || "$name" == */ || "$name" == *. || \
+        "$name" == *.lock || "$name" == *'~'* || "$name" == *'^'* || \
+        "$name" == *':'* || "$name" == *'?'* || "$name" == *'*'* || \
+        "$name" == *'['* || "$name" == *'\'* ]]; then
+    echo "[ERROR] mr-update: refusing target branch '$target_branch' — not a valid branch name (failing closed)." >&2
+    return 1
+  fi
+
+  for core in main master develop uat; do
+    if [[ "$name" == "$core" ]]; then
+      echo "[ERROR] mr-update: refusing protected target branch '$name'; no override is authorized." >&2
+      return 1
+    fi
+  done
+
+  protected_json=$(mr_update_protected_branches_json "$project_path" "$agent") || return 1
+  if printf '%s' "$protected_json" | mr_update_branch_is_protected "$name"; then
+    echo "[ERROR] mr-update: refusing protected target branch '$name'; no override is authorized." >&2
+    return 1
+  else
+    match_status=$?
+  fi
+  if [[ "$match_status" != "1" ]]; then
+    echo "[ERROR] mr-update: protection status for '$name' is unverifiable; refusing (failing closed)." >&2
+    return 1
+  fi
+  return 0
+}
+
 cmd_mr_update() {
   local project_path="$1"
   local mr_iid="$2"
@@ -2013,10 +2162,8 @@ cmd_mr_update() {
     echo "[ERROR] mr-update: unexpected arguments; no target override is supported." >&2
     return 1
   fi
-  if [[ -n "$target_branch" ]]; then
-    echo "[ERROR] mr-update: retargeting refused: target protection status cannot be verified safely." >&2
-    return 1
-  fi
+
+  mr_update_guard_target "$project_path" "$agent" "$target_branch" || return 1
 
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
@@ -4297,9 +4444,11 @@ COMMANDS:
     Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 emma --keep-source-branch
 
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
-    Update MR title or description. Empty arguments preserve existing fields.
-    Non-empty target branches are refused: complete protection status cannot
-    currently be verified safely. No override is supported by this command.
+    Update MR title, description, or a verifiably non-protected target branch.
+    Empty arguments preserve existing fields. main/master/develop/uat, other
+    protected exact/wildcard/inherited targets, and incomplete, ambiguous, or
+    unavailable protection evidence are refused. No protected-target override
+    is supported.
     Example: oelite-gitlab.sh mr-update uranus/origin-auth 420 isabella "fix: new title" "New description"
 
   mr-reviewer <project-path> <mr-iid> <agent> <reviewer>...
