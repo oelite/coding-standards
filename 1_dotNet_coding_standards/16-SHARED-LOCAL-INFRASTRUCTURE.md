@@ -58,6 +58,10 @@ clusters/<ENV>/cluster-config/  ← cluster bootstrap scripts + per-app manifest
 | OpenSearch | Index-per-project | `oelite-origin-auth-*` |
 | Mailpit | Shared mailbox; use unique recipient addresses | `to:apex-test-<guid>@example.test` |
 
+### ClickHouse Memory Minimum — HARD RULE
+
+The shared ClickHouse instance MUST have a container memory limit of at least **4 GiB** in local development, UAT, and Production. A 2 GiB limit is a defect. ClickHouse 26.5 auto-sized caches can exhaust the smaller budget, causing Code 241 (`MEMORY_LIMIT_EXCEEDED`) and restart loops. The canonical memory and per-query bounds must also be mounted; the server cap must remain below the container limit. See `infrastructure/oelite-stack/README.md` for sizing, provisioning and verification. Authority: [issue #145](https://code.phanes.ltd/oelite/coding-standards/-/issues/145) and [origin-auth #1859](https://code.phanes.ltd/oelite/uranus/origin-auth/-/issues/1859).
+
 ### MongoDB Is a Sharded Replica Set — Always
 
 The shared MongoDB is a **production-mimicking sharded replica set**:
@@ -166,3 +170,4 @@ After implementation, the **shared infrastructure** is owned by **Ethan** (DevOp
 | 2026-09-10 | Ethan (Sisyphus) | Refactor init scripts to project-level; remove per-project hardcodings from shared infrastructure. |
 | 2026-09-28 | Ethan (Sisyphus) | Add Service Recovery Procedure; extend PROHIBITED with `docker run`, Testcontainers, and per-repo test/dev compose files; add Gate E verification. Issue #29. |
 | 2026-10-15 | Ethan | Add shared Mailpit v1.30.2, canonical SMTP/API endpoints, and singleton enforcement. Issue #45. |
+| 2026-11-20 | Ethan | Add the ClickHouse minimum-4 GiB-RAM HARD RULE (Code 241 rationale) to the canonical infra standard; cite the UAT/Production runtime evidence and the staged-manifest drift reconciliation. Issue #145. |

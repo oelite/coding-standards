@@ -375,7 +375,9 @@ key to `.env.example` (committed) with an empty value.
 >    See `config/clickhouse/k8s/clickhouse-ingress-allowlist.template.yaml`.
 >
 > Citation: oelite/uranus/origin-auth#1859 (diagnosis note 102543, authorization
-> note 102600), #1843. Standard hardening tracked by oelite/coding-standards#146.
+> note 102600), #1843. Canonical standard: `1_dotNet_coding_standards/16-SHARED-LOCAL-INFRASTRUCTURE.md`
+> § "ClickHouse Memory Minimum — HARD RULE". Standard hardening tracked by
+> oelite/coding-standards#145 / #146.
 
 Tested on: 23 GB RAM, 8+ core machines. On 8 GB machines: use `--no-ui` flag to skip debug UIs.
 
@@ -461,6 +463,9 @@ ENV=UAT   # or Production
 ./oelite-stack.sh cluster "$ENV" kubectl -n default create configmap clickhouse-memory-config \
   --from-file=99-oelite-memory.xml=config/clickhouse/config.d/99-oelite-memory.xml \
   --dry-run=client -o yaml | ./oelite-stack.sh cluster "$ENV" kubectl apply -f -
+./oelite-stack.sh cluster "$ENV" kubectl -n default create configmap clickhouse-limits-config \
+  --from-file=99-oelite-limits.xml=config/clickhouse/users.d/99-oelite-limits.xml \
+  --dry-run=client -o yaml | ./oelite-stack.sh cluster "$ENV" kubectl apply -f -
 
 # 2. Patch the StatefulSet (limit 4Gi + bounding-config mounts + SELECT 1 probes)
 ./oelite-stack.sh cluster "$ENV" kubectl -n default patch statefulset clickhouse \
@@ -479,6 +484,50 @@ Verify (must show `4Gi` and 0 restarts):
   -o jsonpath='{.status.containerStatuses[0].restartCount}{" ready="}{.status.containerStatuses[0].ready}{"\n"}'
 ./oelite-stack.sh cluster "$ENV" kubectl -n default exec clickhouse-0 -- clickhouse-client --query 'SELECT 1'
 ```
+
+### ClickHouse 4 GiB — AC-2 runtime evidence and manifest-drift reconciliation (issue #145)
+
+Historical operator reports, not fresh observations from this documentation change, are
+recorded under the authorization in oelite/uranus/origin-auth#1859:
+
+| Env | Memory limit | Server cap | Restarts | `SELECT 1` | Evidence |
+|---|---|---|---|---|---|
+| UAT | `4Gi` | 3221225472 (3.0 GiB) | 0 | OK | origin-auth#1859 notes 102653, 102729 |
+| Production | cgroup `memory.max` 4294967296 (4 GiB) | 3.0 GiB | 0 | OK | origin-auth#1859 note 103322; coding-standards#145 note 103111 |
+
+Production root cause was **not** memory alone: the tracked `users.xml` declared a second
+auth method for `admin` (`password_sha256_hex` plus the entrypoint Secret), which ClickHouse
+26.5 rejects with Code 36 → exit 91 → CrashLoopBackOff. The hash was removed from the
+tracked Production `clickhouse-users.yaml` by MR !161 (commit `c2e8eba`); the admin
+credential is now sourced only from the `clickhouse-admin-secret` Secret.
+
+**Staged-vs-canonical manifest drift.** The historical report in coding-standards#145 note
+103111 identified comment-only differences in the staged memory/limits copies and a stale
+admin hash in the staged users manifest. MR !161 subsequently removed the hash from the
+tracked Production users manifest; it did not establish the state of other operator copies.
+Canonical memory/limits XML and the hardening patch are version-controlled under
+`config/clickhouse/`. Staged copies under `clusters/<ENV>/cluster-config/apps/clickhouse/`
+are generally ignored and operator-local, although the Production `clickhouse-users.yaml`
+is tracked. Do not commit other cluster material, which can contain credentials. The apply
+path above reads the canonical memory/limits and patch files directly; a stale staged copy
+must not be used as an apply source. An operator can refresh these three staging copies
+locally after reviewing the destination (not as a rollback backup):
+
+```bash
+cd infrastructure/oelite-stack
+ENV=UAT   # or Production
+STAGE="clusters/$ENV/cluster-config/apps/clickhouse"
+cp config/clickhouse/config.d/99-oelite-memory.xml       "$STAGE/99-oelite-memory.xml"
+cp config/clickhouse/users.d/99-oelite-limits.xml        "$STAGE/99-oelite-limits.xml"
+cp config/clickhouse/k8s/clickhouse-hardening-patch.yaml "$STAGE/clickhouse-hardening-patch.yaml"
+```
+
+**Residual operator evidence:** the historical Production report records the cgroup limit,
+not a direct StatefulSet `resources.limits.memory` readout. An operator must record a
+sanitized current StatefulSet limit for both environments, and verify or refresh each local
+staged copy and the users manifest without exposing credentials. The ignored copies' current
+state cannot be established by this MR. Preserve separate rollback backups before refreshing
+staging; copying canonical files does not itself prove live configuration or prevent drift.
 
 ### oelite-stack.sh cluster helpers
 
