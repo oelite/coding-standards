@@ -1998,6 +1998,8 @@ cmd_mr_reviewer() {
   fi
 }
 
+# The existing protected-branch list helper does not establish a complete,
+# paginated protection verdict. Refuse retargeting rather than guess.
 cmd_mr_update() {
   local project_path="$1"
   local mr_iid="$2"
@@ -2007,6 +2009,14 @@ cmd_mr_update() {
   local target_branch="${6:-}"
 
   validate_agent "$agent" || return 1
+  if (( $# > 6 )); then
+    echo "[ERROR] mr-update: unexpected arguments; no target override is supported." >&2
+    return 1
+  fi
+  if [[ -n "$target_branch" ]]; then
+    echo "[ERROR] mr-update: retargeting refused: target protection status cannot be verified safely." >&2
+    return 1
+  fi
 
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
@@ -4287,9 +4297,10 @@ COMMANDS:
     Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 emma --keep-source-branch
 
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
-    Update MR title, description, or target branch. Empty arguments preserve existing fields.
+    Update MR title or description. Empty arguments preserve existing fields.
+    Non-empty target branches are refused: complete protection status cannot
+    currently be verified safely. No override is supported by this command.
     Example: oelite-gitlab.sh mr-update uranus/origin-auth 420 isabella "fix: new title" "New description"
-    Example: oelite-gitlab.sh mr-update oelite/uranus/orion 124 ethan "" "" develop
 
   mr-reviewer <project-path> <mr-iid> <agent> <reviewer>...
     Add one or more reviewers to an MR (reviewer agents resolved via registry).
