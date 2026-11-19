@@ -47,7 +47,20 @@ api_get() {
       fi
       _API_HEADERS=''
       ;;
-    *)
+    */merge_requests/*)
+      if [[ -f "$TEST_PAGEDIR/mr_status" ]]; then
+        _API_STATUS=$(<"$TEST_PAGEDIR/mr_status")
+      else
+        _API_STATUS=200
+      fi
+      if [[ -f "$TEST_PAGEDIR/mr_body" ]]; then
+        _API_RESPONSE=$(<"$TEST_PAGEDIR/mr_body")
+      else
+        _API_RESPONSE='{"target_project_id": 42, "source_project_id": 42}'
+      fi
+      _API_HEADERS=''
+      ;;
+    */protected_branches*)
       _PROT_PAGE=$(( ${_PROT_PAGE:-0} + 1 ))
       if [[ -f "$TEST_PAGEDIR/status.$_PROT_PAGE" ]]; then
         _API_STATUS=$(<"$TEST_PAGEDIR/status.$_PROT_PAGE")
@@ -65,6 +78,19 @@ api_get() {
         _API_HEADERS=''
       fi
       ;;
+    *)
+      if [[ -f "$TEST_PAGEDIR/project_status" ]]; then
+        _API_STATUS=$(<"$TEST_PAGEDIR/project_status")
+      else
+        _API_STATUS=200
+      fi
+      if [[ -f "$TEST_PAGEDIR/project_body" ]]; then
+        _API_RESPONSE=$(<"$TEST_PAGEDIR/project_body")
+      else
+        _API_RESPONSE='{"id": 42}'
+      fi
+      _API_HEADERS=''
+      ;;
   esac
 }
 """
@@ -72,9 +98,9 @@ api_get() {
 
 def build_harness():
     parts = [PRELUDE]
-    for name in ("api_header", "mr_update_branch_is_protected",
+    for name in ("api_header", "api_header_count", "mr_update_branch_is_protected",
                  "mr_update_protected_branches_json", "mr_update_branch_exists",
-                 "mr_update_guard_target", "cmd_mr_update"):
+                 "mr_update_guard_project_scope", "mr_update_guard_target", "cmd_mr_update"):
         parts.append(f"{name}() {{\n{_function(name)}\n}}\n")
     parts.append('cmd_mr_update "$@"\n')
     return "".join(parts)
@@ -83,6 +109,7 @@ def build_harness():
 HARNESS = build_harness()
 
 TERMINAL_HEADER = "x-next-page:\nx-total-pages: 1\n"
+SECOND_PAGE_TERMINAL_HEADER = "x-next-page:\nx-total-pages: 2\n"
 
 
 class MrUpdateTargetTests(unittest.TestCase):
@@ -108,9 +135,14 @@ class MrUpdateTargetTests(unittest.TestCase):
             Path(self.tmp, "branch_body").write_text(body)
 
     def run_wrapper(self, title="", description="", target=None, extra=(),
-                    pages=None, branch_status=None, branch_body=None):
+                    pages=None, branch_status=None, branch_body=None,
+                    project_status=None, project_body=None, mr_status=None, mr_body=None):
         self._stage_pages(pages)
         self._stage_branch(branch_status, branch_body)
+        for name, value in (("project_status", project_status), ("project_body", project_body),
+                            ("mr_status", mr_status), ("mr_body", mr_body)):
+            if value is not None:
+                Path(self.tmp, name).write_text(str(value))
         args = ["zsh", "-c", HARNESS, "test", "oelite/uranus/orion", "124", "ethan", title, description]
         if target is not None:
             args.append(target)
@@ -124,9 +156,12 @@ class MrUpdateTargetTests(unittest.TestCase):
             return []
         return [line for line in path.read_text().splitlines() if line]
 
-    def payload(self, title="", description="", target=None, pages=None, branch_status=None, branch_body=None):
+    def payload(self, title="", description="", target=None, pages=None, branch_status=None, branch_body=None,
+                project_status=None, project_body=None, mr_status=None, mr_body=None):
         result = self.run_wrapper(title=title, description=description, target=target,
-                                  pages=pages, branch_status=branch_status, branch_body=branch_body)
+                                  pages=pages, branch_status=branch_status, branch_body=branch_body,
+                                  project_status=project_status, project_body=project_body,
+                                  mr_status=mr_status, mr_body=mr_body)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self._put_payloads()), 1, "expected exactly one api_put")
         return json.loads(result.stdout.splitlines()[0])
@@ -178,7 +213,7 @@ class MrUpdateTargetTests(unittest.TestCase):
     def test_non_protected_target_across_pages_is_allowed(self):
         pages = [
             {"body": json.dumps([{"name": "release/*"}]), "header": "x-next-page: 2\nx-total-pages: 2\n"},
-            {"body": json.dumps([{"name": "hotfix/*"}]), "header": TERMINAL_HEADER},
+            {"body": json.dumps([{"name": "hotfix/*"}]), "header": SECOND_PAGE_TERMINAL_HEADER},
         ]
         self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
 
@@ -186,7 +221,7 @@ class MrUpdateTargetTests(unittest.TestCase):
         first = [{"name": f"release/branch-{i}"} for i in range(100)]
         pages = [
             {"body": json.dumps(first), "header": "x-next-page: 2\nx-total-pages: 2\n"},
-            {"body": "[]", "header": TERMINAL_HEADER},
+            {"body": "[]", "header": SECOND_PAGE_TERMINAL_HEADER},
         ]
         self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
 
@@ -207,7 +242,7 @@ class MrUpdateTargetTests(unittest.TestCase):
     def test_protected_target_on_later_page_is_refused(self):
         pages = [
             {"body": json.dumps([{"name": "release/*"}]), "header": "x-next-page: 2\nx-total-pages: 2\n"},
-            {"body": json.dumps([{"name": "feature/retarget"}]), "header": TERMINAL_HEADER},
+            {"body": json.dumps([{"name": "feature/retarget"}]), "header": SECOND_PAGE_TERMINAL_HEADER},
         ]
         self.assertRefused(self.run_wrapper(target="feature/retarget", pages=pages), "no override is authorized")
 
@@ -261,6 +296,93 @@ class MrUpdateTargetTests(unittest.TestCase):
     def test_skipped_page_number_is_refused(self):
         pages = [{"body": "[]", "header": "x-next-page: 5\n"}]
         self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was ambiguous")
+
+    def test_duplicate_x_next_page_header_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page: 2\nx-next-page: 3\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was conflicting")
+
+    def test_duplicate_x_total_pages_header_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nx-total-pages: 1\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was inconsistent")
+
+    def test_terminal_next_page_with_larger_total_pages_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 2\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was inconsistent")
+
+    def test_next_page_beyond_total_pages_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page: 2\nx-total-pages: 1\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was inconsistent")
+
+    def test_x_page_mismatch_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nx-page: 2\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination X-Page is inconsistent")
+
+    def test_duplicate_x_page_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nx-page: 1\nx-page: 1\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination X-Page is inconsistent")
+
+    def test_unsupported_link_metadata_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nlink: <https://example.test?page=1>; rel=\"last\"\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "unsupported pagination metadata link")
+
+    def test_unsupported_related_pagination_metadata_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page:\nx-total-pages: 1\nx-prev-page: 0\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "unsupported pagination metadata x-prev-page")
+
+    def test_duplicate_total_pages_on_later_page_is_refused(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\n"},
+            {"body": "[]", "header": "x-next-page:\nx-total-pages: 2\nx-total-pages: 2\n"},
+        ]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was inconsistent")
+
+    def test_total_pages_changing_across_pages_is_refused(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 3\n"},
+            {"body": "[]", "header": "x-next-page:\nx-total-pages: 2\n"},
+        ]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was inconsistent")
+
+    def test_total_pages_disappearing_on_later_page_is_refused(self):
+        pages = [
+            {"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\n"},
+            {"body": "[]", "header": "x-next-page:\n"},
+        ]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was inconsistent")
+
+    def test_consistent_multi_page_totals_are_allowed(self):
+        pages = [
+            {"body": json.dumps([{"name": "release/*"}]), "header": "x-next-page: 2\nx-total-pages: 3\n"},
+            {"body": json.dumps([{"name": "hotfix/*"}]), "header": "x-next-page: 3\nx-total-pages: 3\n"},
+            {"body": "[]", "header": "x-next-page:\nx-total-pages: 3\n"},
+        ]
+        self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
+
+    # -- refused: cross-project / unverifiable MR scope ---------------------
+    def test_mr_from_other_project_is_refused(self):
+        mr = json.dumps({"target_project_id": 99, "source_project_id": 99})
+        self.assertRefused(self.run_wrapper(target="feature/x", mr_body=mr), "unverifiable or cross-project")
+
+    def test_cross_project_fork_mr_is_refused(self):
+        mr = json.dumps({"target_project_id": 42, "source_project_id": 7})
+        self.assertRefused(self.run_wrapper(target="feature/x", mr_body=mr), "unverifiable or cross-project")
+
+    def test_project_lookup_error_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", project_status=500), "project lookup failed")
+
+    def test_mr_lookup_error_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", mr_status=404), "MR lookup failed")
+
+    def test_unverifiable_mr_scope_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", mr_status=200, mr_body="not json"), "unverifiable or cross-project")
+
+    def test_non_numeric_project_id_is_refused(self):
+        self.assertRefused(self.run_wrapper(target="feature/x", project_body='{"id": "not-an-id"}'), "unverifiable or cross-project")
+
+    def test_same_project_mr_is_allowed(self):
+        mr = json.dumps({"target_project_id": 42, "source_project_id": 42})
+        self.assertEqual(self.payload(target="feature/x", pages=[{"body": "[]"}], mr_body=mr),
+                         {"target_branch": "feature/x"})
 
     def test_malformed_response_is_refused(self):
         pages = [{"body": "this is not json"}]

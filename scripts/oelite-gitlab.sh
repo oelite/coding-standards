@@ -222,6 +222,16 @@ api_header() {
   '
 }
 
+# Count occurrences of a response header. Used to fail closed on duplicate /
+# conflicting pagination metadata instead of trusting the first occurrence.
+api_header_count() {
+  local wanted="${1:l}"
+  printf '%s\n' "$_API_HEADERS" | awk -v wanted="$wanted" '
+    tolower($1) == wanted ":" { count++ }
+    END { print count + 0 }
+  '
+}
+
 api_get() {
   api_call "GET" "$1" "$2"
 }
@@ -2029,8 +2039,19 @@ cmd_mr_reviewer() {
 # normalized, whereas a literal branch named e.g. refs/feature is a valid branch
 # and stays byte-for-byte identical through validation, lookup, and payload.
 #
+# Pagination contract: X-Next-Page is mandatory and unique; X-Total-Pages and
+# X-Page are optional but, if present, must be unique and consistent across
+# pages. Link, X-Prev-Page, X-Per-Page and X-Total are unsupported and cause
+# refusal even when valid. This can disable retargeting on servers emitting them.
+#
+# A retarget also requires the MR to be a same-project MR: the supplied project
+# id, the MR target_project_id, and the MR source_project_id must all agree, so
+# the protection and branch-existence lookups provably examine the MR's own
+# target project. Fork/cross-project or unverifiable MR scope refuses.
+#
 # Fail closed (refuse before any update) on: protected exact/wildcard targets,
-# inherited protected rules, empty/malformed page bodies,
+# inherited protected rules, empty/malformed/conflicting/inconsistent page
+# bodies or metadata, cross-project/unverifiable MR scope,
 # missing/nonexistent/inaccessible branches, and any missing / incomplete /
 # ambiguous / unreadable protection evidence. No protected-target override
 # exists unless Emma/Marcus ratify one on issue #130; the original driver
@@ -2072,8 +2093,9 @@ emit("clear")
 mr_update_protected_branches_json() {
   local project_path="$1"
   local agent="$2"
-  local pat encoded_path page next_page response merged
+  local pat encoded_path page next_page response merged expected_total total_count total header current_page
   local max_pages=100
+  expected_total=""
 
   pat=$(get_pat "$agent")
   encoded_path=$(url_encode_path "$project_path")
@@ -2109,13 +2131,65 @@ print(json.dumps(first + second))
       echo "[ERROR] mr-update: protected-branch pagination metadata unavailable; refusing (failing closed)." >&2
       return 1
     fi
+    # Duplicate metadata is contradictory evidence, never authoritative.
+    if [[ "$(api_header_count x-next-page)" != "1" ]]; then
+      echo "[ERROR] mr-update: protected-branch pagination metadata was conflicting; refusing (failing closed)." >&2
+      return 1
+    fi
+
+    # Reconcile X-Total-Pages within this page and across all pages seen so far.
+    total_count=$(api_header_count x-total-pages)
+    if [[ "$total_count" != "0" ]]; then
+      total=$(api_header x-total-pages)
+      if [[ "$total_count" != "1" || "$total" != <-> || "$total" -lt "1" ]]; then
+        echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      if [[ -n "$expected_total" && "$total" != "$expected_total" ]]; then
+        echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+      expected_total="$total"
+    elif [[ -n "$expected_total" ]]; then
+      # A total was established earlier; its disappearance is contradictory.
+      echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+      return 1
+    fi
+
+    # Only X-Next-Page, X-Total-Pages and X-Page are supported. Other
+    # pagination signals are not interpreted; their presence fails closed.
+    for header in link x-prev-page x-per-page x-total; do
+      if [[ "$(api_header_count "$header")" != 0 ]]; then
+        echo "[ERROR] mr-update: unsupported pagination metadata $header; refusing (failing closed)." >&2
+        return 1
+      fi
+    done
+    if [[ "$(api_header_count x-page)" != 0 ]]; then
+      current_page=$(api_header x-page)
+      if [[ "$(api_header_count x-page)" != 1 || "$current_page" != <-> || "$current_page" -ne "$page" ]]; then
+        echo "[ERROR] mr-update: pagination X-Page is inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
+    fi
+
     next_page=$(api_header x-next-page)
     if [[ -z "$next_page" ]]; then
+      # A terminal (empty) X-Next-Page is only authoritative if the reconciled
+      # total equals the current page. This rejects e.g. an empty X-Next-Page
+      # alongside X-Total-Pages: 2.
+      if [[ -n "$expected_total" && "$expected_total" != "$page" ]]; then
+        echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
+        return 1
+      fi
       printf '%s' "$merged"
       return 0
     fi
     if [[ "$next_page" != <-> || "$next_page" -ne $(( page + 1 )) ]]; then
       echo "[ERROR] mr-update: protected-branch pagination metadata was ambiguous; refusing (failing closed)." >&2
+      return 1
+    fi
+    if [[ -n "$expected_total" && "$next_page" -gt "$expected_total" ]]; then
+      echo "[ERROR] mr-update: protected-branch pagination metadata was inconsistent; refusing (failing closed)." >&2
       return 1
     fi
     page="$next_page"
@@ -2165,6 +2239,38 @@ sys.exit(0)
     return 1
   fi
   return 0
+}
+
+# Verify that both MR projects match the project used for protection checks.
+# Fork/cross-project MRs are unsupported and fail closed.
+mr_update_guard_project_scope() {
+  local project_path="$1" mr_iid="$2" agent="$3"
+  local pat encoded_path project_response
+  pat=$(get_pat "$agent")
+  encoded_path=$(url_encode_path "$project_path")
+  api_get "/projects/$encoded_path" "$pat"
+  [[ "$_API_STATUS" == 200 ]] || { echo '[ERROR] mr-update: project lookup failed; refusing.' >&2; return 1; }
+  project_response="$_API_RESPONSE"
+  api_get "/projects/$encoded_path/merge_requests/$mr_iid" "$pat"
+  [[ "$_API_STATUS" == 200 ]] || { echo '[ERROR] mr-update: MR lookup failed; refusing.' >&2; return 1; }
+  if ! printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    project = json.loads(sys.argv[1])
+    mr = json.loads(sys.stdin.read())
+    ident = project["id"]
+    if type(ident) is not int or ident <= 0:
+        raise ValueError()
+    if type(mr["target_project_id"]) is not int or type(mr["source_project_id"]) is not int:
+        raise ValueError()
+    if mr["target_project_id"] != ident or mr["source_project_id"] != ident:
+        raise ValueError()
+except (ValueError, TypeError, KeyError):
+    sys.exit(1)
+' "$project_response"; then
+    echo '[ERROR] mr-update: MR target project is unverifiable or cross-project; refusing.' >&2
+    return 1
+  fi
 }
 
 mr_update_guard_target() {
@@ -2242,6 +2348,9 @@ cmd_mr_update() {
     return 1
   fi
 
+  if [[ -n "$target_branch" ]]; then
+    mr_update_guard_project_scope "$project_path" "$mr_iid" "$agent" || return 1
+  fi
   mr_update_guard_target "$project_path" "$agent" "$target_branch" || return 1
 
   local encoded_path
@@ -4523,11 +4632,12 @@ COMMANDS:
     Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 emma --keep-source-branch
 
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
-    Update MR title, description, or a verifiably non-protected target branch.
+    Update MR title, description, or a verifiably non-protected, existing target.
     Empty arguments preserve existing fields. main/master/develop/uat, other
     protected exact/wildcard/inherited targets, qualified refs (refs/heads/...),
-    branches that cannot be verified to exist, and incomplete, ambiguous, or unavailable
-    protection evidence are refused. No protected-target override is supported.
+    branches that cannot be verified to exist, cross-project MRs, and incomplete,
+    conflicting, or unavailable protection evidence are refused. No protected-
+    target override is supported.
     Example: oelite-gitlab.sh mr-update uranus/origin-auth 420 isabella "fix: new title" "New description"
 
   mr-reviewer <project-path> <mr-iid> <agent> <reviewer>...
