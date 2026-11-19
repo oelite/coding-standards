@@ -185,6 +185,10 @@ class MrUpdateTargetTests(unittest.TestCase):
         pages = [{"body": "[]", "header": ""}]
         self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata unavailable")
 
+    def test_unrelated_headers_do_not_prove_pagination_complete(self):
+        pages = [{"body": "[]", "header": "content-type: application/json\n"}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata unavailable")
+
     def test_ambiguous_pagination_metadata_is_refused(self):
         pages = [{"body": "[]", "header": "x-next-page: not-a-number\n"}]
         self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination metadata was ambiguous")

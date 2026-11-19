@@ -2086,18 +2086,16 @@ print(json.dumps(first + second))
       echo "[ERROR] mr-update: protected-branch response was malformed; refusing (failing closed)." >&2
       return 1
     }
+    if ! printf '%s\n' "$_API_HEADERS" | grep -qi '^x-next-page:'; then
+      echo "[ERROR] mr-update: protected-branch pagination metadata unavailable; refusing (failing closed)." >&2
+      return 1
+    fi
     next_page=$(api_header x-next-page)
-    if [[ -z "$next_page" || "$next_page" == "0" ]]; then
-      # A paginated response must expose an explicit terminal marker. This
-      # avoids treating a missing header as proof that the list is complete.
-      if [[ -z "$_API_HEADERS" ]]; then
-        echo "[ERROR] mr-update: protected-branch pagination metadata unavailable; refusing (failing closed)." >&2
-        return 1
-      fi
+    if [[ -z "$next_page" ]]; then
       printf '%s' "$merged"
       return 0
     fi
-    if [[ "$next_page" != <-> || "$next_page" -le "$page" ]]; then
+    if [[ "$next_page" != <-> || "$next_page" -ne $(( page + 1 )) ]]; then
       echo "[ERROR] mr-update: protected-branch pagination metadata was ambiguous; refusing (failing closed)." >&2
       return 1
     fi
