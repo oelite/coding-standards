@@ -202,10 +202,11 @@ netns per family — `getent ahostsv4` for A records and `getent ahostsv6` for A
 records. Some glibc environments return success with empty `ahostsv6` output
 when no IPv6 interface is configured, so `getent hosts` is also used as a
 family-filtered fallback whenever the preferred result is empty. IPv4 uses
-`iptables` `/32`; IPv6 uses `ip6tables` `/128`. IPv4-mapped IPv6 and malformed
-answers are rejected. A family is reported VERIFIED only when it was reachable
-before the deny and unreachable afterward; otherwise it is explicitly
-NOT-EXERCISED, never falsely verified. Set
+`iptables` `/32`; IPv6 uses `ip6tables` `/128`. IPv4-mapped IPv6 is
+canonicalized before filtering, so compressed, expanded, mixed-case, and
+zero-group variants are rejected along with malformed answers. A family is
+reported VERIFIED only when it was reachable before the deny and unreachable
+afterward; otherwise it is explicitly NOT-EXERCISED, never falsely verified. Set
 `OE_EGRESS_DENY_STRICT_FAMILIES=1` for acceptance runs that must fail closed
 unless every resolving family has real pre-deny connectivity.
 
@@ -235,6 +236,8 @@ container — recorded here as fallback ONLY; never machine-wide.
 both families are proven marker-free. A rule listing that *errors* (as opposed
 to returning no output) means cleanup cannot be proven: `off` returns non-zero
 and retains the state file for retry, and `off --all` propagates that failure.
+If post-deny verification fails, rollback is reported as proven only after
+cleanup succeeds; otherwise the command fails and retains state for retry.
 
 **Real dual-stack acceptance environment (operator-owned, issue #142):** the
 fixture suite (`tests/test-egress-deny.sh`) proves control flow only. Verifying

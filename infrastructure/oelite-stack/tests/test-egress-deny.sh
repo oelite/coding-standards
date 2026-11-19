@@ -7,11 +7,17 @@
 #
 # Covered:
 #   1. empty `getent ahostsv6` falls back to family-filtered `getent hosts`
-#   2. IPv6 /128 rules are applied with ip6tables (iptables /128 would fail)
-#   3. IPv4-mapped (::ffff:) and malformed values are rejected, not denied
-#   4. cleanup deletion/sweep is fail-closed when a rule listing errors
+#   2. IPv6 /128 rules are applied with ip6tables (iptables /128 would fail),
+#      state records both families, and both families are deleted on cleanup
+#   3. every equivalent IPv4-mapped spelling (::ffff:a.b.c.d, hex, fully
+#      expanded, mixed case, and compressed forms like ::0:ffff:1:2) and
+#      malformed values are rejected, never denied
+#   4. cleanup is fail-closed on listing errors, deletion errors, and residual
+#      marker rules that survive a "successful" delete
 #   5. executed entrypoint (script is executable + oelite-stack.sh dispatch)
 #   6. no false VERIFIED when a resolving family has no pre-deny reachability
+#   7. post-deny verification failure reports a PROVEN rollback only when cleanup
+#      succeeds; otherwise state is retained and the run fails
 #
 # These fixtures prove control flow only. Real IPv6 acceptance requires an
 # operator-provided IPv6-enabled network with routable IPv6 and pre-deny curl -6.
@@ -55,6 +61,7 @@ cat > "$SHIM_BIN/curl" <<'SH'
 #!/bin/sh
 fam=4
 for a in "$@"; do case "$a" in -4) fam=4 ;; -6) fam=6 ;; esac; done
+if [ "${SHIM_FORCE_REACHABLE:-0}" = 1 ]; then exit 0; fi
 if [ "$fam" = 6 ]; then rules="$SHIM_STATE/ip6tables.rules"; ok="${SHIM_V6_OK:-0}"; else rules="$SHIM_STATE/iptables.rules"; ok="${SHIM_V4_OK:-1}"; fi
 [ -s "$rules" ] && exit 7
 [ "$ok" = 1 ] && exit 0 || exit 7
@@ -84,6 +91,7 @@ case "\$op" in
     printf '%s\n' "\$rest" >> "\$rules"; exit 0 ;;
   -D)
     [ "\${SHIM_DEL_FAIL:-0}" = 1 ] && { echo "iptables: can't delete (simulated)" >&2; exit 1; }
+    [ "\${SHIM_STICKY:-0}" = 1 ] && exit 0
     [ "\${1:-}" = "OUTPUT" ] && shift
     rest="\$*"; tmp="\$rules.tmp"; : > "\$tmp"; found=0
     while IFS= read -r l; do
@@ -124,12 +132,12 @@ chmod +x "$SHIM_BIN/docker"
 reset_shim() {
   rm -f "$SHIM_STATE"/iptables.rules "$SHIM_STATE"/ip6tables.rules
   rm -rf "$STATE"; mkdir -p "$STATE"
-  unset SHIM_AHOSTSV4 SHIM_AHOSTSV6 SHIM_HOSTS SHIM_V4_OK SHIM_V6_OK SHIM_LIST_FAIL SHIM_DEL_FAIL
+  unset SHIM_AHOSTSV4 SHIM_AHOSTSV6 SHIM_HOSTS SHIM_V4_OK SHIM_V6_OK SHIM_LIST_FAIL SHIM_DEL_FAIL SHIM_FORCE_REACHABLE SHIM_STICKY
   unset OE_EGRESS_DENY_STRICT_FAMILIES
 }
 count_in() { local n; n="$(grep -c "$1" "$2" 2>/dev/null)"; echo "${n:-0}"; }
 run_h() { # run_h <args...>; captures OUT/RC
-  OUT="$(PATH="$SHIM_BIN:$PATH" OE_EGRESS_DENY_STATE_DIR="$STATE" "$HARNESS" "$@" 2>&1)"
+  OUT="$(PATH="$SHIM_BIN:$PATH" OE_EGRESS_DENY_STATE_DIR="$STATE" bash "$HARNESS" "$@" 2>&1)"
   RC=$?
 }
 
@@ -150,6 +158,9 @@ v4n="$(count_in . "$SHIM_STATE/iptables.rules")"
 v6n="$(count_in . "$SHIM_STATE/ip6tables.rules")"
 [ "$v4n" = 2 ] && pass "2 IPv4 /32 rules applied" || fail "expected 2 IPv4 rules, got $v4n"
 [ "$v6n" = 2 ] && pass "2 IPv6 /128 rules applied via ip6tables" || fail "expected 2 IPv6 rules, got $v6n"
+[ "$(count_in '^IP4=' "$STATE/testctr.state")" = 2 ] && [ "$(count_in '^IP6=' "$STATE/testctr.state")" = 2 ] && pass "state records both families" || fail "incorrect dual-stack state"
+run_h off testctr
+[ "$RC" = 0 ] && [ ! -s "$SHIM_STATE/iptables.rules" ] && [ ! -s "$SHIM_STATE/ip6tables.rules" ] && [ ! -f "$STATE/testctr.state" ] && pass "both family rules deleted and state cleared" || fail "dual-stack cleanup failed: $OUT"
 
 # ── 6. no false VERIFIED when IPv6 resolves but has no pre-deny route ─────────
 echo "Scenario 6: IPv6 resolves but unreachable pre-deny -> NOT-EXERCISED, no false VERIFIED"
@@ -178,12 +189,14 @@ if grep -q 'VERIFIED.*IPv6' <<<"$OUT"; then fail "strict: false IPv6 verificatio
 echo "Scenario 3: IPv4-mapped (::ffff:) and malformed candidates rejected"
 reset_shim
 export SHIM_AHOSTSV4="142.250.1.1 999.1.1.1 not.an.ip"
-export SHIM_AHOSTSV6="::ffff:142.250.1.1 ::ffff:0a0a:0a0a gggg::1"
-export SHIM_HOSTS="142.250.1.1 ::ffff:142.250.1.1"
-export SHIM_V4_OK=1; export SHIM_V6_OK=0
+export SHIM_AHOSTSV6="::ffff:142.250.1.1 ::FFFF:0a0a:0a0a 0:0:0:0:0:ffff:0102:0304 0000:0000:0000:0000:0000:FFFF:0102:0304 ::0:ffff:1:2 ::00:ffff:0:1 gggg::1 12345::1 1:2:3:4:5:6:7 ::"
+export SHIM_HOSTS="142.250.1.1 ::ffff:142.250.1.1 ::ffff:1 ::0:ffff:1:2"
+export SHIM_V4_OK=1; export SHIM_V6_OK=1     # IPv6 reachable -> a mapped leak would false-verify/fail
 run_h on testctr
+[ "$RC" = 0 ] && pass "on exits 0 with mapped/malformed IPv6 candidates" || fail "on exited $RC: $OUT"
 if grep -q '/128' "$SHIM_STATE/ip6tables.rules" 2>/dev/null; then fail "mapped/malformed value turned into an IPv6 rule"; else pass "no IPv6 rule from mapped/malformed values"; fi
 if grep -q 'VERIFIED.*IPv6' <<<"$OUT"; then fail "mapped address produced false IPv6 verification"; else pass "mapped address produced no IPv6 verification"; fi
+if grep -q 'verification FAILED.*IPv6' <<<"$OUT"; then fail "mapped address produced a false IPv6 failure"; else pass "mapped address produced no false IPv6 failure"; fi
 mapped_rules="$(count_in '::ffff:' "$SHIM_STATE/iptables.rules")"
 [ "$mapped_rules" = 0 ] && pass "no rule carries a mapped address" || fail "mapped address leaked into iptables rules"
 v4rules="$(count_in . "$SHIM_STATE/iptables.rules")"
@@ -193,6 +206,18 @@ ip4_state="$(count_in '^IP4=' "$STATE/testctr.state")"
 ip6_state="$(count_in '^IP6=' "$STATE/testctr.state")"
 [ "$ip4_state" = "$v4rules" ] && pass "state IP4 count matches applied rules" || fail "state IP4=$ip4_state vs rules=$v4rules"
 [ "$ip6_state" = 0 ] && pass "no phantom IPv6 state entry" || fail "phantom IPv6 state entries: $ip6_state"
+
+echo "Scenario 3b: valid fully-expanded IPv6 is still denied"
+reset_shim
+export SHIM_AHOSTSV4=""
+export SHIM_AHOSTSV6="2606:4700:4700:0000:0000:0000:0000:1111"
+export SHIM_HOSTS=""
+export SHIM_V6_OK=1
+run_h on testctr
+[ "$RC" = 0 ] && pass "on exits 0 for expanded IPv6" || fail "on exited $RC: $OUT"
+v6rules="$(count_in . "$SHIM_STATE/ip6tables.rules")"
+[ "$v6rules" = 1 ] && pass "expanded IPv6 denied as /128" || fail "expected 1 IPv6 rule, got $v6rules"
+if grep -q 'VERIFIED.*IPv6' <<<"$OUT"; then pass "expanded IPv6 verified"; else fail "expanded IPv6 not verified: $OUT"; fi
 
 # ── 4. cleanup del/sweep fail-closed ────────────────────────────────────────
 echo "Scenario 4: cleanup fail-closed when a rule listing errors"
@@ -225,6 +250,31 @@ unset SHIM_DEL_FAIL
 run_h off testctr
 [ "$RC" = 0 ] && pass "retry removes rule after deletion recovers" || fail "cleanup retry failed: $OUT"
 
+echo "Scenario 4c: successful delete response with residual marker fails closed"
+reset_shim
+export SHIM_AHOSTSV4="104.18.94.41"
+run_h on testctr
+export SHIM_STICKY=1
+run_h off testctr
+[ "$RC" != 0 ] && [ -f "$STATE/testctr.state" ] && [ -s "$SHIM_STATE/iptables.rules" ] && pass "residual marker detected despite successful delete response" || fail "residual marker not detected: $OUT"
+unset SHIM_STICKY
+run_h off testctr
+[ "$RC" = 0 ] && pass "residual marker cleanup retry succeeds" || fail "residual cleanup retry failed: $OUT"
+
+echo "Scenario 4d: verification rollback distinguishes proven and failed cleanup"
+reset_shim
+export SHIM_AHOSTSV4="104.18.94.41" SHIM_FORCE_REACHABLE=1
+run_h on testctr
+[ "$RC" != 0 ] && grep -q 'rollback PROVEN' <<<"$OUT" && [ ! -f "$STATE/testctr.state" ] && [ ! -s "$SHIM_STATE/iptables.rules" ] && pass "successful rollback reported only after cleanup" || fail "successful rollback not proven: $OUT"
+reset_shim
+export SHIM_AHOSTSV4="104.18.94.41" SHIM_FORCE_REACHABLE=1 SHIM_DEL_FAIL=1
+run_h on testctr
+[ "$RC" != 0 ] && grep -q 'rollback could NOT be proven' <<<"$OUT" && [ -f "$STATE/testctr.state" ] && [ -s "$SHIM_STATE/iptables.rules" ] && pass "failed rollback retains state and residual rule" || fail "rollback failure masked: $OUT"
+if grep -q 'rollback PROVEN' <<<"$OUT"; then fail "failed rollback falsely reported proven"; else pass "failed rollback not reported as proven"; fi
+unset SHIM_DEL_FAIL SHIM_FORCE_REACHABLE
+run_h off testctr
+[ "$RC" = 0 ] && [ ! -f "$STATE/testctr.state" ] && pass "failed rollback can be retried" || fail "rollback cleanup retry failed: $OUT"
+
 # ── 5. executable entrypoint ────────────────────────────────────────────────
 echo "Scenario 5: executable entrypoint"
 reset_shim
@@ -241,7 +291,7 @@ elif [ -x "$HARNESS" ]; then
 else
   fail "egress-deny.sh is not executable"
 fi
-OUT="$(PATH="$SHIM_BIN:$PATH" OE_EGRESS_DENY_STATE_DIR="$STATE" "$OELITE_STACK" egress-deny verify-clean 2>&1)"; RC=$?
+OUT="$(PATH="$SHIM_BIN:$PATH" OE_EGRESS_DENY_STATE_DIR="$STATE" bash "$OELITE_STACK" egress-deny verify-clean 2>&1)"; RC=$?
 [ "$RC" = 0 ] && pass "oelite-stack.sh egress-deny dispatch works" || fail "oelite-stack.sh dispatch exited $RC: $OUT"
 
 # ── summary ─────────────────────────────────────────────────────────────────

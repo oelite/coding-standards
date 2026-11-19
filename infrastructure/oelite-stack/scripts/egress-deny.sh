@@ -101,27 +101,57 @@ is_ipv4() {
   return 0
 }
 
-is_ipv6() {
-  local a="$1" g
-  [ -n "$a" ] || return 1
-  case "$a" in
-    *.*) return 1 ;;                    # dotted quad — includes IPv4-mapped ::ffff:a.b.c.d
-    *[!0-9a-fA-F:]*) return 1 ;;        # only hex digits and colons
-    *:*) : ;;                           # must contain at least one colon
-    *) return 1 ;;
-  esac
-  case "$a" in
-    ::ffff:*) return 1 ;;               # IPv4-mapped IPv6 (hex form ::ffff:xxxx:xxxx)
-    ::)       return 1 ;;               # unspecified address
-  esac
-  local rest="${a/::/}"
-  case "$rest" in *::*) return 1 ;; esac          # at most one '::'
-  local dq="${a//[^:]/}"
-  [ "${#dq}" -le 8 ] || return 1                  # at most 8 colons
-  local IFS=':'
-  for g in $a; do
-    [ "${#g}" -le 4 ] || return 1
+# Print a valid IPv6 literal in canonical 32-hex-digit form, or return 1.
+# Canonicalization makes mapped-address rejection independent of zero
+# compression, group width, and hexadecimal case (e.g. ::0:ffff:1:2).
+ipv6_canonical() {
+  local a="$1" left right group canon="" count=0 pad i
+  local IFS=:
+  local -a left_groups=() right_groups=() groups=()
+
+  case "$a" in ''|*[!0-9a-fA-F:]*) return 1 ;; esac
+  case "$a" in *:*) ;; *) return 1 ;; esac
+  case "$a" in *:::*|*::*::*) return 1 ;; esac
+
+  if [[ "$a" == *::* ]]; then
+    left="${a%%::*}"
+    right="${a#*::}"
+    [ -z "$left" ] || read -r -a left_groups <<< "$left"
+    [ -z "$right" ] || read -r -a right_groups <<< "$right"
+    count=$(( ${#left_groups[@]} + ${#right_groups[@]} ))
+    [ "$count" -le 7 ] || return 1
+    pad=$((8 - count))
+    groups=("${left_groups[@]}")
+    i=0
+    while [ "$i" -lt "$pad" ]; do
+      groups+=(0)
+      i=$((i + 1))
+    done
+    groups+=("${right_groups[@]}")
+  else
+    [[ "$a" != :* && "$a" != *: ]] || return 1
+    read -r -a groups <<< "$a"
+  fi
+
+  [ "${#groups[@]}" -eq 8 ] || return 1
+  for group in "${groups[@]}"; do
+    [[ "$group" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+    canon="${canon}$(printf '%04x' "0x$group")"
   done
+  printf '%s\n' "$canon"
+}
+
+is_ipv6() {
+  local canonical
+  canonical="$(ipv6_canonical "$1")" || return 1
+  # An unspecified destination is not a useful real target.
+  [ "$canonical" != "00000000000000000000000000000000" ] || return 1
+  # IPv4-mapped IPv6 is ::ffff:0:0/96. Matching the canonical 80-bit zero prefix
+  # rejects every equivalent spelling, including ::0:ffff:1:2 which textual
+  # prefix checks miss.
+  case "$canonical" in
+    00000000000000000000ffff*) return 1 ;;
+  esac
   return 0
 }
 
@@ -209,6 +239,19 @@ EOF
   return $rc
 }
 
+# After a post-deny verification failure, remove the rules we just applied.
+# Report a PROVEN rollback only when cleanup succeeds (marker-free). If cleanup
+# cannot be proven, retain state and fail loudly so the operator can retry —
+# never claim the state was rolled back when it was not.
+rollback_or_fail() {
+  local c="$1" family="$2"
+  err "verification FAILED: deny did not take effect over IPv$family inside '$c' — attempting rollback"
+  if cmd_off "$c" >/dev/null 2>&1; then
+    die "egress deny did not take effect over IPv$family; rollback PROVEN — '$c' is marker-free"
+  fi
+  die "egress deny did not take effect over IPv$family AND rollback could NOT be proven — rules/state retained in '$c'; retry with: $0 off $c"
+}
+
 cmd_on() {
   local c="$1"; shift
   local fqdn="${1:-$DEFAULT_FQDN}"
@@ -234,23 +277,42 @@ cmd_on() {
   [ -n "$ips4" ] || [ -n "$ips6" ] \
     || die "no IPv4 or IPv6 addresses resolved for '$fqdn' from inside container '$c'"
 
-  if [ -n "$ips6" ]; then
+  # Filter candidates before reachability checks. Verification must be tied to a
+  # family for which at least one valid rule can actually be inserted; mapped or
+  # malformed candidates must not trigger a false verification/failure.
+  local valid4="" valid6="" ip
+  while IFS= read -r ip; do
+    [ -n "$ip" ] || continue
+    if is_ipv4 "$ip"; then valid4+="$ip"$'\n'; else log "SKIP  malformed IPv4 candidate '$ip' for '$fqdn' (not denied)"; fi
+  done <<EOF
+$ips4
+EOF
+  while IFS= read -r ip; do
+    [ -n "$ip" ] || continue
+    if is_ipv6 "$ip"; then valid6+="$ip"$'\n'; else log "SKIP  malformed or IPv4-mapped IPv6 candidate '$ip' for '$fqdn' (not denied)"; fi
+  done <<EOF
+$ips6
+EOF
+  [ -n "$valid4" ] || [ -n "$valid6" ] \
+    || die "no valid IPv4 or IPv6 addresses resolved for '$fqdn' — nothing to deny"
+
+  if [ -n "$valid6" ]; then
     have_ip6tables "$c" \
       || die "IPv6 (AAAA) resolves for '$fqdn' but container '$c' has no ip6tables binary — cannot deny IPv6 /128 (install ip6tables)"
   fi
 
-  # Pre-deny reachability baseline per resolving family. Without a reachable
-  # baseline a post-deny curl failure could be environmental (e.g. no IPv6 route)
-  # rather than deny-caused, which would be a false verification.
+  # Pre-deny reachability baseline per valid family. Without a reachable baseline
+  # a post-deny curl failure could be environmental (e.g. no IPv6 route) rather
+  # than deny-caused, which would be a false verification.
   local v4_ok=0 v6_ok=0
-  if [ -n "$ips4" ] && family_reachable "$c" "$fqdn" 4; then v4_ok=1; fi
-  if [ -n "$ips6" ] && family_reachable "$c" "$fqdn" 6; then v6_ok=1; fi
+  if [ -n "$valid4" ] && family_reachable "$c" "$fqdn" 4; then v4_ok=1; fi
+  if [ -n "$valid6" ] && family_reachable "$c" "$fqdn" 6; then v6_ok=1; fi
 
   if [ "$strict" = "1" ]; then
-    if [ -n "$ips4" ] && [ "$v4_ok" = "0" ]; then
+    if [ -n "$valid4" ] && [ "$v4_ok" = "0" ]; then
       die "strict: IPv4 resolves for '$fqdn' but is not reachable from '$c' before deny — cannot produce real IPv4 denial evidence"
     fi
-    if [ -n "$ips6" ] && [ "$v6_ok" = "0" ]; then
+    if [ -n "$valid6" ] && [ "$v6_ok" = "0" ]; then
       die "strict: IPv6 (AAAA) resolves for '$fqdn' but is not reachable from '$c' before deny — cannot produce real IPv6 denial evidence. Required operator environment: an IPv6-enabled Docker network with a routable global IPv6 address/route"
     fi
   fi
@@ -265,10 +327,6 @@ cmd_on() {
   # Deny IPv4 A records as /32 with iptables.
   while IFS= read -r ip; do
     [ -n "$ip" ] || continue
-    if ! is_ipv4 "$ip"; then
-      log "SKIP  malformed IPv4 candidate '$ip' for '$fqdn' (not denied)"
-      continue
-    fi
     prefix="/32"
     container_iptables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
       || die "failed to insert iptables rule in '$c' (needs NET_ADMIN)"
@@ -276,16 +334,12 @@ cmd_on() {
     applied=$((applied+1))
     log "DENY  $fqdn ($ip$prefix) tcp/$DENY_PORT inside '$c'"
   done <<EOF
-$ips4
+$valid4
 EOF
 
   # Deny IPv6 AAAA records as /128 with ip6tables (iptables rejects IPv6 masks).
   while IFS= read -r ip; do
     [ -n "$ip" ] || continue
-    if ! is_ipv6 "$ip"; then
-      log "SKIP  malformed or IPv4-mapped IPv6 candidate '$ip' for '$fqdn' (not denied)"
-      continue
-    fi
     prefix="/128"
     container_ip6tables "$c" -I OUTPUT 1 -d "$ip$prefix" -p tcp --dport "$DENY_PORT" -m comment --comment "$token" -j REJECT >/dev/null 2>&1 \
       || die "failed to insert ip6tables rule in '$c' (needs NET_ADMIN + ip6tables)"
@@ -293,21 +347,19 @@ EOF
     applied=$((applied+1))
     log "DENY  $fqdn ($ip$prefix) tcp/$DENY_PORT inside '$c'"
   done <<EOF
-$ips6
+$valid6
 EOF
 
   [ "$applied" -gt 0 ] || die "no valid IPv4 or IPv6 addresses resolved for '$fqdn' — nothing to deny"
   echo "RULES=$applied" >> "$sf"
   echo "FQDN=$fqdn" >> "$sf"
 
-  # Real-transport self-verification, per family. The pre-deny baselines above
-  # make a post-deny failure a genuine deny-caused transport failure; a family
-  # with no baseline is recorded NOT-EXERCISED, never VERIFIED.
-  if [ -n "$ips4" ]; then
+  # Real-transport self-verification, per family that had a rule inserted. The
+  # pre-deny baselines above make a post-deny failure a genuine deny-caused
+  # transport failure; a family with no baseline is recorded NOT-EXERCISED.
+  if [ -n "$valid4" ]; then
     if family_reachable "$c" "$fqdn" 4; then
-      log "verification FAILED: https://$fqdn/ still reachable over IPv4 inside '$c' — rolling back"
-      cmd_off "$c" >/dev/null 2>&1 || true
-      die "egress deny did not take effect over IPv4; state rolled back"
+      rollback_or_fail "$c" 4
     fi
     if [ "$v4_ok" = "1" ]; then
       log "VERIFIED: https://$fqdn/ unreachable over IPv4 from '$c' (reachable pre-deny)"
@@ -316,11 +368,9 @@ EOF
       log "NOT-EXERCISED: IPv4 deny rule applied in '$c' but IPv4 was unreachable before deny — no real IPv4 denial evidence"
     fi
   fi
-  if [ -n "$ips6" ]; then
+  if [ -n "$valid6" ]; then
     if family_reachable "$c" "$fqdn" 6; then
-      log "verification FAILED: https://$fqdn/ still reachable over IPv6 inside '$c' — rolling back"
-      cmd_off "$c" >/dev/null 2>&1 || true
-      die "egress deny did not take effect over IPv6; state rolled back"
+      rollback_or_fail "$c" 6
     fi
     if [ "$v6_ok" = "1" ]; then
       log "VERIFIED: https://$fqdn/ unreachable over IPv6 from '$c' (reachable pre-deny)"
