@@ -62,11 +62,13 @@ if (( ! IS_SECRET )); then
 fi
 
 # 2. `describe secret` is blocked outright — it can print decoded hints.
-VERB=""
+# Check for "describe" anywhere in the args when secret is in scope,
+# avoiding verb-position parsing bugs (e.g., `-n prod describe secret`).
+HAS_DESCRIBE=0
 for a in "${ARGS[@]}"; do
-  if [[ "$a" != -* && -z "$VERB" ]]; then VERB="$a"; break; fi
+  if [[ "$a" == "describe" ]]; then HAS_DESCRIBE=1; break; fi
 done
-if [[ "$VERB" == "describe" ]]; then
+if (( HAS_DESCRIBE )); then
   block "'describe' on a secret can surface decoded values or hints."
 fi
 
