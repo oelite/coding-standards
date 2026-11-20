@@ -652,6 +652,51 @@ RC=0; OUT="$(cmd_project_merge_method oelite/x/y ethan ff 2>&1)" || RC=$?
 
 unset -f api_get api_put get_pat 2>/dev/null || true
 
+print "\nTEST 30 (#151): artifact fetch curl transport failure cleans partial --output and exits nonzero"
+get_pat() { print "testpat"; }
+OUTFILE="$TMPROOT/artifact-partial.bin"
+# Simulate curl writing partial bytes then failing with a transport error (exit 56).
+curl() { print -r -- "partial-bytes" > "$OUTFILE"; return 56; }
+RC=0
+OUT="$(cmd_job_artifact oelite/x/y 999 dist/sbom.json --output "$OUTFILE" 2>&1)" || RC=$?
+unset -f curl 2>/dev/null || true
+if [[ ${RC:-0} -ne 0 ]] && [[ "$OUT" == *"curl transport failure"* ]]; then
+  pass "transport failure exits nonzero with a clear diagnostic"
+else
+  fail "transport failure not fail-closed (rc=$RC, out=$OUT)"
+fi
+if [[ ! -e "$OUTFILE" ]]; then
+  pass "partial --output artifact removed on transport failure"
+else
+  fail "partial --output artifact left behind: $OUTFILE"
+fi
+if ! print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
+  pass "transport-failure output contains no token material"
+else
+  fail "token leaked in transport-failure output"
+fi
+
+print "\nTEST 31 (#151): artifact --info curl transport failure removes header temp file"
+# Header temp files are mktemp'd; intercept mktemp to track the created file.
+HEADER_FILE="$TMPROOT/info-headers.tmp"
+mktemp() { print -r -- "$HEADER_FILE"; : > "$HEADER_FILE"; }
+curl() { return 7; }
+RC=0
+OUT="$(cmd_job_artifact oelite/x/y 999 dist/sbom.json --info 2>&1)" || RC=$?
+unset -f curl mktemp 2>/dev/null || true
+if [[ ${RC:-0} -ne 0 && "$OUT" == *"curl transport failure"* ]]; then
+  pass "--info transport failure exits nonzero with clear diagnostic"
+else
+  fail "--info transport failure not fail-closed (rc=$RC, out=$OUT)"
+fi
+if [[ ! -e "$HEADER_FILE" ]]; then
+  pass "--info header temp file removed on transport failure"
+else
+  fail "--info header temp file left behind: $HEADER_FILE"
+fi
+
+unset -f get_pat 2>/dev/null || true
+
 
 print ""
 print "════════════════════════════════════"

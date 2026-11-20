@@ -3125,10 +3125,18 @@ cmd_job_artifact() {
     # Metadata-only request for the named artifact. Do not put the response
     # body in a shell variable: even --info must never expose artifact bytes.
     local info_headers info_status content_type content_length
+    local info_curl_rc=0
     info_headers=$(mktemp)
+    # Capture curl's transport exit status without tripping `set -e`: a
+    # transport failure must not abort before the header temp file is removed.
     info_status=$(curl -s -D "$info_headers" -o /dev/null -w "%{http_code}" \
       --header "PRIVATE-TOKEN: $pat" \
-      "$OELITE_GITLAB_API/projects/$encoded_path/jobs/$job_id/artifacts/$encoded_artifact")
+      "$OELITE_GITLAB_API/projects/$encoded_path/jobs/$job_id/artifacts/$encoded_artifact") || info_curl_rc=$?
+    if (( info_curl_rc != 0 )); then
+      rm -f "$info_headers"
+      echo "[ERROR] Failed to inspect artifact $artifact_path from job $job_id (curl transport failure, exit $info_curl_rc)" >&2
+      return 1
+    fi
     if [[ "$info_status" != "200" ]]; then
       rm -f "$info_headers"
       echo "[ERROR] Failed to inspect artifact $artifact_path from job $job_id (HTTP $info_status)" >&2
@@ -3152,7 +3160,7 @@ cmd_job_artifact() {
   # temp file) and the HTTP code is captured separately; on success a scratch
   # file is streamed to stdout. The PAT is never echoed to output.
   local url="$OELITE_GITLAB_API/projects/$encoded_path/jobs/$job_id/artifacts/$encoded_artifact"
-  local status dest scratch=""
+  local artifact_status dest scratch=""
   if [[ -n "$output_file" ]]; then
     dest="$output_file"
   else
@@ -3160,12 +3168,21 @@ cmd_job_artifact() {
     dest="$scratch"
   fi
 
-  status=$(curl -s -w "%{http_code}" -o "$dest" --header "PRIVATE-TOKEN: $pat" "$url")
-
-  if [[ "$status" != "200" ]]; then
+  local curl_rc=0
+  # Capture curl's transport exit status without tripping `set -e`: a
+  # transport failure must not abort before partial output artifacts are
+  # cleaned up (Grace's MR !170 review blocker).
+  artifact_status=$(curl -s -w "%{http_code}" -o "$dest" --header "PRIVATE-TOKEN: $pat" "$url") || curl_rc=$?
+  if (( curl_rc != 0 )); then
     rm -f "$dest"
-    echo "[ERROR] Failed to fetch artifact $artifact_path from job $job_id (HTTP $status)" >&2
-    api_error_hint "$status" "$project_path"
+    echo "[ERROR] Failed to fetch artifact $artifact_path from job $job_id (curl transport failure, exit $curl_rc; partial output removed)" >&2
+    return 1
+  fi
+
+  if [[ "$artifact_status" != "200" ]]; then
+    rm -f "$dest"
+    echo "[ERROR] Failed to fetch artifact $artifact_path from job $job_id (HTTP $artifact_status)" >&2
+    api_error_hint "$artifact_status" "$project_path"
     return 1
   fi
 
