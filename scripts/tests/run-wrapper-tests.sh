@@ -543,6 +543,161 @@ fi
 unset -f api_put api_post get_pat 2>/dev/null || true
 unset OELITE_HUMAN 2>/dev/null || true
 
+# ────────────────────────────────────────────────────────────────────
+# #151 regression tests — job-artifact input validation and
+# project-merge-method gate, all offline (no API, no PATs).
+# ────────────────────────────────────────────────────────────────────
+print "\nTEST 22 (#151): job-artifact rejects invalid input before any request"
+_api_touched=0
+api_get() { _api_touched=1; }
+RC=0; OUT="$(validate_job_artifact_args "" 123 path 2>&1)" || RC=$?
+[[ $RC -eq 1 ]] && pass "empty project rejected" || fail "empty project not rejected"
+RC=0; OUT="$(validate_job_artifact_args proj abc path 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"Numeric job ID"* ]] && pass "non-numeric job ID rejected" || fail "non-numeric job ID accepted: $OUT"
+RC=0; OUT="$(validate_job_artifact_args proj 123 "" 2>&1)" || RC=$?
+[[ $RC -eq 1 ]] && pass "empty artifact path rejected" || fail "empty artifact path accepted"
+RC=0; OUT="$(validate_job_artifact_args proj 123 "/abs/path" 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"relative"* ]] && pass "absolute artifact path rejected" || fail "absolute path accepted: $OUT"
+RC=0; OUT="$(validate_job_artifact_args proj 123 "../escape" 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *".."* ]] && pass "traversal artifact path rejected" || fail "traversal path accepted: $OUT"
+RC=0; OUT="$(validate_job_artifact_args proj 123 "dist/sbom.json" 2>&1)" || RC=$?
+[[ $RC -eq 0 ]] && pass "valid artifact path accepted" || fail "valid path rejected: $OUT"
+[[ $_api_touched -eq 0 ]] && pass "no API request during validation" || fail "validation touched the API"
+
+print "\nTEST 23 (#151): job-artifact --info with --output is refused"
+RC=0; OUT="$(cmd_job_artifact proj 123 dist/sbom.json --info --output x 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"only valid without --info"* ]] && pass "--info + --output refused" || fail "--info/--output combo wrong: $OUT"
+
+print "\nTEST 24 (#151): job-artifact unknown option fails closed"
+RC=0; OUT="$(cmd_job_artifact proj 123 dist/sbom.json --wat 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"Unknown option"* ]] && pass "unknown option rejected" || fail "unknown option accepted: $OUT"
+
+print "\nTEST 25 (#151): job-artifact --info uses job metadata endpoint, fails closed on non-2xx"
+INFO_ENDPOINT=""
+CURL_ARGS_FILE=$(mktemp)
+curl() { local a; for a in "$@"; do INFO_ENDPOINT="$a"; done; print -r -- "$INFO_ENDPOINT" > "$CURL_ARGS_FILE"; print -r -- "404"; }
+get_pat() { print "testpat"; }
+# Call directly (NOT inside $(...)): stub mutations don't survive subshells.
+T25=$(mktemp)
+RC=0
+cmd_job_artifact oelite/x/y 999 dist/sbom.json --info >"$T25" 2>&1 || RC=$?
+OUT="$(<"$T25")"; rm -f "$T25"
+INFO_ENDPOINT="$(<"$CURL_ARGS_FILE")"; rm -f "$CURL_ARGS_FILE"
+unset -f curl 2>/dev/null || true
+if [[ ${RC:-0} -eq 1 && "$OUT" == *"HTTP 404"* && "$INFO_ENDPOINT" == */projects/oelite%2Fx%2Fy/jobs/999/artifacts/dist%2Fsbom.json ]]; then
+  pass "--info reads job metadata endpoint and fails closed on 404"
+else
+  fail "--info endpoint/fail-closed wrong (rc=$RC, ep=$INFO_ENDPOINT, out=$OUT)"
+fi
+if ! print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
+  pass "--info error output contains no token material"
+else
+  fail "token leaked in --info error output"
+fi
+
+print "\nTEST 26 (#151): project-merge-method read mode makes no mutation"
+MM_PUT=0
+api_put() { MM_PUT=1; }
+api_get() { _API_STATUS=200; _API_RESPONSE='{"id":1,"path_with_namespace":"oelite/x/y","merge_method":"merge"}'; }
+RC=0; OUT="$(cmd_project_merge_method oelite/x/y 2>&1)" || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"Merge method: merge"* && $MM_PUT -eq 0 ]]; then
+  pass "read mode prints merge method with no PUT issued"
+else
+  fail "read mode wrong (rc=$RC, put=$MM_PUT, out=$OUT)"
+fi
+
+print "\nTEST 27 (#151): merge-method update requires agent and exactly 'ff'"
+RC=0; OUT="$(cmd_project_merge_method oelite/x/y 2>&1)"; RC=$?
+# (read mode above already returns 0; now the mutation gates)
+RC=0; OUT="$(cmd_project_merge_method oelite/x/y ethan 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 1 && "$OUT" == *"Usage: project-merge-method"* && "$OUT" != *"exactly 'ff'"* ]]; then
+  pass "empty method refused" || true
+else
+  fail "empty method accepted: $OUT"
+fi
+RC=0; OUT="$(cmd_project_merge_method oelite/x/y ethan merge 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"must be exactly 'ff'"* ]] && pass "non-ff method refused" || fail "non-ff method accepted: $OUT"
+RC=0; OUT="$(cmd_project_merge_method oelite/x/y nosuchagent ff 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"Unknown agent"* ]] && pass "unknown agent refused" || fail "unknown agent accepted: $OUT"
+
+print "\nTEST 28 (#151): merge-method ff update PUTs correct payload and reads back"
+_PUT_ENDPOINT=""; _PUT_DATA=""
+api_put() { _PUT_ENDPOINT="$1"; _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"id":1,"path_with_namespace":"oelite/x/y","merge_method":"ff"}'; }
+# Read-back is authoritative: re-stub api_get to return the server value.
+api_get() { _API_STATUS=200; _API_RESPONSE='{"id":1,"path_with_namespace":"oelite/x/y","merge_method":"ff"}'; }
+T28=$(mktemp)
+RC=0
+cmd_project_merge_method oelite/x/y ethan ff >"$T28" 2>&1 || RC=$?
+OUT="$(<"$T28")"; rm -f "$T28"
+if [[ ${RC:-0} -eq 0 && "$_PUT_ENDPOINT" == "/projects/oelite%2Fx%2Fy" && "$_PUT_DATA" == '{"merge_method":"ff"}' ]]; then
+  pass "ff update PUTs {merge_method:ff} to encoded project endpoint"
+else
+  fail "ff update PUT wrong (ep=$_PUT_ENDPOINT data=$_PUT_DATA rc=$RC)"
+fi
+if [[ "$OUT" == *"Merge method: ff"* ]]; then
+  pass "authoritative read-back prints server-side merge method"
+else
+  fail "read-back missing: $OUT"
+fi
+if [[ "$OUT" == *"HTTP 500"* ]] || print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
+  fail "token leaked in merge-method output"
+else
+  pass "merge-method output contains no token material"
+fi
+
+print "\nTEST 29 (#151): merge-method update fails closed on non-2xx"
+api_put() { _API_STATUS=403; _API_RESPONSE='{"message":"403 Forbidden"}'; }
+RC=0; OUT="$(cmd_project_merge_method oelite/x/y ethan ff 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"HTTP 403"* ]] && pass "403 update fails closed" || fail "403 update not fail-closed: $OUT"
+
+unset -f api_get api_put get_pat 2>/dev/null || true
+
+print "\nTEST 30 (#151): artifact fetch curl transport failure cleans partial --output and exits nonzero"
+get_pat() { print "testpat"; }
+OUTFILE="$TMPROOT/artifact-partial.bin"
+# Simulate curl writing partial bytes then failing with a transport error (exit 56).
+curl() { print -r -- "partial-bytes" > "$OUTFILE"; return 56; }
+RC=0
+OUT="$(cmd_job_artifact oelite/x/y 999 dist/sbom.json --output "$OUTFILE" 2>&1)" || RC=$?
+unset -f curl 2>/dev/null || true
+if [[ ${RC:-0} -ne 0 ]] && [[ "$OUT" == *"curl transport failure"* ]]; then
+  pass "transport failure exits nonzero with a clear diagnostic"
+else
+  fail "transport failure not fail-closed (rc=$RC, out=$OUT)"
+fi
+if [[ ! -e "$OUTFILE" ]]; then
+  pass "partial --output artifact removed on transport failure"
+else
+  fail "partial --output artifact left behind: $OUTFILE"
+fi
+if ! print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
+  pass "transport-failure output contains no token material"
+else
+  fail "token leaked in transport-failure output"
+fi
+
+print "\nTEST 31 (#151): artifact --info curl transport failure removes header temp file"
+# Header temp files are mktemp'd; intercept mktemp to track the created file.
+HEADER_FILE="$TMPROOT/info-headers.tmp"
+mktemp() { print -r -- "$HEADER_FILE"; : > "$HEADER_FILE"; }
+curl() { return 7; }
+RC=0
+OUT="$(cmd_job_artifact oelite/x/y 999 dist/sbom.json --info 2>&1)" || RC=$?
+unset -f curl mktemp 2>/dev/null || true
+if [[ ${RC:-0} -ne 0 && "$OUT" == *"curl transport failure"* ]]; then
+  pass "--info transport failure exits nonzero with clear diagnostic"
+else
+  fail "--info transport failure not fail-closed (rc=$RC, out=$OUT)"
+fi
+if [[ ! -e "$HEADER_FILE" ]]; then
+  pass "--info header temp file removed on transport failure"
+else
+  fail "--info header temp file left behind: $HEADER_FILE"
+fi
+
+unset -f get_pat 2>/dev/null || true
+
+
 print ""
 print "════════════════════════════════════"
 print "Results: $PASS passed, $FAIL failed"
