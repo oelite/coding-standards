@@ -3069,6 +3069,178 @@ cmd_pipeline_job_trace() {
   printf '%s\n' "$_API_RESPONSE"
 }
 
+# ── #151: read-only job artifact retrieval ─────────────────────────────
+# Validate job_artifact input arguments (no API request is made here).
+# Prints nothing; returns nonzero with a diagnostic on invalid input.
+validate_job_artifact_args() {
+  local project_path="$1" job_id="$2" artifact_path="$3"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  [[ -z "$job_id" || ! "$job_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
+  [[ -z "$artifact_path" ]] && { echo "[ERROR] Artifact path required" >&2; return 1; }
+  # Reject traversal and URL-hostile characters before any request is made.
+  [[ "$artifact_path" == /* ]] && { echo "[ERROR] Artifact path must be relative (no leading '/')" >&2; return 1; }
+  [[ "$artifact_path" == *..* ]] && { echo "[ERROR] Artifact path must not contain '..'" >&2; return 1; }
+  [[ "$artifact_path" == *[\?#\ ]* || "$artifact_path" == *[$'\n\r\t']* ]] && { echo "[ERROR] Artifact path contains forbidden characters" >&2; return 1; }
+  return 0
+}
+
+cmd_job_artifact() {
+  local project_path="${1:-}"
+  local job_id="${2:-}"
+  local artifact_path="${3:-}"
+  local positional_count=$#
+  if (( positional_count >= 3 )); then
+    shift 3
+  else
+    shift "$positional_count"
+  fi
+
+  local mode="content" output_file=""
+  local arg
+  while [[ $# -gt 0 ]]; do
+    arg="$1"; shift
+    case "$arg" in
+      --info)   mode="info" ;;
+      --output)
+        [[ $# -gt 0 && -n "$1" ]] || { echo "[ERROR] --output requires a file path" >&2; return 1; }
+        output_file="$1"; shift ;;
+      --output=*)
+        output_file="${arg#--output=}"
+        [[ -n "$output_file" ]] || { echo "[ERROR] --output requires a file path" >&2; return 1; } ;;
+      *) echo "[ERROR] Unknown option: $arg" >&2; return 1 ;;
+    esac
+  done
+
+  validate_job_artifact_args "$project_path" "$job_id" "$artifact_path" || return 1
+  [[ -z "$output_file" ]] || { [[ "$mode" == "content" ]] || { echo "[ERROR] --output is only valid without --info" >&2; return 1; }; }
+
+  local encoded_path encoded_artifact pat
+  encoded_path=$(url_encode_path "$project_path") || return 1
+  encoded_artifact=$(url_encode_path "$artifact_path")
+  pat=$(get_pat "emma")
+  [[ -n "$pat" ]] || { echo "[ERROR] PAT is empty; refusing authenticated artifact request" >&2; return 1; }
+
+  if [[ "$mode" == "info" ]]; then
+    # Metadata-only request for the named artifact. Do not put the response
+    # body in a shell variable: even --info must never expose artifact bytes.
+    local info_headers info_status content_type content_length
+    info_headers=$(mktemp)
+    info_status=$(curl -s -D "$info_headers" -o /dev/null -w "%{http_code}" \
+      --header "PRIVATE-TOKEN: $pat" \
+      "$OELITE_GITLAB_API/projects/$encoded_path/jobs/$job_id/artifacts/$encoded_artifact")
+    if [[ "$info_status" != "200" ]]; then
+      rm -f "$info_headers"
+      echo "[ERROR] Failed to inspect artifact $artifact_path from job $job_id (HTTP $info_status)" >&2
+      api_error_hint "$info_status" "$project_path"
+      return 1
+    fi
+    content_type=$(awk 'tolower($1) == "content-type:" { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/[[:space:]]*\r$/, ""); print; exit }' "$info_headers")
+    content_length=$(awk 'tolower($1) == "content-length:" { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/[[:space:]]*\r$/, ""); print; exit }' "$info_headers")
+    rm -f "$info_headers"
+    echo "[OK] Artifact metadata (read-only)"
+    echo "  Path:        $artifact_path"
+    echo "  Content-Type: ${content_type:-unknown}"
+    echo "  Size:        ${content_length:-unknown} bytes"
+    echo "  Job:         $job_id"
+    return 0
+  fi
+
+  # Content mode: fetch the single artifact via a dedicated curl invocation.
+  # The response body can be binary, so api_call's variable capture is
+  # unsuitable. The body is written to a file (--output target or a scratch
+  # temp file) and the HTTP code is captured separately; on success a scratch
+  # file is streamed to stdout. The PAT is never echoed to output.
+  local url="$OELITE_GITLAB_API/projects/$encoded_path/jobs/$job_id/artifacts/$encoded_artifact"
+  local status dest scratch=""
+  if [[ -n "$output_file" ]]; then
+    dest="$output_file"
+  else
+    scratch=$(mktemp)
+    dest="$scratch"
+  fi
+
+  status=$(curl -s -w "%{http_code}" -o "$dest" --header "PRIVATE-TOKEN: $pat" "$url")
+
+  if [[ "$status" != "200" ]]; then
+    rm -f "$dest"
+    echo "[ERROR] Failed to fetch artifact $artifact_path from job $job_id (HTTP $status)" >&2
+    api_error_hint "$status" "$project_path"
+    return 1
+  fi
+
+  if [[ -n "$scratch" ]]; then
+    cat "$scratch"
+    rm -f "$scratch"
+  else
+    echo "[OK] Artifact saved to $output_file (HTTP 200)"
+  fi
+}
+
+# ── #151: project merge-method read / FF-only update ───────────────────
+# Print the project's merge_method (read-only) and echo it back after an
+# update so callers always see the authoritative server-side value.
+print_project_merge_method() {
+  local project_path="$1" agent="${2:-emma}"
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path") || return 1
+  pat=$(get_pat "$agent")
+  api_get "/projects/$encoded_path" "$pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to read project $project_path (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+print("Project: {}".format(data.get("path_with_namespace", "")))
+print("Merge method: {}".format(data.get("merge_method", "")))
+'
+}
+
+cmd_project_merge_method() {
+  local arg_count=$#
+  local project_path="${1:-}"
+  local agent="${2:-}"
+  local method="${3:-}"
+
+  [[ "$arg_count" -eq 1 || "$arg_count" -eq 3 ]] || {
+    echo "[ERROR] Usage: project-merge-method <project> [<agent> ff]" >&2
+    return 1
+  }
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+
+  if [[ "$arg_count" -eq 1 ]]; then
+    # Read mode: no mutation, no agent attribution required.
+    print_project_merge_method "$project_path"
+    return $?
+  fi
+
+  # Update mode: agent is mandatory and validated against the registry.
+  validate_agent "$agent" || return 1
+  # Policy gate: only the ratified FF-only method may be set (Obelisk #341).
+  if [[ "$method" != "ff" ]]; then
+    echo "[ERROR] Merge method must be exactly 'ff' (FF-only policy, Obelisk #341); got: ${method:-<empty>}" >&2
+    return 1
+  fi
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path") || return 1
+  pat=$(get_pat "$agent")
+  api_put "/projects/$encoded_path" "$pat" '{"merge_method":"ff"}'
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to set merge method for $project_path (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    echo "$_API_RESPONSE" >&2
+    return 1
+  fi
+  echo "[OK] Merge method update submitted"
+  # Authoritative read-back: re-read the project rather than trusting the
+  # update response.
+  print_project_merge_method "$project_path" "$agent"
+}
+
 cmd_pipeline_job_retry() {
   local project_path="${1:-}"
   local job_id="${2:-}"
@@ -4871,6 +5043,24 @@ COMMANDS:
       <agent> (default emma). Use for known-flaky failures so the reviewed head SHA
       is preserved instead of pushing a new commit.
       Example: oelite-gitlab.sh pipeline-job-retry oelite/helios/kortex 84300 ethan
+
+   job-artifact <project-path> <job-id> <artifact-path> [--info] [--output <file>]
+      Retrieve a single job artifact by path. Without --output the artifact is
+      streamed to stdout (may be binary); --output <file> saves it to a file;
+      --info reports safe metadata only (filename, size, job status) without
+      fetching content. Fails closed on non-2xx responses; PATs are never printed.
+      Example: oelite-gitlab.sh job-artifact oelite/venus/obelisk 93425 dist/sbom.json --info
+      Example: oelite-gitlab.sh job-artifact oelite/venus/obelisk 93425 dist/sbom.json --output sbom.json
+
+   project-merge-method <project-path>
+   project-merge-method <project-path> <agent> ff
+      Read mode: print the project's current merge method (read-only).
+      Update mode: set the merge method, agent attribution required. Only 'ff'
+      (FF-only policy) is accepted; the authoritative server value is read back
+      after the update. Mutations are attributed to the named agent's PAT.
+      Example: oelite-gitlab.sh project-merge-method oelite/venus/obelisk
+      Example: oelite-gitlab.sh project-merge-method oelite/venus/obelisk emma ff
+
    pipeline-cancel <project-path> <pipeline-id> [<agent>]
       Cancel a queued/running pipeline, attributed to <agent> (default emma). Use
       to clear redundant push pipelines (duplicates of MR pipelines) and superseded
@@ -4995,6 +5185,8 @@ case "$command" in
   runners)        cmd_project_runners "$@" ;;
   pipeline-jobs)  cmd_pipeline_jobs "$@" ;;
   pipeline-job-trace) cmd_pipeline_job_trace "$@" ;;
+  job-artifact) cmd_job_artifact "$@" ;;
+  project-merge-method) cmd_project_merge_method "$@" ;;
   pipeline-job-retry) cmd_pipeline_job_retry "$@" ;;
   pipeline-job-play) cmd_pipeline_job_play "$@" ;;
   runner-list) cmd_runner_list "$@" ;;
