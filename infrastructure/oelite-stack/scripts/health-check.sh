@@ -7,6 +7,20 @@ set -eu
 
 STACK_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="$STACK_DIR/.env"
+if [ ! -f "$ENV_FILE" ]; then
+  # Worktrees are gitignored in `.gitignore` (pattern `.env`), so a worktree's
+  # stack dir has no `.env`. Fall back to the main checkout's stack dir
+  # (resolved via git common dir) — the running containers were booted from it.
+  # #152 (ethan): without this fallback every worktree health run warned
+  # "credential not set in .env" and skipped drift checks entirely.
+  MAIN_GIT_DIR="$(git -C "$STACK_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  if [ -n "$MAIN_GIT_DIR" ]; then
+    MAIN_STACK_DIR="$(cd "$MAIN_GIT_DIR/.." 2>/dev/null && pwd)/infrastructure/oelite-stack"
+    if [ -f "$MAIN_STACK_DIR/.env" ]; then
+      ENV_FILE="$MAIN_STACK_DIR/.env"
+    fi
+  fi
+fi
 if [ -f "$ENV_FILE" ]; then
   set -a
   . "$ENV_FILE"
@@ -176,71 +190,80 @@ echo "MongoDB cluster status:"
 docker exec oelite-mongos mongosh --quiet --port 27017 --eval 'JSON.stringify({version: db.version(), shards: db.adminCommand({listShards:1}).shards.map(s=>s._id)}, null, 2)' 2>/dev/null || warn "Could not query sharding status"
 
 echo ""
-echo "Credential drift check (.env vs running containers — hashes only):"
+echo "Credential drift check (.env vs running containers — sha256 fingerprints only):"
+echo "  .env source: $ENV_FILE"
 
-# Compares sha256 fingerprints of .env secret values against the values the
-# running containers were actually started with (extracted from container Cmd).
-# NEVER prints secret values — only hashes are printed and compared.
-check_env_drift() {
-  local drift=0
+# Compares sha256 fingerprints of the resolved .env secret values against the
+# credentials the running containers were actually started with. The running
+# value is read from `.Config.Env` — the resolved boot-time environment Docker
+# records for each container (compose `env_file: .env` + `environment:`). This
+# is the authoritative "running container" value.
+#
+# Issue #152 (ethan): the previous implementation read credentials from
+# `.Config.Cmd` only. That cannot see env-provided secrets — RabbitMQ and
+# Chainguard MinIO take their credentials via env, so the check degraded to
+# "cannot verify"/false [DRIFT]. Reading `.Config.Env` fixes all three.
+#
+# NEVER prints secret values — only sha256 fingerprints are printed/compared.
+fingerprint() { printf '%s' "$1" | shasum -a 256 | awk '{print $1}'; }
 
-  # Redis: container cmd carries --requirepass <value>
-  local env_val cmd_val env_hash cmd_hash
-  env_val="${REDIS_PASSWORD:-}"
-  cmd_val="$(docker inspect oelite-redis --format '{{join .Config.Cmd " "}}' 2>/dev/null | sed -n 's/.*--requirepass[[:space:]]\+\([^[:space:]]\+\).*/\1/p' || true)"
+# Print a container's boot-time env value for KEY (may be empty). Value is not echoed.
+container_env_value() {
+  local container="$1" key="$2"
+  docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+    | sed -n "s/^${key}=//p" | head -1
+}
+
+# Verify one credential: .env vs the running container's boot env.
+# return 0 = match, 1 = not verifiable (skipped), 2 = mismatch (drift).
+verify_credential() {
+  local label="$1" container="$2" key="$3"
+  local env_val run_val
+  env_val="${!key:-}"
   if [ -z "$env_val" ]; then
-    warn "Redis: REDIS_PASSWORD not set in .env — skipping drift check"
-  elif [ -z "$cmd_val" ]; then
-    warn "Redis: cannot verify — requirepass not extractable from oelite-redis container cmd (is the container running?)"
-  else
-    env_hash="$(printf '%s' "$env_val" | shasum -a 256 | awk '{print $1}')"
-    cmd_hash="$(printf '%s' "$cmd_val" | shasum -a 256 | awk '{print $1}')"
-    if [ "$env_hash" != "$cmd_hash" ]; then
-      fail "[DRIFT] Redis: .env REDIS_PASSWORD does not match running container (hashes differ)"
-      echo "        Remediation: re-run oelite-stack.sh up to recreate, or update .env from live source of truth."
-      drift=1
-    else
-      ok "Redis credential fingerprint matches container (sha256)"
-    fi
+    warn "$label: $key not found in .env — skipping drift check"
+    return 1
+  fi
+  run_val="$(container_env_value "$container" "$key")"
+  if [ -z "$run_val" ]; then
+    warn "$label: cannot verify — $key not present in $container boot env (container not running, or started from a different stack dir)"
+    return 1
+  fi
+  if [ "$(fingerprint "$env_val")" != "$(fingerprint "$run_val")" ]; then
+    fail "[DRIFT] $label: .env $key does not match the credential the running container booted with (sha256 differs)"
+    echo "        Remediation: re-run ./oelite-stack.sh up to recreate with the current .env, or resync .env to the live value. See README 'Secrets Management'."
+    return 2
+  fi
+  ok "$label credential fingerprint matches running container (sha256 $(fingerprint "$env_val" | cut -c1-12)…)"
+  return 0
+}
+
+check_env_drift() {
+  local drift=0 rc
+
+  # Redis: credential is enforced via --requirepass on the server CLI AND present
+  # in the container env. Verify both against .env.
+  verify_credential "Redis" "oelite-redis" "REDIS_PASSWORD"; rc=$?
+  if [ "$rc" -eq 2 ]; then drift=1; fi
+  local redis_env_val="${REDIS_PASSWORD:-}"
+  local redis_cmd_val
+  redis_cmd_val="$(docker inspect oelite-redis --format '{{join .Config.Cmd " "}}' 2>/dev/null | sed -nE 's/.*--requirepass[[:space:]]+([^[:space:]]+).*/\1/p' || true)"
+  if [ -n "$redis_env_val" ] && [ -n "$redis_cmd_val" ] \
+     && [ "$(fingerprint "$redis_env_val")" != "$(fingerprint "$redis_cmd_val")" ]; then
+    fail "[DRIFT] Redis: requirepass on the running server CLI differs from .env REDIS_PASSWORD (sha256 differs)"
+    echo "        Remediation: re-run ./oelite-stack.sh up to recreate Redis with the current .env."
+    drift=1
   fi
 
-  # RabbitMQ: container cmd/env carries the default pass only at first init.
-  env_val="${RABBITMQ_DEFAULT_PASS:-}"
-  cmd_val="$(docker inspect oelite-rabbitmq --format '{{join .Config.Cmd " "}}' 2>/dev/null | sed -n 's/.*-e[[:space:]]*RABBITMQ_DEFAULT_PASS=\([^[:space:]]\+\).*/\1/p' || true)"
-  if [ -z "$cmd_val" ]; then
-    warn "RabbitMQ: cannot verify — RABBITMQ_DEFAULT_PASS not extractable from oelite-rabbitmq container cmd"
-  elif [ -z "$env_val" ]; then
-    warn "RabbitMQ: RABBITMQ_DEFAULT_PASS not set in .env — skipping drift check"
-  else
-    env_hash="$(printf '%s' "$env_val" | shasum -a 256 | awk '{print $1}')"
-    cmd_hash="$(printf '%s' "$cmd_val" | shasum -a 256 | awk '{print $1}')"
-    if [ "$env_hash" != "$cmd_hash" ]; then
-      fail "[DRIFT] RabbitMQ: .env RABBITMQ_DEFAULT_PASS does not match running container (hashes differ)"
-      echo "        Remediation: re-run oelite-stack.sh up to recreate, or update .env from live source of truth."
-      drift=1
-    else
-      ok "RabbitMQ credential fingerprint matches container (sha256)"
-    fi
-  fi
+  # RabbitMQ: superuser credential is provided via env (RABBITMQ_DEFAULT_PASS),
+  # only consumed on first init of the broker volume.
+  verify_credential "RabbitMQ" "oelite-rabbitmq" "RABBITMQ_DEFAULT_PASS"; rc=$?
+  if [ "$rc" -eq 2 ]; then drift=1; fi
 
-  # MinIO: Chainguard image takes credentials as cmd args (server ... --address ... MINIO_ROOT_USER MINIO_ROOT_PASSWORD)
-  env_val="${MINIO_ROOT_PASSWORD:-}"
-  cmd_val="$(docker inspect oelite-minio --format '{{join .Config.Cmd " "}}' 2>/dev/null | awk '{print $NF}' || true)"
-  if [ -z "$cmd_val" ] || [ "$cmd_val" = "server" ]; then
-    warn "MinIO: cannot verify — MINIO_ROOT_PASSWORD not extractable from oelite-minio container cmd"
-  elif [ -z "$env_val" ]; then
-    warn "MinIO: MINIO_ROOT_PASSWORD not set in .env — skipping drift check"
-  else
-    env_hash="$(printf '%s' "$env_val" | shasum -a 256 | awk '{print $1}')"
-    cmd_hash="$(printf '%s' "$cmd_val" | shasum -a 256 | awk '{print $1}')"
-    if [ "$env_hash" != "$cmd_hash" ]; then
-      fail "[DRIFT] MinIO: .env MINIO_ROOT_PASSWORD does not match running container (hashes differ)"
-      echo "        Remediation: re-run oelite-stack.sh up to recreate, or update .env from live source of truth."
-      drift=1
-    else
-      ok "MinIO credential fingerprint matches container (sha256)"
-    fi
-  fi
+  # MinIO: Chainguard image takes credentials via env (MINIO_ROOT_USER/PASSWORD),
+  # not command-line args.
+  verify_credential "MinIO" "oelite-minio" "MINIO_ROOT_PASSWORD"; rc=$?
+  if [ "$rc" -eq 2 ]; then drift=1; fi
 
   return "$drift"
 }

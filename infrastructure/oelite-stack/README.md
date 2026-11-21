@@ -285,6 +285,33 @@ docker compose -f docker-compose.shared.yml --profile ui up -d oelite-opensearch
 ./oelite-stack.sh clean && ./oelite-stack.sh up && ./oelite-stack.sh init
 ```
 
+### Health-check credential attestation
+
+`./oelite-stack.sh health` compares SHA-256 fingerprints only (never secret
+values). The checker reads `.env` from the stack directory; when invoked from
+a Git worktree where `.env` is absent because it is gitignored, it resolves the
+main checkout's stack `.env` through Git's common directory. It then compares
+that source against each running container's Docker boot-time `Config.Env`.
+This is the authoritative source for `env_file: .env` credentials, including
+RabbitMQ and Chainguard MinIO; those credentials are not command-line arguments.
+Redis is additionally checked against its `--requirepass` command argument.
+
+A healthy attestation reports a short SHA-256 fingerprint for Redis,
+RabbitMQ, and MinIO. A mismatch is reported as `[DRIFT]`; an unavailable
+container is reported as unverifiable rather than guessed. Do not use
+`generate-secrets.sh --print` in evidence or shared output.
+
+### `ORIGIN_AUTH_KEY_ENCRYPTION` local test decision
+
+This key is an **origin-auth application setting**, not a shared-stack
+credential, and must not be added to the stack `.env` or committed. For local
+Debug/integration testing, `origin-auth/scripts/test-env.sh` generates a
+cryptographically random, process-only 32-byte Base64 key when the variable is
+unset; `scripts/start-api.sh` applies the same ephemeral fallback and validates
+an explicitly exported key. For a repeatable local API process, export a
+locally-held 32-byte Base64 key before starting; never print or commit it. A
+Release build requires the variable and does not use the Debug fallback.
+
 ### Adding a new service to the secrets flow
 
 If you add a service that needs a credential, edit `scripts/generate-secrets.sh`:
