@@ -2682,6 +2682,45 @@ cmd_mr_status() {
   return "$rc"
 }
 
+cmd_mr_approvals() {
+  local project_path="${1:-}"
+  local mr_iid="${2:-}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  [[ -z "$mr_iid" ]] && { echo "[ERROR] MR IID required" >&2; return 1; }
+
+  local encoded_path
+  encoded_path=$(url_encode_path "$project_path")
+
+  local pat
+  pat=$(get_pat "emma")
+  api_get "/projects/$encoded_path/merge_requests/$mr_iid/approvals" "$pat"
+
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to fetch approvals for MR !$mr_iid (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    echo "$_API_RESPONSE" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+import json, sys
+
+approvals = json.load(sys.stdin) or {}
+users = []
+for entry in (approvals.get("approved_by") or []):
+    user = entry.get("user") if isinstance(entry, dict) else None
+    username = user.get("username") if isinstance(user, dict) else None
+    if username:
+        users.append(username)
+print("[OK] MR !{} approvals for {}".format(sys.argv[2], sys.argv[1]))
+print("Approved count:             {}".format(len(users)))
+print("Approvals required:         {}".format(approvals.get("approvals_required", 0)))
+for username in users:
+    print("  - {}".format(username))
+' "$project_path" "$mr_iid"
+}
+
 cmd_mr_show() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
@@ -4962,6 +5001,11 @@ COMMANDS:
      Used for merge verification before labeling an issue Done.
      Example: oelite-gitlab.sh mr-status uranus/origin-auth 15
 
+  mr-approvals <project-path> <mr-iid>
+     Read-only MR approval summary: approved count, approvals required, and
+     each approved_by[].user.username.
+     Example: oelite-gitlab.sh mr-approvals oelite/uranus/orion 275
+
    mr-show <project-path> <mr-iid> [--raw]
      Show an MR description and authoritative status fields through the wrapper.
      Use --raw to inspect the complete read-only API response.
@@ -5186,6 +5230,7 @@ case "$command" in
   mr-update)      cmd_mr_update "$@" ;;
   mr-reviewer)    cmd_mr_reviewer "$@" ;;
   mr-status)      cmd_mr_status "$@" ;;
+  mr-approvals)   cmd_mr_approvals "$@" ;;
   mr-show)        cmd_mr_show "$@" ;;
   mr-notes)       cmd_mr_notes "$@" ;;
   pipeline-list)  cmd_pipeline_list "$@" ;;

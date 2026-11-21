@@ -697,6 +697,58 @@ fi
 
 unset -f get_pat 2>/dev/null || true
 
+print "\nTEST 32 (#154): mr-approvals reads approval identities without mutation"
+get_pat() { print "testpat"; }
+_API_ENDPOINT=""
+api_get() {
+  _API_ENDPOINT="$1"
+  _API_STATUS=200
+  _API_RESPONSE='{"approvals_required":2,"approved_by":[{"user":{"username":"grace.phanes"}},{"user":{"username":"maya.phanes"}}]}'
+}
+api_put() { fail "mr-approvals must not PUT"; return 1; }
+api_post() { fail "mr-approvals must not POST"; return 1; }
+T32=$(mktemp)
+RC=0
+cmd_mr_approvals oelite/uranus/orion 275 >"$T32" 2>&1 || RC=$?
+OUT="$(<"$T32")"; rm -f "$T32"
+if [[ $RC -eq 0 && "$_API_ENDPOINT" == "/projects/oelite%2Furanus%2Forion/merge_requests/275/approvals" && "$OUT" == *"Approved count:             2"* && "$OUT" == *"Approvals required:         2"* && "$OUT" == *"grace.phanes"* && "$OUT" == *"maya.phanes"* ]]; then
+  pass "GET approval endpoint prints count, required approvals and each username"
+else
+  fail "mr-approvals summary wrong (rc=$RC, endpoint=$_API_ENDPOINT, out=$OUT)"
+fi
+
+# TEST 32b: approved_by is an explicit JSON null -> no TypeError, zero approvals
+api_get() {
+  _API_ENDPOINT="$1"
+  _API_STATUS=200
+  _API_RESPONSE='{"approvals_required":1,"approved_by":null}'
+}
+T32B=$(mktemp)
+RC=0
+cmd_mr_approvals oelite/uranus/orion 275 >"$T32B" 2>&1 || RC=$?
+OUT="$(<"$T32B")"; rm -f "$T32B"
+if [[ $RC -eq 0 && "$OUT" == *"Approved count:             0"* && "$OUT" == *"Approvals required:         1"* && "$OUT" != *"Traceback"* ]]; then
+  pass "approved_by:null parses to zero approvals without crashing"
+else
+  fail "approved_by:null not handled (rc=$RC, out=$OUT)"
+fi
+
+# TEST 32c: malformed entries (missing user/username, non-dict) are skipped safely
+api_get() {
+  _API_ENDPOINT="$1"
+  _API_STATUS=200
+  _API_RESPONSE='{"approvals_required":2,"approved_by":[{"user":{"username":"grace.phanes"}},{},{"user":null},{"user":{}},{"user":{"username":null}},"bogus",{"user":{"username":"maya.phanes"}}]}'
+}
+T32C=$(mktemp)
+RC=0
+cmd_mr_approvals oelite/uranus/orion 275 >"$T32C" 2>&1 || RC=$?
+OUT="$(<"$T32C")"; rm -f "$T32C"
+if [[ $RC -eq 0 && "$OUT" == *"Approved count:             2"* && "$OUT" == *"grace.phanes"* && "$OUT" == *"maya.phanes"* && "$OUT" != *"Traceback"* ]]; then
+  pass "malformed approved_by entries skipped; valid usernames preserved"
+else
+  fail "malformed approved_by entries not skipped (rc=$RC, out=$OUT)"
+fi
+unset -f api_get api_put api_post get_pat 2>/dev/null || true
 
 print ""
 print "════════════════════════════════════"
