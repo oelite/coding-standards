@@ -2706,8 +2706,13 @@ cmd_mr_approvals() {
   printf '%s\n' "$_API_RESPONSE" | python3 -c '
 import json, sys
 
-approvals = json.load(sys.stdin)
-users = [entry["user"]["username"] for entry in approvals.get("approved_by", [])]
+approvals = json.load(sys.stdin) or {}
+users = []
+for entry in (approvals.get("approved_by") or []):
+    user = entry.get("user") if isinstance(entry, dict) else None
+    username = user.get("username") if isinstance(user, dict) else None
+    if username:
+        users.append(username)
 print("[OK] MR !{} approvals for {}".format(sys.argv[2], sys.argv[1]))
 print("Approved count:             {}".format(len(users)))
 print("Approvals required:         {}".format(approvals.get("approvals_required", 0)))
