@@ -2882,6 +2882,193 @@ print("\n[Values intentionally NOT displayed — masked/secret material stays hi
 '
 }
 
+# URL-encode a CI variable KEY for use as a URL path segment. Keys are
+# restricted to alphanumerics + _ - . by GitLab, but we encode defensively
+# anyway so a malformed key can never change the URL structure.
+url_encode_path_segment() {
+  url_encode_query "$1"
+}
+
+# Validate a value against GitLab's masking constraints BEFORE calling the API:
+# >= 8 chars, no whitespace, and only A-Za-z0-9 plus _ - + = . : / @ .
+# Fails with a clear error so the caller learns the constraint, not a 400.
+ci_var_masking_check() {
+  local value="$1"
+  if [[ ${#value} -lt 8 ]]; then
+    echo "[ERROR] --masked requires a value of at least 8 characters (GitLab masking constraint)" >&2
+    return 1
+  fi
+  if [[ "$value" =~ [[:space:]] ]]; then
+    echo "[ERROR] --masked requires a value with no whitespace (GitLab masking constraint)" >&2
+    return 1
+  fi
+  if [[ ! "$value" =~ ^[A-Za-z0-9_+/.:\-=@]+$ ]]; then
+    echo "[ERROR] --masked requires a value using only A-Z a-z 0-9 _ - + = . : / @ (GitLab masking constraint)" >&2
+    return 1
+  fi
+}
+
+# Build the create/update JSON payload. The VALUE arrives on STDIN (never as
+# argv, never echoed) and is JSON-escaped by python3 before it is embedded in
+# the request body. Body keys sent depend on what applies.
+ci_var_build_payload() {
+  local key="$1"
+  local protected="$2"   # true|false string
+  local masked="$3"      # true|false string
+  local scope="$4"       # environment scope, may be empty
+  python3 -c '
+import json, sys
+value = sys.stdin.read()
+payload = {
+    "key": sys.argv[1],
+    "value": value,
+    "variable_type": "env_var",
+    "protected": sys.argv[2] == "true",
+    "masked": sys.argv[3] == "true",
+}
+if sys.argv[4]:
+    payload["environment_scope"] = sys.argv[4]
+print(json.dumps(payload))
+' "$key" "$protected" "$masked" "$scope"
+}
+
+cmd_ci_variable_set() {
+  # Create-or-update a project CI variable. The value is NEVER printed or
+  # echoed: it is read from --value / --value-stdin / --value-env and passed
+  # to the API as a JSON body via --data-binary @- (api_call). Output only
+  # carries action + key + flags + HTTP status. (coding-standards #157)
+  local project_path="${1:-}"
+  local agent="${2:-}"
+  local key="${3:-}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  [[ -z "$agent" ]] && { echo "[ERROR] Agent required" >&2; return 1; }
+  [[ -z "$key" ]] && { echo "[ERROR] Variable key required" >&2; return 1; }
+  validate_agent "$agent" || return 1
+
+  shift 3 || return 1
+
+  local value="" value_source="" value_env=""
+  local protected=false masked=false scope=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --value)              value="$2"; value_source="arg"; shift 2 ;;
+      --value-stdin)        value_source="stdin"; shift ;;
+      --value-env)          value_env="$2"; value_source="env"; shift 2 ;;
+      --protected)          protected=true; shift ;;
+      --masked)             masked=true; shift ;;
+      --environment-scope)  scope="$2"; shift 2 ;;
+      *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
+    esac
+  done
+
+  case "$value_source" in
+    arg)   : ;;
+    stdin) value=$(cat) ;;
+    env)
+      [[ -z "$value_env" ]] && { echo "[ERROR] --value-env requires a variable name" >&2; return 1; }
+      value="${(P)value_env:-}"
+      [[ -z "$value" ]] && { echo "[ERROR] Environment variable $value_env is empty or unset" >&2; return 1; }
+      ;;
+    *)
+      echo "[ERROR] No value source given. Use --value <v>, --value-stdin, or --value-env <VARNAME>" >&2
+      return 1
+      ;;
+  esac
+
+  if [[ "$masked" == true ]]; then
+    ci_var_masking_check "$value" || return 1
+  fi
+
+  local pat project_id encoded_key
+  pat=$(get_pat "$agent")
+  project_id=$(resolve_project_id "$project_path" "$agent")
+  if [[ -z "$project_id" ]]; then
+    echo "[ERROR] Could not resolve project id for $project_path" >&2
+    return 1
+  fi
+  encoded_key=$(url_encode_path_segment "$key")
+
+  local payload
+  payload=$(printf '%s' "$value" | ci_var_build_payload "$key" "$protected" "$masked" "$scope")
+
+  # Create-or-update: GET the variable first. 200 => PUT, 404 => POST.
+  api_get "/projects/$project_id/variables/$encoded_key" "$pat"
+  local action
+  if [[ "$_API_STATUS" == "200" ]]; then
+    action="updated"
+    api_put "/projects/$project_id/variables/$encoded_key" "$pat" "$payload"
+  elif [[ "$_API_STATUS" == "404" ]]; then
+    action="created"
+    api_post "/projects/$project_id/variables" "$pat" "$payload"
+  else
+    echo "[ERROR] Failed to check existing CI variable $key on $project_path (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
+    echo "[ERROR] Failed to $action CI variable $key on $project_path (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  # Confirmation output: key + flags + HTTP status ONLY. Never the value.
+  echo "[OK] CI variable $key ${action} on $project_path (protected=$protected masked=$masked environment_scope=${scope:-*}) (HTTP $_API_STATUS)"
+}
+
+cmd_ci_variable_delete() {
+  # Delete a project CI variable. Prints only the key + HTTP status — never
+  # any value material. (coding-standards #157)
+  local project_path="${1:-}"
+  local agent="${2:-}"
+  local key="${3:-}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  [[ -z "$agent" ]] && { echo "[ERROR] Agent required" >&2; return 1; }
+  [[ -z "$key" ]] && { echo "[ERROR] Variable key required" >&2; return 1; }
+  validate_agent "$agent" || return 1
+
+  shift 3 || return 1
+
+  local scope=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --environment-scope)  scope="$2"; shift 2 ;;
+      *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
+    esac
+  done
+
+  local pat project_id encoded_key
+  pat=$(get_pat "$agent")
+  project_id=$(resolve_project_id "$project_path" "$agent")
+  if [[ -z "$project_id" ]]; then
+    echo "[ERROR] Could not resolve project id for $project_path" >&2
+    return 1
+  fi
+  encoded_key=$(url_encode_path_segment "$key")
+
+  # Environment scope participates in the variable's identity when set.
+  local endpoint="/projects/$project_id/variables/$encoded_key"
+  if [[ -n "$scope" ]]; then
+    endpoint+="?filter%5Benvironment_scope%5D=$(url_encode_query "$scope")"
+  fi
+
+  api_call "DELETE" "$endpoint" "$pat"
+
+  if [[ "$_API_STATUS" == "204" ]]; then
+    echo "[OK] CI variable $key deleted from $project_path (HTTP $_API_STATUS)"
+  elif [[ "$_API_STATUS" == "404" ]]; then
+    echo "[ERROR] CI variable $key not found on $project_path (HTTP $_API_STATUS)" >&2
+    return 1
+  else
+    echo "[ERROR] Failed to delete CI variable $key from $project_path (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+}
+
 cmd_ci_lint() {
   # READ-ONLY: validate a project's CI config for a branch via GitLab CI Lint.  # Usage: ci-lint <project> <branch> [agent]
   # GitLab returns the parsed pipeline (stages + jobs + rules evaluation), which
@@ -5068,6 +5255,22 @@ COMMANDS:
       Example: oelite-gitlab.sh ci-vars oelite/helios/kortex
       Example: oelite-gitlab.sh ci-vars groups/oelite/helios
 
+  ci-variable-set <project-path> <agent> <key> [--value <v> | --value-stdin | --value-env <VARNAME>] [--protected] [--masked] [--environment-scope <scope>]
+      Create or update a project CI/CD variable (POST if absent, PUT if present).
+      The value is NEVER printed or echoed; source it from --value, from stdin
+      (--value-stdin), or from an existing env var (--value-env <VARNAME>) so it
+      never lands in shell history or argv. --masked is validated against GitLab
+      masking constraints (min 8 chars, no whitespace, restricted charset) BEFORE
+      the API call. Output is limited to key + action + flags + HTTP status.
+      Example: printf '%s' "$TOKEN" | oelite-gitlab.sh ci-variable-set oelite/helios/kortex ethan MY_KEY --value-stdin --protected
+      Example: oelite-gitlab.sh ci-variable-set oelite/helios/kortex ethan MY_KEY --value-env MY_ENV_VAR
+      Example: oelite-gitlab.sh ci-variable-set oelite/helios/kortex ethan MY_KEY --value plain --environment-scope uat
+
+  ci-variable-delete <project-path> <agent> <key> [--environment-scope <scope>]
+      Delete a project CI/CD variable. Prints only the KEY and the HTTP status —
+      never any value material.
+      Example: oelite-gitlab.sh ci-variable-delete oelite/helios/kortex ethan MY_KEY
+
   runners <project-path> [<agent>]
       List runners visible to a project: id, status, shared flag, tags.
       READ-ONLY diagnosis for runner tag wiring (e.g. the 'kubernetes' tag).
@@ -5242,6 +5445,8 @@ case "$command" in
   project-permissions) cmd_project_permissions "$@" ;;
   project-approvals)   cmd_project_approvals "$@" ;;
   ci-vars)        cmd_ci_vars "$@" ;;
+  ci-variable-set) cmd_ci_variable_set "$@" ;;
+  ci-variable-delete) cmd_ci_variable_delete "$@" ;;
   ci-lint)        cmd_ci_lint "$@" ;;
   project-clusters) cmd_project_clusters "$@" ;;
   runners)        cmd_project_runners "$@" ;;
