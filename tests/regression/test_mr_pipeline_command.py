@@ -231,6 +231,7 @@ mktemp() {
         self.assertEqual(result.stdout.count("POST:"), 1)
         self.assertIn("head reverified", result.stdout)
         self._assert_behavioral_cleanup(result)
+        self.assertEqual((result._test_mock_dir / "last-umask").read_text().strip(), "027")
         askpass = self._json(result, "askpass-meta.json")
         self.assertEqual(askpass, {"username": "oauth2", "password_matches": True, "mode": "0o700"})
         self.assertTrue(self._json(result, "env-meta.json")["pat_variable_present"])
