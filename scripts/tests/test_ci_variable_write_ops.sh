@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 #
 # Standards tests for the oelite-gitlab.sh `ci-variable-set` /
-# `ci-variable-delete` commands (coding-standards issue #157).
+# `ci-variable-delete` commands (coding-standards issues #157 and #161).
 #
 # Focus: offline behavior that must hold without touching the GitLab API —
 # argument validation, value-source requirement, masked-value constraint
@@ -160,6 +160,79 @@ if (( API_CALLS == 0 )); then
   pass "positive masked cases made no API calls"
 else
   fail "API called on positive masked-value validation"
+fi
+
+# ── 3c. CONTROL: the API-call observer is live ──
+# Proves the API_CALLS assertions above are not vacuous. get_pat and
+# resolve_project_id are stubbed (no Keychain, no network) so the wrapper
+# reaches the stubbed api_get; the non-2xx stub response then fails closed.
+API_CALLS=0
+functions -c get_pat saved_get_pat
+functions -c resolve_project_id saved_resolve_project_id
+get_pat() { print -r -- "test-token-not-a-credential" }
+resolve_project_id() { print -r -- "4242" }
+OELITE_TEST_CONTROL_VAR="controlvalue1234"
+export OELITE_TEST_CONTROL_VAR
+run_err_direct cmd_ci_variable_set proj ethan MY_KEY --value-env OELITE_TEST_CONTROL_VAR || true
+out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
+if (( API_CALLS > 0 )); then
+  pass "control case proves the API-call observer is live"
+else
+  fail "control case did not observe a supported-path API call"
+fi
+if print -r -- "$out" | grep -q "test-token-not-a-credential"; then
+  fail "control case leaked the stubbed credential"
+else
+  pass "control case never prints credential material"
+fi
+# Restore the production helpers imported by the earlier `source`.
+functions -c saved_get_pat get_pat
+functions -c saved_resolve_project_id resolve_project_id
+unfunction saved_get_pat saved_resolve_project_id
+unset OELITE_TEST_CONTROL_VAR
+
+# ── 2d. SECURITY (#161): secret-bearing unknown options never echo their value ──
+run_redaction_case() {
+  local arg="$1" canary="$2" expect="$3"
+  API_CALLS=0
+  run_err_direct cmd_ci_variable_set proj ethan MY_KEY --value-stdin "$arg" </dev/null || true
+  out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
+  if print -r -- "$out" | grep -qF -- "$canary"; then
+    fail "$expect => canary leaked in diagnostics: $out"
+  else
+    pass "$expect"
+  fi
+  if print -r -- "$out" | grep -q "Unknown option"; then
+    pass "$expect (unknown-option diagnostic retained)"
+  else
+    fail "$expect => unexpected output: $out"
+  fi
+}
+run_redaction_case "--value=LEAK_CANARY_VALUE_161" "LEAK_CANARY_VALUE_161" "--value=<secret> is redacted"
+run_redaction_case "--secret=LEAK_CANARY_SECRET_161" "LEAK_CANARY_SECRET_161" "--secret=<canary> is redacted"
+run_redaction_case "--token=LEAK_CANARY_TOKEN_161" "LEAK_CANARY_TOKEN_161" "--token=<canary> is redacted"
+run_redaction_case "--bogus=LEAK_CANARY_INLINE_161" "LEAK_CANARY_INLINE_161" "unknown option with inline value redacts value"
+
+API_CALLS=0
+run_err_direct cmd_ci_variable_set proj ethan MY_KEY --value-stdin "--value=LEAK_CANARY_ORDER_161" </dev/null || true
+out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
+if print -r -- "$out" | grep -qF -- "LEAK_CANARY_ORDER_161"; then
+  fail "redaction canary leaked (order-sensitivity case)"
+else
+  pass "redaction applied after supported options"
+fi
+if (( API_CALLS == 0 )); then
+  pass "no API call on secret-bearing unknown option"
+else
+  fail "API called on secret-bearing unknown option"
+fi
+
+# Fixed (non-secret) typo diagnostics stay informative.
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value-stdin --protcted </dev/null) && fail "typo option should fail" || true
+if print -r -- "$out" | grep -q -- "Unknown option: --protcted"; then
+  pass "non-secret unknown option keeps its diagnostic"
+else
+  fail "non-secret unknown option diagnostic lost: $out"
 fi
 
 # ── 4. --value-env with unset variable fails cleanly ──
