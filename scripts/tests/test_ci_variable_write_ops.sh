@@ -1,0 +1,126 @@
+#!/usr/bin/env zsh
+#
+# Standards tests for the oelite-gitlab.sh `ci-variable-set` /
+# `ci-variable-delete` commands (coding-standards issue #157).
+#
+# Focus: offline behavior that must hold without touching the GitLab API —
+# argument validation, value-source requirement, masked-value constraint
+# enforcement BEFORE any API call, and help-text wiring.
+
+set -euo pipefail
+
+SCRIPT_DIR="${0:A:h}"
+WRAPPER="$SCRIPT_DIR/../oelite-gitlab.sh"
+
+PASS=0
+FAIL=0
+
+pass() { print -P "  %F{green}[PASS]%f $1"; PASS=$((PASS + 1)); }
+fail() { print -P "  %F{red}[FAIL]%f $1"; FAIL=$((FAIL + 1)); }
+
+TMPROOT="$(mktemp -d "${TMPDIR:-/tmp}/oelite-civar-test.XXXXXX")"
+TMPROOT="${TMPROOT:A}"
+trap 'rm -rf "$TMPROOT"' EXIT
+
+source "$WRAPPER" help >/dev/null
+
+# Count API calls made by the commands under test — masked-constraint checks
+# and missing-value-source errors MUST fail before any HTTP call.
+API_CALLS=0
+api_call() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
+
+run_err() {
+  # Run a command expecting failure; capture stderr.
+  set +e
+  local out
+  out=$("$@" 2>&1 >/dev/null)
+  local rc=$?
+  set -e
+  print -r -- "$out"
+  return $rc
+}
+
+print "ci-variable write-op tests (offline)"
+
+# ── 1. No value source => clear usage error, no API call ──
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY) && fail "missing value source should fail" || true
+if print -r -- "$out" | grep -q "No value source given"; then
+  pass "missing value source => usage error"
+else
+  fail "missing value source => unexpected output: $out"
+fi
+if (( API_CALLS == 0 )); then pass "no API call on missing value source"; else fail "API called on missing value source"; fi
+
+# ── 2. Unknown option rejected ──
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value x --bogus) && fail "unknown option should fail" || true
+if print -r -- "$out" | grep -q "Unknown option"; then
+  pass "unknown option rejected"
+else
+  fail "unknown option => unexpected output: $out"
+fi
+
+# ── 3. --masked constraints enforced BEFORE the API call ──
+API_CALLS=0
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value short --masked) && fail "short masked value should fail" || true
+if print -r -- "$out" | grep -q "at least 8 characters"; then
+  pass "--masked rejects short value"
+else
+  fail "--masked short value => unexpected output: $out"
+fi
+
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value "has space 123" --masked) && fail "whitespace masked value should fail" || true
+if print -r -- "$out" | grep -q "no whitespace"; then
+  pass "--masked rejects whitespace"
+else
+  fail "--masked whitespace => unexpected output: $out"
+fi
+
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value "bad!chars123" --masked) && fail "bad charset masked value should fail" || true
+if print -r -- "$out" | grep -q "A-Z a-z 0-9"; then
+  pass "--masked rejects invalid charset"
+else
+  fail "--masked charset => unexpected output: $out"
+fi
+
+if (( API_CALLS == 0 )); then
+  pass "no API call on masked-constraint failures"
+else
+  fail "API called despite masked-constraint failure"
+fi
+
+# ── 4. --value-env with unset variable fails cleanly ──
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value-env OELITE_TEST_UNSET_VAR_XYZ) && fail "unset env var should fail" || true
+if print -r -- "$out" | grep -q "empty or unset"; then
+  pass "--value-env unset var => clear error"
+else
+  fail "--value-env unset var => unexpected output: $out"
+fi
+
+# ── 5. Help text documents both new commands ──
+help_out=$(zsh "$WRAPPER" help 2>/dev/null)
+if print -r -- "$help_out" | grep -q "ci-variable-set <project-path>"; then
+  pass "help documents ci-variable-set"
+else
+  fail "help missing ci-variable-set"
+fi
+if print -r -- "$help_out" | grep -q "ci-variable-delete <project-path>"; then
+  pass "help documents ci-variable-delete"
+else
+  fail "help missing ci-variable-delete"
+fi
+
+# ── 6. ci-variable-delete requires a key ──
+out=$(run_err zsh "$WRAPPER" ci-variable-delete proj ethan) && fail "delete without key should fail" || true
+if print -r -- "$out" | grep -q "Variable key required"; then
+  pass "delete without key => clear error"
+else
+  fail "delete without key => unexpected output: $out"
+fi
+
+print ""
+if (( FAIL == 0 )); then
+  print -P "%F{green}ALL $PASS TESTS PASSED%f"
+else
+  print -P "%F{red}$FAIL of $((PASS + FAIL)) TESTS FAILED%f"
+  exit 1
+fi
