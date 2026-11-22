@@ -91,9 +91,10 @@ fi
 # ── 3b. POSITIVE: allowed masked values (incl. hyphenated) accepted ──
 # Regression for #157: the original pattern ^[A-Za-z0-9_+/.:\-=@]+$ contained
 # "\-" inside the bracket expression — an invalid range in POSIX ERE. In zsh
-# (this wrapper's shell) the regex FAILED TO COMPILE, so [[ =~ ]] returned
-# non-match and every masked value was rejected regardless of content. Moving
-# '-' to the end of the class fixes it; these cases lock that in.
+# (this wrapper's shell) the expression mishandled the hyphenated values that
+# rely on '-' in the character class, so those values were rejected while
+# other valid values could pass. Moving '-' to the end of the class fixes it;
+# these cases lock that in.
 MASKED_OK_VALUES=("sk-test-1234" "sk_live_ABCD1234" "plainvalue12345" "a.b:c/d=e@f+g_h")
 MASKED_OK_DESC=("hyphenated (sk- format)" "underscored (sk_live format)" "alphanumeric" "all allowed specials")
 masked_ok_idx=1
