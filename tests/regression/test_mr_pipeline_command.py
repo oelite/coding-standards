@@ -16,7 +16,8 @@ class CommandTests(unittest.TestCase):
         mr = {"iid": 1268, "project_id": 102, "source_project_id": 102,
               "target_project_id": 102, "state": "opened", "sha": sha,
               "source_branch": "feature/test", "diff_refs": {"head_sha": sha}}
-        project = {"id": 102, "ssh_url_to_repo": "git@code.phanes.ltd:oelite/test.git"}
+        project = {"id": 102, "ssh_url_to_repo": "git@code.phanes.ltd:oelite/test.git",
+                   "http_url_to_repo": "https://code.phanes.ltd/oelite/test.git"}
         pipeline = {"id": 42, "sha": sha, "source": "merge_request_event",
                     "ref": "refs/merge-requests/1268/head", "status": "created"}
         prelude = '''
@@ -46,6 +47,7 @@ api_post() {
 }
 git() {
   if [[ "$MODE" == git-error ]]; then return 1; fi
+  if [[ "$MODE" == https-fallback && "$1" == ls-remote && "$2" == git@code.phanes.ltd:* ]]; then return 1; fi
   print 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/feature/test'
   if [[ "$MODE" != stale ]]; then
     print 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/merge-requests/1268/head'
@@ -66,6 +68,13 @@ POSTED=no
         self.assertEqual(result.stdout.count("POST:"), 1)
         self.assertIn("POST:/projects/oelite/test/merge_requests/1268/pipelines", result.stdout)
         self.assertIn("source: merge_request_event", result.stdout)
+        self.assertIn("head reverified", result.stdout)
+
+    def test_https_fallback_creates_pipeline(self):
+        result = self.run_command("https-fallback")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("POST:"), 1)
+        self.assertIn("POST:/projects/oelite/test/merge_requests/1268/pipelines", result.stdout)
         self.assertIn("head reverified", result.stdout)
 
     def test_precondition_failures_never_post(self):
