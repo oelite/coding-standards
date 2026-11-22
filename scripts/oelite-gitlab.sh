@@ -3814,7 +3814,55 @@ cmd_mr_pipeline_create() {
   }
   mr_json="$_API_RESPONSE"
   # --heads cannot be used: it would omit the independently advertised MR ref.
-  remote_refs=$(GIT_TERMINAL_PROMPT=0 git ls-remote "$repository_url") || {
+  # Prefer trusted SSH; use approved HTTPS with a temporary askpass helper when
+  # the environment lacks the SSH key. The PAT never enters argv or disk.
+  mr_pipeline_refs() {
+    local refs https_url askpass_dir
+    if refs=$(GIT_TERMINAL_PROMPT=0 git ls-remote "$repository_url"); then
+      printf '%s\n' "$refs"
+      return 0
+    fi
+    https_url=$(json_scalar "http_url_to_repo" "" <<< "$project_json")
+    [[ "$https_url" == "https://code.phanes.ltd/$project_path.git" ]] || {
+      echo "[ERROR] Trusted SSH refs unavailable and project HTTPS URL is not approved" >&2; return 1
+    }
+    # 0700 from creation: umask set BEFORE mktemp, restored on every path.
+    local previous_umask
+    previous_umask=$(umask)
+    umask 077
+    askpass_dir=$(mktemp -d) || {
+      umask "$previous_umask"
+      echo "[ERROR] Cannot create temporary HTTPS credential helper; no pipeline created" >&2; return 1
+    }
+    # Invocation-scoped cleanup: the PAT-bearing helper and refs file must not
+    # survive any exit path (success, git failure, set -e trip, or signal).
+    _askpass_cleanup() { rm -rf "$askpass_dir" 2>/dev/null; umask "$previous_umask"; }
+    trap '_askpass_cleanup' EXIT
+    trap '_askpass_cleanup; return 130' INT TERM
+    trap '_askpass_cleanup; return 1' ERR
+    cat > "$askpass_dir/askpass" <<'ASKPASS'
+#!/bin/sh
+case "$1" in
+  *Username*) printf '%s\n' 'oauth2' ;;
+  *Password*) printf '%s\n' "$OELITE_MR_PIPELINE_PAT" ;;
+  *) exit 1 ;;
+esac
+ASKPASS
+    chmod 700 "$askpass_dir/askpass"
+    # Empty credential.helper overrides configured global/system helpers so no
+    # persistent credential store can capture the PAT; useHttpPath scopes it.
+    if ! OELITE_MR_PIPELINE_PAT="$pat" GIT_ASKPASS="$askpass_dir/askpass" GIT_TERMINAL_PROMPT=0 \
+      git -c credential.helper= -c credential.useHttpPath=true ls-remote "$https_url" > "$askpass_dir/refs"; then
+      echo "[ERROR] Cannot read trusted HTTPS Git refs; no pipeline created" >&2
+      _askpass_cleanup
+      trap - EXIT ERR INT TERM
+      return 1
+    fi
+    cat "$askpass_dir/refs"
+    _askpass_cleanup
+    trap - EXIT ERR INT TERM
+  }
+  remote_refs=$(mr_pipeline_refs) || {
     echo "[ERROR] Cannot read remote Git refs; no pipeline created" >&2; return 1
   }
   expected_sha=$(printf '%s\n' "$remote_refs" | python3 "$SCRIPT_DIR/lib/mr_pipeline_guard.py" \
@@ -3836,7 +3884,7 @@ cmd_mr_pipeline_create() {
     echo "[ERROR] Pipeline created but post-create MR verification unavailable" >&2; return 1
   }
   mr_json="$_API_RESPONSE"
-  remote_refs=$(GIT_TERMINAL_PROMPT=0 git ls-remote "$repository_url") || return 1
+  remote_refs=$(mr_pipeline_refs) || return 1
   local actual_sha
   actual_sha=$(printf '%s\n' "$remote_refs" | python3 "$SCRIPT_DIR/lib/mr_pipeline_guard.py" \
     "$mr_json" "$project_json" "$mr_iid") || return 1
