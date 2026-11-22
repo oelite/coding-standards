@@ -25,12 +25,17 @@ trap 'rm -rf "$TMPROOT"' EXIT
 source "$WRAPPER" help >/dev/null
 
 # Count API calls made by the commands under test — masked-constraint checks
-# and missing-value-source errors MUST fail before any HTTP call.
+# and missing-value-source errors MUST fail before any HTTP call. These stubs
+# are intentionally defined after sourcing the wrapper so direct in-process
+# calls below cannot resolve to the production HTTP helpers.
 API_CALLS=0
 api_call() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
+api_get() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
+api_put() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
+api_post() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
 
 run_err() {
-  # Run a command expecting failure; capture stderr.
+  # Run a child-process command expecting failure; capture stderr.
   set +e
   local out
   out=$("$@" 2>&1 >/dev/null)
@@ -40,10 +45,22 @@ run_err() {
   return $rc
 }
 
+run_err_direct() {
+  # Run a sourced wrapper function in this shell. Do not use command
+  # substitution for the invocation: that would hide API_CALLS mutations.
+  set +e
+  "$@" >"$TMPROOT/direct.stdout" 2>"$TMPROOT/direct.stderr"
+  local rc=$?
+  set -e
+  cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr"
+  return $rc
+}
+
 print "ci-variable write-op tests (offline)"
 
 # ── 1. No value source => clear usage error, no API call ──
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY) && fail "missing value source should fail" || true
+run_err_direct cmd_ci_variable_set proj ethan MY_KEY || true
+out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
 if print -r -- "$out" | grep -q "No value source given"; then
   pass "missing value source => usage error"
 else
@@ -61,7 +78,8 @@ fi
 
 # ── 2b. SECURITY (#160): --value (argv transport) rejected BEFORE any API call ──
 API_CALLS=0
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value leaked-secret) && fail "--value should be rejected" || true
+run_err_direct cmd_ci_variable_set proj ethan MY_KEY --value leaked-secret || true
+out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
 if print -r -- "$out" | grep -q -- "--value is rejected"; then
   pass "--value argv transport rejected with clear error"
 else
@@ -71,6 +89,21 @@ if (( API_CALLS == 0 )); then
   pass "no API call on --value rejection"
 else
   fail "API called despite --value rejection"
+fi
+
+# ── 2c. SECURITY (#160): rejected input is checked before project resolution ──
+API_CALLS=0
+run_err_direct cmd_ci_variable_set definitely/not-a-project ethan MY_KEY --value leaked-secret || true
+out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
+if [[ "$out" == "[ERROR] --value is rejected: secret values must not be passed via argv; use --value-stdin or --value-env <VARNAME>" ]]; then
+  pass "--value rejection on unresolved project prints only the rejection"
+else
+  fail "--value unresolved-project canary leaked diagnostics: $out"
+fi
+if (( API_CALLS == 0 )); then
+  pass "unresolved-project --value canary made no API calls"
+else
+  fail "API called during unresolved-project --value canary"
 fi
 
 # ── 3. --masked constraints enforced BEFORE the API call (via --value-env) ──
@@ -83,7 +116,8 @@ run_masked_case() {
     OELITE_TEST_BADCHAR_VAR) OELITE_TEST_BADCHAR_VAR="bad!chars123" ;;
   esac
   export "$varname"
-  out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value-env "$varname" --masked) && fail "$desc should fail" || true
+  run_err_direct cmd_ci_variable_set proj ethan MY_KEY --value-env "$varname" --masked || true
+  out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
   if print -r -- "$out" | grep -q "$expect"; then
     pass "$desc"
   else
