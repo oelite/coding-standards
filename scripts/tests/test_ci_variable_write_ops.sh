@@ -88,6 +88,32 @@ else
   fail "API called despite masked-constraint failure"
 fi
 
+# ── 3b. POSITIVE: allowed masked values (incl. hyphenated) accepted ──
+# Regression for #157: the original pattern ^[A-Za-z0-9_+/.:\-=@]+$ contained
+# "\-" inside the bracket expression — an invalid range in POSIX ERE. In zsh
+# (this wrapper's shell) the regex FAILED TO COMPILE, so [[ =~ ]] returned
+# non-match and every masked value was rejected regardless of content. Moving
+# '-' to the end of the class fixes it; these cases lock that in.
+MASKED_OK_VALUES=("sk-test-1234" "sk_live_ABCD1234" "plainvalue12345" "a.b:c/d=e@f+g_h")
+MASKED_OK_DESC=("hyphenated (sk- format)" "underscored (sk_live format)" "alphanumeric" "all allowed specials")
+masked_ok_idx=1
+for v in "${MASKED_OK_VALUES[@]}"; do
+  desc="${MASKED_OK_DESC[$masked_ok_idx]}"
+  # The wrapper was sourced above; test its validation function directly so
+  # positive cases remain offline and cannot reach project resolution or HTTP.
+  if ci_var_masking_check "$v"; then
+    pass "--masked accepts $desc value"
+  else
+    fail "--masked wrongly rejected '$v' ($desc)"
+  fi
+  masked_ok_idx=$((masked_ok_idx + 1))
+done
+if (( API_CALLS == 0 )); then
+  pass "positive masked cases made no API calls"
+else
+  fail "API called on positive masked-value validation"
+fi
+
 # ── 4. --value-env with unset variable fails cleanly ──
 out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value-env OELITE_TEST_UNSET_VAR_XYZ) && fail "unset env var should fail" || true
 if print -r -- "$out" | grep -q "empty or unset"; then
