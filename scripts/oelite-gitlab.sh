@@ -2902,7 +2902,7 @@ ci_var_masking_check() {
     echo "[ERROR] --masked requires a value with no whitespace (GitLab masking constraint)" >&2
     return 1
   fi
-  if [[ ! "$value" =~ ^[A-Za-z0-9_+/.:\-=@]+$ ]]; then
+  if [[ ! "$value" =~ ^[A-Za-z0-9_+/.:=@-]+$ ]]; then
     echo "[ERROR] --masked requires a value using only A-Z a-z 0-9 _ - + = . : / @ (GitLab masking constraint)" >&2
     return 1
   fi
