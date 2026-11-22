@@ -25,12 +25,17 @@ trap 'rm -rf "$TMPROOT"' EXIT
 source "$WRAPPER" help >/dev/null
 
 # Count API calls made by the commands under test — masked-constraint checks
-# and missing-value-source errors MUST fail before any HTTP call.
+# and missing-value-source errors MUST fail before any HTTP call. These stubs
+# are intentionally defined after sourcing the wrapper so direct in-process
+# calls below cannot resolve to the production HTTP helpers.
 API_CALLS=0
 api_call() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
+api_get() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
+api_put() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
+api_post() { API_CALLS=$((API_CALLS + 1)); _API_STATUS="000"; return 1; }
 
 run_err() {
-  # Run a command expecting failure; capture stderr.
+  # Run a child-process command expecting failure; capture stderr.
   set +e
   local out
   out=$("$@" 2>&1 >/dev/null)
@@ -40,10 +45,22 @@ run_err() {
   return $rc
 }
 
+run_err_direct() {
+  # Run a sourced wrapper function in this shell. Do not use command
+  # substitution for the invocation: that would hide API_CALLS mutations.
+  set +e
+  "$@" >"$TMPROOT/direct.stdout" 2>"$TMPROOT/direct.stderr"
+  local rc=$?
+  set -e
+  cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr"
+  return $rc
+}
+
 print "ci-variable write-op tests (offline)"
 
 # ── 1. No value source => clear usage error, no API call ──
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY) && fail "missing value source should fail" || true
+run_err_direct cmd_ci_variable_set proj ethan MY_KEY || true
+out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
 if print -r -- "$out" | grep -q "No value source given"; then
   pass "missing value source => usage error"
 else
@@ -52,36 +69,66 @@ fi
 if (( API_CALLS == 0 )); then pass "no API call on missing value source"; else fail "API called on missing value source"; fi
 
 # ── 2. Unknown option rejected ──
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value x --bogus) && fail "unknown option should fail" || true
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value-stdin --bogus </dev/null) && fail "unknown option should fail" || true
 if print -r -- "$out" | grep -q "Unknown option"; then
   pass "unknown option rejected"
 else
   fail "unknown option => unexpected output: $out"
 fi
 
-# ── 3. --masked constraints enforced BEFORE the API call ──
+# ── 2b. SECURITY (#160): --value (argv transport) rejected BEFORE any API call ──
 API_CALLS=0
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value short --masked) && fail "short masked value should fail" || true
-if print -r -- "$out" | grep -q "at least 8 characters"; then
-  pass "--masked rejects short value"
+run_err_direct cmd_ci_variable_set proj ethan MY_KEY --value leaked-secret || true
+out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
+if print -r -- "$out" | grep -q -- "--value is rejected"; then
+  pass "--value argv transport rejected with clear error"
 else
-  fail "--masked short value => unexpected output: $out"
+  fail "--value rejection => unexpected output: $out"
+fi
+if (( API_CALLS == 0 )); then
+  pass "no API call on --value rejection"
+else
+  fail "API called despite --value rejection"
 fi
 
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value "has space 123" --masked) && fail "whitespace masked value should fail" || true
-if print -r -- "$out" | grep -q "no whitespace"; then
-  pass "--masked rejects whitespace"
+# ── 2c. SECURITY (#160): rejected input is checked before project resolution ──
+API_CALLS=0
+run_err_direct cmd_ci_variable_set definitely/not-a-project ethan MY_KEY --value leaked-secret || true
+out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
+if [[ "$out" == "[ERROR] --value is rejected: secret values must not be passed via argv; use --value-stdin or --value-env <VARNAME>" ]]; then
+  pass "--value rejection on unresolved project prints only the rejection"
 else
-  fail "--masked whitespace => unexpected output: $out"
+  fail "--value unresolved-project canary leaked diagnostics: $out"
+fi
+if (( API_CALLS == 0 )); then
+  pass "unresolved-project --value canary made no API calls"
+else
+  fail "API called during unresolved-project --value canary"
 fi
 
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value "bad!chars123" --masked) && fail "bad charset masked value should fail" || true
-if print -r -- "$out" | grep -q "A-Z a-z 0-9"; then
-  pass "--masked rejects invalid charset"
-else
-  fail "--masked charset => unexpected output: $out"
-fi
+# ── 3. --masked constraints enforced BEFORE the API call (via --value-env) ──
+run_masked_case() {
+  local varname="$1" expect="$2" desc="$3"
+  API_CALLS=0
+  case "$varname" in
+    OELITE_TEST_SHORT_VAR) OELITE_TEST_SHORT_VAR=short ;;
+    OELITE_TEST_SPACE_VAR) OELITE_TEST_SPACE_VAR="has space 123" ;;
+    OELITE_TEST_BADCHAR_VAR) OELITE_TEST_BADCHAR_VAR="bad!chars123" ;;
+  esac
+  export "$varname"
+  run_err_direct cmd_ci_variable_set proj ethan MY_KEY --value-env "$varname" --masked || true
+  out=$(cat "$TMPROOT/direct.stdout" "$TMPROOT/direct.stderr")
+  if print -r -- "$out" | grep -q "$expect"; then
+    pass "$desc"
+  else
+    fail "$desc => unexpected output: $out"
+  fi
+}
+run_masked_case OELITE_TEST_SHORT_VAR "at least 8 characters" "--masked rejects short value"
+run_masked_case OELITE_TEST_SPACE_VAR "no whitespace" "--masked rejects whitespace"
+run_masked_case OELITE_TEST_BADCHAR_VAR "A-Z a-z 0-9" "--masked rejects invalid charset"
 
+API_CALLS=0
 if (( API_CALLS == 0 )); then
   pass "no API call on masked-constraint failures"
 else
@@ -123,7 +170,7 @@ else
   fail "--value-env unset var => unexpected output: $out"
 fi
 
-# ── 5. Help text documents both new commands ──
+# ── 5. Help text documents both new commands and omits argv transport ──
 help_out=$(zsh "$WRAPPER" help 2>/dev/null)
 if print -r -- "$help_out" | grep -q "ci-variable-set <project-path>"; then
   pass "help documents ci-variable-set"
@@ -134,6 +181,11 @@ if print -r -- "$help_out" | grep -q "ci-variable-delete <project-path>"; then
   pass "help documents ci-variable-delete"
 else
   fail "help missing ci-variable-delete"
+fi
+if print -r -- "$help_out" | grep -q -- "--value <v>"; then
+  fail "help still advertises argv --value transport"
+else
+  pass "help no longer documents argv --value transport"
 fi
 
 # ── 6. ci-variable-delete requires a key ──
