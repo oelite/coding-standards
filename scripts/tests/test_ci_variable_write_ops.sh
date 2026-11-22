@@ -52,36 +52,49 @@ fi
 if (( API_CALLS == 0 )); then pass "no API call on missing value source"; else fail "API called on missing value source"; fi
 
 # ── 2. Unknown option rejected ──
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value x --bogus) && fail "unknown option should fail" || true
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value-stdin --bogus </dev/null) && fail "unknown option should fail" || true
 if print -r -- "$out" | grep -q "Unknown option"; then
   pass "unknown option rejected"
 else
   fail "unknown option => unexpected output: $out"
 fi
 
-# ── 3. --masked constraints enforced BEFORE the API call ──
+# ── 2b. SECURITY (#160): --value (argv transport) rejected BEFORE any API call ──
 API_CALLS=0
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value short --masked) && fail "short masked value should fail" || true
-if print -r -- "$out" | grep -q "at least 8 characters"; then
-  pass "--masked rejects short value"
+out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value leaked-secret) && fail "--value should be rejected" || true
+if print -r -- "$out" | grep -q -- "--value is rejected"; then
+  pass "--value argv transport rejected with clear error"
 else
-  fail "--masked short value => unexpected output: $out"
+  fail "--value rejection => unexpected output: $out"
+fi
+if (( API_CALLS == 0 )); then
+  pass "no API call on --value rejection"
+else
+  fail "API called despite --value rejection"
 fi
 
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value "has space 123" --masked) && fail "whitespace masked value should fail" || true
-if print -r -- "$out" | grep -q "no whitespace"; then
-  pass "--masked rejects whitespace"
-else
-  fail "--masked whitespace => unexpected output: $out"
-fi
+# ── 3. --masked constraints enforced BEFORE the API call (via --value-env) ──
+run_masked_case() {
+  local varname="$1" expect="$2" desc="$3"
+  API_CALLS=0
+  case "$varname" in
+    OELITE_TEST_SHORT_VAR) OELITE_TEST_SHORT_VAR=short ;;
+    OELITE_TEST_SPACE_VAR) OELITE_TEST_SPACE_VAR="has space 123" ;;
+    OELITE_TEST_BADCHAR_VAR) OELITE_TEST_BADCHAR_VAR="bad!chars123" ;;
+  esac
+  export "$varname"
+  out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value-env "$varname" --masked) && fail "$desc should fail" || true
+  if print -r -- "$out" | grep -q "$expect"; then
+    pass "$desc"
+  else
+    fail "$desc => unexpected output: $out"
+  fi
+}
+run_masked_case OELITE_TEST_SHORT_VAR "at least 8 characters" "--masked rejects short value"
+run_masked_case OELITE_TEST_SPACE_VAR "no whitespace" "--masked rejects whitespace"
+run_masked_case OELITE_TEST_BADCHAR_VAR "A-Z a-z 0-9" "--masked rejects invalid charset"
 
-out=$(run_err zsh "$WRAPPER" ci-variable-set proj ethan MY_KEY --value "bad!chars123" --masked) && fail "bad charset masked value should fail" || true
-if print -r -- "$out" | grep -q "A-Z a-z 0-9"; then
-  pass "--masked rejects invalid charset"
-else
-  fail "--masked charset => unexpected output: $out"
-fi
-
+API_CALLS=0
 if (( API_CALLS == 0 )); then
   pass "no API call on masked-constraint failures"
 else
@@ -122,7 +135,7 @@ else
   fail "--value-env unset var => unexpected output: $out"
 fi
 
-# ── 5. Help text documents both new commands ──
+# ── 5. Help text documents both new commands and omits argv transport ──
 help_out=$(zsh "$WRAPPER" help 2>/dev/null)
 if print -r -- "$help_out" | grep -q "ci-variable-set <project-path>"; then
   pass "help documents ci-variable-set"
@@ -133,6 +146,11 @@ if print -r -- "$help_out" | grep -q "ci-variable-delete <project-path>"; then
   pass "help documents ci-variable-delete"
 else
   fail "help missing ci-variable-delete"
+fi
+if print -r -- "$help_out" | grep -q -- "--value <v>"; then
+  fail "help still advertises argv --value transport"
+else
+  pass "help no longer documents argv --value transport"
 fi
 
 # ── 6. ci-variable-delete requires a key ──

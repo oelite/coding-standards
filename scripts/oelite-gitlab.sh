@@ -2934,9 +2934,13 @@ print(json.dumps(payload))
 
 cmd_ci_variable_set() {
   # Create-or-update a project CI variable. The value is NEVER printed or
-  # echoed: it is read from --value / --value-stdin / --value-env and passed
-  # to the API as a JSON body via --data-binary @- (api_call). Output only
-  # carries action + key + flags + HTTP status. (coding-standards #157)
+  # echoed: it is read from --value-stdin / --value-env and passed to the API
+  # as a JSON body via --data-binary @- (api_call). Output only carries
+  # action + key + flags + HTTP status. (coding-standards #157, #160)
+  #
+  # SECURITY (#160): --value (argv secret transport) is REJECTED before any
+  # credential lookup, project resolution, or API call — argv values leak via
+  # shell history and process listings (Maya note 118549).
   local project_path="${1:-}"
   local agent="${2:-}"
   local key="${3:-}"
@@ -2953,7 +2957,10 @@ cmd_ci_variable_set() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --value)              value="$2"; value_source="arg"; shift 2 ;;
+      --value)
+        echo "[ERROR] --value is rejected: secret values must not be passed via argv; use --value-stdin or --value-env <VARNAME>" >&2
+        return 1
+        ;;
       --value-stdin)        value_source="stdin"; shift ;;
       --value-env)          value_env="$2"; value_source="env"; shift 2 ;;
       --protected)          protected=true; shift ;;
@@ -2964,7 +2971,6 @@ cmd_ci_variable_set() {
   done
 
   case "$value_source" in
-    arg)   : ;;
     stdin) value=$(cat) ;;
     env)
       [[ -z "$value_env" ]] && { echo "[ERROR] --value-env requires a variable name" >&2; return 1; }
@@ -2972,7 +2978,7 @@ cmd_ci_variable_set() {
       [[ -z "$value" ]] && { echo "[ERROR] Environment variable $value_env is empty or unset" >&2; return 1; }
       ;;
     *)
-      echo "[ERROR] No value source given. Use --value <v>, --value-stdin, or --value-env <VARNAME>" >&2
+      echo "[ERROR] No value source given. Use --value-stdin or --value-env <VARNAME>" >&2
       return 1
       ;;
   esac
@@ -5255,16 +5261,16 @@ COMMANDS:
       Example: oelite-gitlab.sh ci-vars oelite/helios/kortex
       Example: oelite-gitlab.sh ci-vars groups/oelite/helios
 
-  ci-variable-set <project-path> <agent> <key> [--value <v> | --value-stdin | --value-env <VARNAME>] [--protected] [--masked] [--environment-scope <scope>]
+  ci-variable-set <project-path> <agent> <key> (--value-stdin | --value-env <VARNAME>) [--protected] [--masked] [--environment-scope <scope>]
       Create or update a project CI/CD variable (POST if absent, PUT if present).
-      The value is NEVER printed or echoed; source it from --value, from stdin
-      (--value-stdin), or from an existing env var (--value-env <VARNAME>) so it
-      never lands in shell history or argv. --masked is validated against GitLab
-      masking constraints (min 8 chars, no whitespace, restricted charset) BEFORE
-      the API call. Output is limited to key + action + flags + HTTP status.
+      The value is NEVER printed or echoed and NEVER passed via argv (--value is
+      rejected: argv leaks via shell history and process listings — #160).
+      Source it from stdin (--value-stdin) or from an existing env var
+      (--value-env <VARNAME>). --masked is validated against GitLab masking
+      constraints (min 8 chars, no whitespace, restricted charset) BEFORE the
+      API call. Output is limited to key + action + flags + HTTP status.
       Example: printf '%s' "$TOKEN" | oelite-gitlab.sh ci-variable-set oelite/helios/kortex ethan MY_KEY --value-stdin --protected
       Example: oelite-gitlab.sh ci-variable-set oelite/helios/kortex ethan MY_KEY --value-env MY_ENV_VAR
-      Example: oelite-gitlab.sh ci-variable-set oelite/helios/kortex ethan MY_KEY --value plain --environment-scope uat
 
   ci-variable-delete <project-path> <agent> <key> [--environment-scope <scope>]
       Delete a project CI/CD variable. Prints only the KEY and the HTTP status —
