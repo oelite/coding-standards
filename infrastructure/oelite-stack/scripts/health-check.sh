@@ -261,7 +261,10 @@ check_env_drift() {
   if [ "$rc" -eq 2 ]; then drift=1; fi
 
   # MinIO: Chainguard image takes credentials via env (MINIO_ROOT_USER/PASSWORD),
-  # not command-line args.
+  # not command-line args. The command shape is `server /data --console-address :9001`
+  # with no credential tokens. We MUST NOT fall back to parsing .Config.Cmd for
+  # MinIO credentials — that would false-positive on command tokens that resemble
+  # credentials. Regression coverage: test-health-drift.sh Tests 5-7 (#156).
   verify_credential "MinIO" "oelite-minio" "MINIO_ROOT_PASSWORD"; rc=$?
   if [ "$rc" -eq 2 ]; then drift=1; fi
 
