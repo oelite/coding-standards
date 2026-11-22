@@ -2932,6 +2932,29 @@ print(json.dumps(payload))
 ' "$key" "$protected" "$masked" "$scope"
 }
 
+# Render an unknown option without exposing an inline value. Unknown options
+# may carry secrets even when their spelling is not recognized, so the value
+# after '=' is never included in diagnostics. Secret-bearing options without
+# '=' are also replaced with a fixed diagnostic.
+ci_var_unknown_option_diagnostic() {
+  local arg="$1"
+  local option_name="${arg%%=*}"
+  local lower_option_name="${option_name:l}"
+
+  case "$lower_option_name" in
+    --value|--value-*|--secret|--secret-*|--token|--token-*|--password|--password-*|--pass|--pass-*|--pat|--pat-*|--credential|--credential-*|--key|--key-*)
+      print -r -- "<redacted secret-bearing option>"
+      ;;
+    *)
+      if [[ "$arg" == *=* ]]; then
+        print -r -- "$option_name=<redacted>"
+      else
+        print -r -- "$arg"
+      fi
+      ;;
+  esac
+}
+
 cmd_ci_variable_set() {
   # Create-or-update a project CI variable. The value is NEVER printed or
   # echoed: it is read from --value-stdin / --value-env and passed to the API
@@ -2966,7 +2989,10 @@ cmd_ci_variable_set() {
       --protected)          protected=true; shift ;;
       --masked)             masked=true; shift ;;
       --environment-scope)  scope="$2"; shift 2 ;;
-      *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
+      *)
+        echo "[ERROR] Unknown option: $(ci_var_unknown_option_diagnostic "$1")" >&2
+        return 1
+        ;;
     esac
   done
 
@@ -3042,7 +3068,10 @@ cmd_ci_variable_delete() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --environment-scope)  scope="$2"; shift 2 ;;
-      *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
+      *)
+        echo "[ERROR] Unknown option: $(ci_var_unknown_option_diagnostic "$1")" >&2
+        return 1
+        ;;
     esac
   done
 
