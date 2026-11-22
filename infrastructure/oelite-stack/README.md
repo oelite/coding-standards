@@ -298,7 +298,11 @@ Redis is additionally checked against its `--requirepass` command argument.
 
 A healthy attestation reports a short SHA-256 fingerprint for Redis,
 RabbitMQ, and MinIO. A mismatch is reported as `[DRIFT]`; an unavailable
-container is reported as unverifiable rather than guessed. Do not use
+container is reported as unverifiable rather than guessed. For MinIO the checker
+never falls back to parsing `.Config.Cmd` tokens: the Chainguard image takes
+credentials only from `Config.Env`, and a command token that merely resembles a
+credential must not be treated as the source (regression-tested in
+`scripts/tests/test-health-drift.sh`, #156). Do not use
 `generate-secrets.sh --print` in evidence or shared output.
 
 ### `ORIGIN_AUTH_KEY_ENCRYPTION` local test decision
