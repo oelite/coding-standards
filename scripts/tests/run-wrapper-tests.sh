@@ -784,11 +784,12 @@ api_put() {
   _API_STATUS=200
   _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$server_sha\",\"source_branch\":\"feature/merge-fixture\"}"
   case "$scenario" in
-    pending) _API_RESPONSE="{\"state\":\"opened\",\"sha\":\"$server_sha\"}" ;;
-    unverified) _API_RESPONSE='{"state":"merged"}' ;;
+    pending|delete-pending) _API_RESPONSE="{\"state\":\"opened\",\"sha\":\"$server_sha\"}" ;;
+    unverified|delete-unverified) _API_RESPONSE='{"state":"merged"}' ;;
     wrong-result-sha) _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$MOVED_SHA\"}" ;;
     malformed-result) _API_RESPONSE='{' ;;
     delete-failed) _API_STATUS=422; _API_RESPONSE='{}' ;;
+    delete-transport) return 56 ;;
     400|404) _API_STATUS="$scenario"; _API_RESPONSE='{}' ;;
     transport) return 56 ;;
   esac
@@ -809,11 +810,15 @@ merge_case() {
     missing-head) server_sha='' ;;
     malformed-head) server_sha='not-a-sha' ;;
   esac
-  local delete=0 preserve=0 arg
+  local delete=0 preserve=0 arg want_remove=false
   for arg in "$@"; do
-    [[ "$arg" == --delete-source-branch ]] && delete=1
-    [[ "$arg" == --preserve-worktree ]] && preserve=1
+    case "$arg" in
+      --delete-source-branch) delete=1 ;;
+      --keep-source-branch)   delete=0 ;;
+      --preserve-worktree)    preserve=1 ;;
+    esac
   done
+  [[ "$delete" == 1 ]] && want_remove=true
   : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"
   RC=0
   OUT=$(cd "$TMPROOT" && cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
@@ -840,8 +845,6 @@ merge_case() {
     fail "$scenario: rc=$RC calls=${(j: :)calls} output=$OUT"
   fi
   if [[ "$expected_calls" == merge || "$expected_calls" == conflict ]]; then
-    local want_remove=False
-    [[ "$delete" == 1 ]] && want_remove=True
     if [[ -s "$MERGE_PAYLOAD_LOG" ]] &&
        python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["sha"]==sys.argv[2] and p["should_remove_source_branch"] is json.loads(sys.argv[3]) and p["squash"] is False and p["auto_merge"] is False' "$(<"$MERGE_PAYLOAD_LOG")" "$REVIEWED_SHA" "$want_remove"; then
       pass "$scenario: merge PUT carries reviewed SHA and the expected branch flag"
@@ -862,11 +865,16 @@ merge_case matching-expect-sha 0 '[OK] MR !999 merged by emma' merge emma --expe
 merge_case delete 0 'Source SHA' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
 merge_case delete-preserve 0 'Local worktrees preserved' merge --delete-source-branch --preserve-worktree --sha "$REVIEWED_SHA"
 merge_case delete-failed 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case delete-pending 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case delete-unverified 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case delete-transport 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
 merge_case absent 1 'Supply --expect-sha or --sha' none emma
 merge_case dangling 1 'full 40-character' none emma --sha
-for bad in '' abc123 "${REVIEWED_SHA}a" "${REVIEWED_SHA%?}z" "$REVIEWED_SHA"$'\n' '{"sha":"invalid"}'; do
+for bad in '' abc123 "${REVIEWED_SHA}a" "${REVIEWED_SHA%?}z" "$REVIEWED_SHA"$'\n' '{"sha":"invalid"}' "${REVIEWED_SHA}0"; do
   merge_case malformed 1 'full 40-character' none emma --sha "$bad"
 done
+merge_case malformed-expect-sha 1 'full 40-character' none emma --expect-sha 'not-a-sha'
+merge_case keep-after-delete 0 'Source branch and local worktrees preserved' merge --delete-source-branch --keep-source-branch --sha "$REVIEWED_SHA"
 merge_case duplicate 1 'only once' none emma --sha "$REVIEWED_SHA" --sha "$MOVED_SHA"
 merge_case duplicate-mixed 1 'only once' none emma --expect-sha "$REVIEWED_SHA" --sha "$MOVED_SHA"
 merge_case unknown-agent 1 'Unknown agent' none nosuchagent --sha "$REVIEWED_SHA"

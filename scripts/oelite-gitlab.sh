@@ -3958,8 +3958,8 @@ print("  Web URL:   {}".format(pipeline.get("web_url", "")))
 # GitLab head is never substituted. The SHA rides on the merge PUT itself, so
 # the server enforces it atomically; a head that moves after our read is
 # rejected (HTTP 409). There is no retry, no unguarded fallback, and no
-# auto_merge. Source branches and local worktrees are preserved on every
-# path; source deletion is intentionally a separate, explicit action.
+# auto_merge. Source branches and local worktrees are preserved by default;
+# --delete-source-branch is an explicit opt-in after confirmed merge only.
 # ---------------------------------------------------------------------------
 mr_merge_response_sha() {
   python3 -c '
@@ -3993,7 +3993,7 @@ cmd_mr_merge() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
   local agent=emma expected_sha=""
-  local delete_source_branch=false preserve_worktree=false
+  local delete_source_branch=false keep_source_branch=false preserve_worktree=false
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
   [[ "$mr_iid" =~ '^[1-9][0-9]*$' ]] || { echo "[ERROR] MR IID must be a positive integer" >&2; return 1; }
@@ -4005,7 +4005,7 @@ cmd_mr_merge() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --delete-source-branch) delete_source_branch=true;  shift ;;
-      --keep-source-branch)   delete_source_branch=false; shift ;;
+      --keep-source-branch)   keep_source_branch=true;    shift ;;
       --preserve-worktree)    preserve_worktree=true;     shift ;;
       --sha|--expect-sha)
         [[ -z "$expected_sha" ]] || { echo "[ERROR] Supply --sha or --expect-sha only once" >&2; return 1; }
@@ -4019,6 +4019,8 @@ cmd_mr_merge() {
     esac
   done
   [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
+  # Preservation wins regardless of flag order; deletion is never implied.
+  [[ "$keep_source_branch" == true ]] && delete_source_branch=false
   validate_agent "$agent" || return 1
 
   local encoded_path endpoint pat observed_sha data merge_http state
@@ -4037,10 +4039,10 @@ cmd_mr_merge() {
   fi
 
   # Only the SHA on the PUT can guard against a push after the read above.
-  # The validated hex SHA needs no JSON escaping. Never request branch removal.
+  # The validated hex SHA needs no JSON escaping.
   data=$(printf '{"sha": "%s", "should_remove_source_branch": %s, "squash": false, "auto_merge": false}' "$expected_sha" "$delete_source_branch")
   if ! api_put "$endpoint/merge" "$pat" "$data"; then
-    echo "[ERROR] Merge request for MR !$mr_iid could not be verified: expected SHA $expected_sha; observed SHA unavailable after PUT. Check mr-status; no retry attempted." >&2
+    echo "[ERROR] Merge request for MR !$mr_iid could not be verified: expected SHA $expected_sha; observed SHA unavailable after PUT. Check mr-status; no retry attempted; no cleanup performed." >&2
     return 1
   fi
   merge_http="$_API_STATUS"
@@ -4050,7 +4052,7 @@ cmd_mr_merge() {
       # Diagnostic only; never use the refreshed HEAD for another merge PUT.
       observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || observed_sha=unavailable
     fi
-    echo "[ERROR] Failed to merge MR !$mr_iid via PUT $endpoint/merge (HTTP $merge_http): expected SHA $expected_sha; observed SHA $observed_sha. No retry attempted." >&2
+    echo "[ERROR] Failed to merge MR !$mr_iid via PUT $endpoint/merge (HTTP $merge_http): expected SHA $expected_sha; observed SHA $observed_sha. No retry attempted; no cleanup performed." >&2
     if [[ "$merge_http" == 409 ]]; then
       echo "[HINT] GitLab rejected the source HEAD precondition. Review the current head before merging." >&2
     elif [[ "$merge_http" == 404 ]]; then
@@ -4062,7 +4064,7 @@ cmd_mr_merge() {
   state=$(printf '%s' "$_API_RESPONSE" | json_scalar state '')
   observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || observed_sha=unavailable
   if [[ "$state" != merged || "$observed_sha" != "$expected_sha" ]]; then
-    echo "[ERROR] Merge not confirmed for MR !$mr_iid: expected SHA $expected_sha; observed SHA $observed_sha. Check mr-status; no retry attempted." >&2
+    echo "[ERROR] Merge not confirmed for MR !$mr_iid: expected SHA $expected_sha; observed SHA $observed_sha. Check mr-status; no retry attempted; no cleanup performed." >&2
     return 1
   fi
   echo "[OK] MR !$mr_iid merged by $agent"
