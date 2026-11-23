@@ -992,6 +992,46 @@ print(json.dumps([{"id": i + 1, "rule_type": "regular", "approvals_required": 1,
 run_approval_fixture 0
 expect_approval_rejection 'full page without a total is not completeness evidence' 'paginated or ambiguous'
 
+print '\nTEST 38b (#164): Link relations are normalized strictly for a complete page'
+link_first_last='Link: <https://fixture.invalid/rules?page=1&per_page=100>; rel="first", <https://fixture.invalid/rules?page=1>; rel="Last"'
+fixture_reset
+rules_before=$(fixture_gate 2)
+rule_headers="$link_first_last"$'\r\nX-Per-Page: 100\r\n'
+run_approval_fixture 2
+[[ $RC -eq 0 && -z "$writes" && "$OUT" == *'no write needed'* ]] &&
+  pass 'mixed-case first/last with canonical page 1 is accepted' ||
+  fail "valid Link metadata (rc=$RC, output=$OUT)"
+for link in \
+  'Link: <https://fixture.invalid/rules?page=2&per_page=100>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1&page=2>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1&%70age=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  "$link_first_last"$'\r\n\t, <https://fixture.invalid/rules?page=2>; rel="Prev"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="first"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last", <https://fixture.invalid/rules?page=2>; rel="Next"' \
+  "$link_first_last"', <https://fixture.invalid/rules?page=1>; rel="PrEv"' \
+  "$link_first_last"$'\r\n'"$link_first_last" \
+  'Link: <https://fixture.invalid/rules?page=1&per_page=50>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="self"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="first"; foo="bar"' \
+  'Link: <https://fixture.invalid/rules?cursor=abc>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"'; do
+  fixture_reset
+  headers="$link"$'\r\nX-Per-Page: 100\r\n'
+  rule_headers="$headers"
+  run_approval_fixture 2
+  expect_approval_rejection 'ambiguous Link blocks rule creation' 'rules preflight: paginated or ambiguous'
+
+  fixture_reset
+  rule_headers_after="$headers"
+  run_approval_fixture 2
+  if [[ $RC -ne 0 && $(grep -c '^POST ' "$approval_log") == 1 &&
+        "$OUT" == *'rules read-back: paginated or ambiguous'* &&
+        "$OUT" == *'A single write was attempted'* && "$OUT" != *'[OK]'* ]]; then
+    pass 'ambiguous Link leaves the synthetic write unverified'
+  else
+    fail "Link read-back did not fail closed (rc=$RC, output=$OUT)"
+  fi
+done
+
 print '\nTEST 39 (#164): count-only requests also require the settings surface'
 fixture_reset
 rules_before='[]'

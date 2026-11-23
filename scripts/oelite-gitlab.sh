@@ -4908,6 +4908,65 @@ approvals_set_http_error() {
   return 1
 }
 
+# Only accept GitLab offset-pagination links that describe one complete page.
+# Link targets are parsed as evidence, never followed. Reject folded values
+# rather than validating just the first line of an ambiguous header.
+approvals_set_single_page_link() {
+  python3 -c '
+import re, sys
+from urllib.parse import parse_qsl, urlsplit
+
+BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+SEGMENT = re.compile(r"<([^<>\s\x00-\x1f\x7f]+)>[ \t]*;[ \t]*rel[ \t]*=[ \t]*\"([A-Za-z \t]+)\"",
+                     re.ASCII | re.IGNORECASE)
+
+
+def invalid():
+    sys.exit(1)
+
+
+links = []
+previous_link = False
+for line in sys.stdin.read().split("\n"):
+    if previous_link and line.startswith((" ", "\t")):
+        invalid()
+    name, separator, value = line.rstrip("\r").partition(":")
+    previous_link = bool(separator and name.strip().lower() == "link")
+    if previous_link:
+        if name.lower() != "link" or links:
+            invalid()
+        links.append(value.strip(" \t"))
+if not links:
+    sys.exit(0)
+parts = re.split(r",[ \t]*(?=<)", links[0])
+seen = set()
+for part in parts:
+    match = SEGMENT.fullmatch(part.strip())
+    if not match:
+        invalid()
+    target, relations = match.groups()
+    if ";" in target or "#" in target or BAD_ESCAPE.search(target):
+        invalid()
+    url = urlsplit(target)
+    if url.scheme not in ("", "http", "https") or (url.scheme and not url.hostname):
+        invalid()
+    controls = {}
+    for key, value in parse_qsl(url.query, keep_blank_values=True, strict_parsing=True, errors="strict"):
+        key = key.lower()
+        if key in controls or key not in ("page", "per_page", "pagination"):
+            invalid()
+        controls[key] = value
+    if (controls.get("page") != "1" or controls.get("per_page", sys.argv[1]) != sys.argv[1]
+            or controls.get("pagination", "offset") != "offset"):
+        invalid()
+    for relation in relations.lower().split():
+        if relation not in ("first", "last") or relation in seen:
+            invalid()
+        seen.add(relation)
+sys.exit(0 if seen == {"first", "last"} else 1)
+' "$1" 2>/dev/null
+}
+
 approvals_set_get() {
   local stage="$1" endpoint="$2" pat="$3" kind="$4"
   shift 4
@@ -4931,29 +4990,21 @@ approvals_set_get() {
   if [[ "$kind" == rules ]]; then
     local items="${parsed%% *}"
     parsed="${parsed#* }"
-    local total per_page page total_pages link_value first_page last_page
+    local total per_page page total_pages link_valid=1
     total=$(api_header x-total)
     per_page=$(api_header x-per-page)
     page=$(api_header x-page)
     total_pages=$(api_header x-total-pages)
-    if [[ "$(api_header_count link)" == 1 ]]; then
-      link_value=$(api_header link)
-      first_page=$(mr_update_link_rel first <<< "$link_value" 2>/dev/null) || return 1
-      last_page=$(mr_update_link_rel last <<< "$link_value" 2>/dev/null) || return 1
-    else
-      first_page=1
-      last_page=1
-      link_value=''
+    if ! approvals_set_single_page_link "${per_page:-100}" <<< "$_API_HEADERS"; then
+      link_valid=0
     fi
     if [[ -n "$(api_header x-next-page)" || -n "$(api_header x-prev-page)" ||
           "$(api_header_count x-next-page)" -gt 1 || "$(api_header_count x-prev-page)" -gt 1 ||
           "$(api_header_count x-total)" -gt 1 || "$(api_header_count x-per-page)" -gt 1 ||
-          "$(api_header_count x-total-pages)" -gt 1 || "$(api_header_count x-page)" -gt 1 || "$(api_header_count link)" -gt 1 ||
+          "$(api_header_count x-total-pages)" -gt 1 || "$(api_header_count x-page)" -gt 1 ||
           ( "$(api_header_count x-page)" == 1 && "$page" != 1 ) ||
           ( "$(api_header_count x-total-pages)" == 1 && "$total_pages" != 1 && ( "$total_pages" != 0 || "$items" != 0 ) ) ||
-          "$first_page" != 1 || "$last_page" != 1 ||
-          ( -n "$link_value" && ( -n "$(mr_update_link_rel next <<< "$link_value" 2>/dev/null)" ||
-                                   -n "$(mr_update_link_rel prev <<< "$link_value" 2>/dev/null)" ) ) ||
+          "$link_valid" != 1 ||
           ( "$(api_header_count x-total)" == 1 && "$total" != "$items" ) ||
           ( "$(api_header_count x-per-page)" == 1 && ! "$per_page" =~ '^(100|[1-9][0-9]?)$' ) ||
           ( -n "$per_page" && "$items" -gt "$per_page" ) ||
