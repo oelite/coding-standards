@@ -982,14 +982,14 @@ for bad in "${_invalid_cases[@]}"; do
     fail "invalid --sha accepted or reached API (rc=$RC calls=$_api_calls): [${bad}] :: $OUT"
   fi
 done
-# A dangling --sha with no value is refused as well.
 _api_calls=0
 RC=0
-OUT="$(cmd_mr_merge oelite/helios/kortex 999 emma --sha 2>&1)" || RC=$?
-if [[ $RC -eq 1 && $_api_calls -eq 0 && "$OUT" == *"--sha requires a full 40-character SHA-1"* ]]; then
-  pass "dangling --sha rejected before API"
+cmd_mr_merge oelite/helios/kortex 999 emma --sha '' >"$TMPROOT/merge-output" 2>&1 || RC=$?
+OUT="$(<"$TMPROOT/merge-output")"
+if [[ $RC -eq 1 && $_api_calls -eq 0 && "$OUT" == *"--sha must be a full 40-character hexadecimal SHA-1"* ]]; then
+  pass "empty --sha rejected before API"
 else
-  fail "dangling --sha not rejected (rc=$RC calls=$_api_calls, out=$OUT)"
+  fail "empty --sha not rejected (rc=$RC calls=$_api_calls, out=$OUT)"
 fi
 
 print "\nTEST 41 (#166): HTTP 409 SHA mismatch fails closed with no fallback"

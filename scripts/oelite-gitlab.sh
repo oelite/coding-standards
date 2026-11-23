@@ -3958,17 +3958,16 @@ cmd_mr_merge() {
       --sha)
         [[ -z "$expected_sha" ]] || { echo "[ERROR] --sha may be supplied only once" >&2; return 1; }
         [[ $# -ge 5 ]] || { echo "[ERROR] --sha requires a full 40-character SHA-1" >&2; return 1; }
+        if [[ ! "$5" =~ '^[0-9a-fA-F]{40}$' ]]; then
+          echo "[ERROR] --sha must be a full 40-character hexadecimal SHA-1" >&2
+          return 1
+        fi
         expected_sha="$5"
         shift 2
         ;;
       *)               echo "[ERROR] Unknown option: $4" >&2; return 1 ;;
     esac
   done
-
-  if [[ -n "$expected_sha" && ! "$expected_sha" =~ '^[0-9a-fA-F]{40}$' ]]; then
-    echo "[ERROR] --sha must be a full 40-character hexadecimal SHA-1" >&2
-    return 1
-  fi
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
   [[ -z "$mr_iid" ]] && { echo "[ERROR] MR IID required" >&2; return 1; }
@@ -3987,20 +3986,26 @@ cmd_mr_merge() {
   # true) rather than left to GitLab's project-level default, so the merge
   # payload is deterministic regardless of project settings.
   #
-  # TASK-MR-REVIEWED-SHA (#166): when the caller passes --sha <full 40-hex>,
-  # the reviewed source HEAD is sent as GitLab's native `sha` merge
-  # precondition in the SAME merge request (official GitLab Merge Requests
-  # API). GitLab rejects a mismatch with HTTP 409 and a missing-required-sha
+  # TASK-MR-REVIEWED-SHA (#166): --sha binds the merge to an explicitly reviewed
+  # source HEAD via GitLab's native merge `sha` precondition. The flag is now
+  # mandatory for all merges; no fallback on mismatch or missing SHA.
+  # GitLab rejects a mismatch with HTTP 409 and a missing-required-sha
   # case with HTTP 400; both are surfaced as-is with no retry and no fallback
-  # to an unguarded merge. Callers that omit --sha keep the pre-existing
-  # behavior (no sha key in the payload).
+  # to an unguarded merge.
   # INFRA-288 review fix (Grace, MR !91 blocker #1): use STRING EQUALITY,
   # not truthiness — `[[ $delete_source_branch ]]` is always true for a
   # non-empty string, which silently made --keep-source-branch send
   # should_remove_source_branch: true (the exact stacked-MR failure this
   # guard exists to fix).
   local data
-  data=$(python3 -c "import json, sys; payload = {'should_remove_source_branch': $( [[ "$delete_source_branch" == true ]] && echo True || echo False ), 'squash': False}; sha = sys.argv[1]; payload.update({'sha': sha} if sha else {}); print(json.dumps(payload))" "$expected_sha")
+  data=$(python3 -c '
+import json, sys
+remove_branch, sha = sys.argv[1:]
+payload = {"should_remove_source_branch": json.loads(remove_branch), "squash": False}
+if sha:
+    payload["sha"] = sha
+print(json.dumps(payload))
+' "$delete_source_branch" "$expected_sha") || return 1
 
   # This GitLab instance exposes the merge action as PUT. A wrong-sha PUT
   # returns 409 (route exists and merge is rejected), while POST returns 404.
