@@ -5506,15 +5506,16 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--keep-source-branch] [--preserve-worktree]
+  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--delete-source-branch] [--keep-source-branch] [--preserve-worktree]
     Merge immediately as the specified agent (default emma).
-    Supply the full SHA that was reviewed, not a newly fetched head.
-    --sha is an equivalent spelling; supply exactly one of the two flags.
-    The same SHA is checked by GitLab on the merge PUT. A mismatch rejects
-    the merge; there is no retry, unconditional fallback, or auto-merge.
-    The source branch and worktrees are always preserved. The preservation
-    flags remain accepted; --delete-source-branch is refused.
-    Example: oelite-gitlab.sh mr-merge oelite/example 15 grace --sha <reviewed-sha>
+    The reviewed full SHA is required; --sha is an equivalent spelling.
+    GitLab checks that SHA on the merge PUT. A mismatch rejects the merge;
+    there is no retry, unguarded fallback, or auto-merge.
+    Source branch and local worktrees are preserved by default on every
+    outcome. --delete-source-branch opts in to remote deletion and scoped
+    local cleanup only after a confirmed merge at the reviewed SHA.
+    --keep-source-branch overrides deletion; --preserve-worktree skips local cleanup.
+    Example: oelite-gitlab.sh mr-merge oelite/example 15 grace --expect-sha <reviewed-sha>
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.
     Empty arguments preserve existing fields. main/master/develop/uat, other
