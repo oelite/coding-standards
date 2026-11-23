@@ -750,6 +750,82 @@ else
 fi
 unset -f api_get api_put api_post get_pat 2>/dev/null || true
 
+# ── approvals-set (project-level approval settings; BUG-1934 AC-4 follow-up) ──
+print "\nTEST 33 (#1934): approvals-set PUTs correct payload and reads back via GET"
+get_pat() { print "testpat"; }
+_PUT_ENDPOINT=""; _PUT_DATA=""
+api_put() { _PUT_ENDPOINT="$1"; _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"approvals_required":2,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true}'; }
+api_get() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":2,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true}'; }
+T33=$(mktemp)
+RC=0
+cmd_approvals_set oelite/uranus/origin-auth ethan 2 \
+  --reset-approvals-on-push on \
+  --disable-overriding-approvers-per-mr on >"$T33" 2>&1 || RC=$?
+OUT="$(<"$T33")"; rm -f "$T33"
+if [[ ${RC:-0} -eq 0 && "$_PUT_ENDPOINT" == "/projects/oelite%2Furanus%2Forigin-auth/approvals" && "$_PUT_DATA" == '{"approvals_required":2,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true}' ]]; then
+  pass "approvals-set PUTs approvals settings to encoded /projects/:id/approvals"
+else
+  fail "approvals-set PUT wrong (ep=$_PUT_ENDPOINT data=$_PUT_DATA rc=$RC)"
+fi
+if [[ "$OUT" == *"approvals_required=2"* && "$OUT" == *"reset_approvals_on_push=true"* && "$OUT" == *"disable_overriding_approvers_per_merge_request=true"* ]]; then
+  pass "approvals-set confirms applied values from authoritative read-back"
+else
+  fail "approvals-set confirmation missing: $OUT"
+fi
+if print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
+  fail "token leaked in approvals-set output"
+else
+  pass "approvals-set output contains no token material"
+fi
+
+print "\nTEST 34 (#1934): approvals-set read-back mismatch fails closed"
+api_put() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":2}'; }
+# Server claims reset_approvals_on_push stayed false — must NOT report success.
+api_get() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":2,"reset_approvals_on_push":false}'; }
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push on 2>&1)" || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *"Read-back mismatch"* && "$OUT" == *"reset_approvals_on_push expected=true actual=false"* ]]; then
+  pass "read-back divergence reported and command exits nonzero"
+else
+  fail "read-back mismatch not fail-closed (rc=$RC, out=$OUT)"
+fi
+
+print "\nTEST 35 (#1934): approvals-set PUT failure exits nonzero, no false success"
+api_put() { _API_STATUS=403; _API_RESPONSE='{"message":"403 Forbidden"}'; }
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan 2 2>&1)" || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *"HTTP 403"* ]]; then
+  pass "403 PUT fails closed"
+else
+  fail "403 PUT not fail-closed (rc=$RC, out=$OUT)"
+fi
+
+print "\nTEST 36 (#1934): approvals-set argument validation"
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan abc 2>&1)" || RC=$?
+[[ $RC -ne 0 && "$OUT" == *"non-negative integer"* ]] && pass "non-integer approvals_required rejected" || fail "non-integer accepted: $OUT"
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan 2 --bogus-flag on 2>&1)" || RC=$?
+[[ $RC -ne 0 && "$OUT" == *"Unknown approvals-set option"* ]] && pass "unknown option rejected" || fail "unknown option accepted: $OUT"
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push maybe 2>&1)" || RC=$?
+[[ $RC -ne 0 && "$OUT" == *"'on' or 'off'"* ]] && pass "invalid state rejected" || fail "invalid state accepted: $OUT"
+
+print "\nTEST 37 (#1934): approvals-set bare invocation sends approvals_required only"
+api_put() { _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"approvals_required":1}'; }
+api_get() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":1}'; }
+T37=$(mktemp)
+RC=0
+cmd_approvals_set oelite/x/y ethan 1 >"$T37" 2>&1 || RC=$?
+OUT="$(<"$T37")"; rm -f "$T37"
+if [[ $RC -eq 0 && "$_PUT_DATA" == '{"approvals_required":1}' ]]; then
+  pass "bare invocation mutates only approvals_required"
+else
+  fail "bare invocation mutated other settings (data=$_PUT_DATA, rc=$RC, out=$OUT)"
+fi
+
+unset -f api_get api_put get_pat 2>/dev/null || true
+
 print ""
 print "════════════════════════════════════"
 print "Results: $PASS passed, $FAIL failed"

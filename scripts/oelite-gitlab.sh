@@ -4779,6 +4779,124 @@ if approver_groups:
 ' "$project_path"
 }
 
+cmd_approvals_set() {
+  local project_path="${1:-}"
+  local agent="${2:-}"
+  local required="${3:-}"
+  shift 3 2>/dev/null || shift $#
+
+  [[ -z "$project_path" || -z "$agent" || -z "$required" ]] && {
+    echo "[ERROR] approvals-set requires <project-path> <agent> <approvals_required> [options]" >&2
+    return 1
+  }
+  [[ "$required" =~ ^[0-9]+$ ]] || {
+    echo "[ERROR] approvals_required must be a non-negative integer (got: $required)" >&2
+    return 1
+  }
+  (( required <= 100 )) || {
+    echo "[ERROR] approvals_required must be <= 100 (got: $required)" >&2
+    return 1
+  }
+  validate_agent "$agent" || return 1
+
+  # Optional boolean settings — only include the ones explicitly passed so a
+  # bare `approvals-set <project> <agent> <n>` cannot silently flip other
+  # approval rules (fail-closed payload construction).
+  local -A bool_flags=(
+    [reset_approvals_on_push]="--reset-approvals-on-push"
+    [disable_overriding_approvers_per_merge_request]="--disable-overriding-approvers-per-mr"
+    [merge_request_author_approval]="--merge-request-author-approval"
+    [merge_requests_disable_committers_approval]="--merge-requests-disable-committers-approval"
+  )
+  local -A bool_values=()
+  local flag state
+  while [[ $# -gt 0 ]]; do
+    flag="${1:-}"
+    state="${2:-}"
+    local matched=""
+    for key in "${(@k)bool_flags}"; do
+      if [[ "$flag" == "${bool_flags[$key]}" ]]; then
+        matched="$key"
+        break
+      fi
+    done
+    if [[ -z "$matched" ]]; then
+      echo "[ERROR] Unknown approvals-set option: $flag" >&2
+      return 1
+    fi
+    case "$state" in
+      on)  bool_values[$matched]=true ;;
+      off) bool_values[$matched]=false ;;
+      *)   echo "[ERROR] $flag requires 'on' or 'off' (got: $state)" >&2; return 1 ;;
+    esac
+    shift 2
+  done
+
+  local payload="{\"approvals_required\":$required"
+  # Deterministic key order (assoc iteration order is hash-based) and the
+  # same order drives the expected read-back pairs below.
+  local -r ordered_keys=(
+    reset_approvals_on_push
+    disable_overriding_approvers_per_merge_request
+    merge_request_author_approval
+    merge_requests_disable_committers_approval
+  )
+  local -a expected_pairs=( "approvals_required=$required" )
+  local key
+  for key in "${ordered_keys[@]}"; do
+    [[ -n "${bool_values[$key]:-}" ]] || continue
+    payload+=",\"$key\":${bool_values[$key]}"
+    expected_pairs+=( "$key=${bool_values[$key]}" )
+  done
+  payload+="}"
+
+  local pat
+  pat=$(get_pat "$agent")
+
+  local encoded_path
+  encoded_path=$(url_encode_path "$project_path")
+
+  api_put "/projects/$encoded_path/approvals" "$pat" "$payload"
+
+  if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
+    echo "[ERROR] Failed to set approval settings on $project_path (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    echo "$_API_RESPONSE" >&2
+    return 1
+  fi
+
+  # Authoritative read-back: GET /projects/:id/approvals (direct call so
+  # _API_STATUS reflects the GET, not a command-substitution subshell).
+  api_get "/projects/$encoded_path/approvals" "$pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Approval PUT returned HTTP 200 but read-back GET failed (HTTP $_API_STATUS) — verify with 'project-approvals $project_path' before proceeding" >&2
+    return 1
+  fi
+  local readback="$_API_RESPONSE"
+
+  local mismatches=0
+  local pair field expected actual
+  for pair in "${expected_pairs[@]}"; do
+    field="${pair%%=*}"
+    expected="${pair#*=}"
+    actual=$(json_scalar "$field" "MISSING" <<< "$readback")
+    if [[ "$actual" != "$expected" ]]; then
+      echo "[ERROR] Read-back mismatch: $field expected=$expected actual=${actual:-MISSING}" >&2
+      mismatches=$(( mismatches + 1 ))
+    fi
+  done
+
+  if (( mismatches > 0 )); then
+    echo "[ERROR] $project_path approval settings did not confirm — investigate before proceeding" >&2
+    return 1
+  fi
+
+  echo "[OK] Approval settings set and read-back confirmed on $project_path:"
+  for pair in "${expected_pairs[@]}"; do
+    echo "       $pair"
+  done
+}
+
 cmd_checkpoint() {
   local project_path="${1:-}"
   local iid="${2:-}"
@@ -5322,6 +5440,22 @@ COMMANDS:
   pipeline-must-succeed <project-path> <agent> <on|off>
       Enable or disable the project successful-pipeline merge requirement.
 
+  approvals-set <project-path> <agent> <approvals_required> [options]
+      Set project-level merge-approval settings (PUT /projects/:id/approvals).
+      Positional: approvals_required (integer 0..100).
+      Options (boolean flags; only the ones passed are sent):
+        --reset-approvals-on-push on|off
+        --disable-overriding-approvers-per-mr on|off
+        --merge-request-author-approval on|off
+        --merge-requests-disable-committers-approval on|off
+      Multiple eligible approvers/eligibility rules come from member roles,
+      not from this command. The authoritative server value is read back
+      independently via GET /projects/:id/approvals after the update.
+      Example: oelite-gitlab.sh approvals-set oelite/uranus/origin-auth ethan 2 \\
+        --reset-approvals-on-push on \\
+        --disable-overriding-approvers-per-mr on \\
+        --merge-request-author-approval off
+
   project-permissions <project-path> <agent>
       Print the calling PAT's project access level.
 
@@ -5525,6 +5659,7 @@ case "$command" in
   protected-branch-show) cmd_protected_branch_show "$@" ;;
   protected-branch-code-owner) cmd_protected_branch_code_owner "$@" ;;
   pipeline-must-succeed) cmd_pipeline_must_succeed "$@" ;;
+  approvals-set)  cmd_approvals_set "$@" ;;
   project-permissions) cmd_project_permissions "$@" ;;
   project-approvals)   cmd_project_approvals "$@" ;;
   ci-vars)        cmd_ci_vars "$@" ;;
