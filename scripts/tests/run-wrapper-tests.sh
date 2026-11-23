@@ -992,16 +992,17 @@ print(json.dumps([{"id": i + 1, "rule_type": "regular", "approvals_required": 1,
 run_approval_fixture 0
 expect_approval_rejection 'full page without a total is not completeness evidence' 'paginated or ambiguous'
 
-print '\nTEST 38b (#164): Link relations are normalized strictly for a complete page'
-link_first_last='Link: <https://fixture.invalid/rules?page=1&per_page=100>; rel="first", <https://fixture.invalid/rules?page=1>; rel="Last"'
+print '\nTEST 38b (#164): Link metadata must describe a canonical single page'
+link_first_last='Link: <https://fixture.invalid/rules?page=1&per_page=100>; rel="first", <https://fixture.invalid/rules?page=1&per_page=100>; rel="last"'
 fixture_reset
-rules_before=$(fixture_gate 2)
 rule_headers="$link_first_last"$'\r\nX-Per-Page: 100\r\n'
 run_approval_fixture 2
-[[ $RC -eq 0 && -z "$writes" && "$OUT" == *'no write needed'* ]] &&
-  pass 'mixed-case first/last with canonical page 1 is accepted' ||
+[[ $RC -eq 0 && $(grep -c '^POST ' "$approval_log") == 1 && "$OUT" == *'independent read-back'* ]] &&
+  pass 'canonical first/last is accepted in preflight and read-back' ||
   fail "valid Link metadata (rc=$RC, output=$OUT)"
 for link in \
+  "${link_first_last%last\"}Last\"" \
+  'Link: <https://fixture.invalid/rules?page=1&page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
   'Link: <https://fixture.invalid/rules?page=2&per_page=100>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
   'Link: <https://fixture.invalid/rules?page=1&page=2>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
   'Link: <https://fixture.invalid/rules?page=1&%70age=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \

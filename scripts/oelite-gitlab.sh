@@ -4917,8 +4917,8 @@ import re, sys
 from urllib.parse import parse_qsl, urlsplit
 
 BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
-SEGMENT = re.compile(r"<([^<>\s\x00-\x1f\x7f]+)>[ \t]*;[ \t]*rel[ \t]*=[ \t]*\"([A-Za-z \t]+)\"",
-                     re.ASCII | re.IGNORECASE)
+SEGMENT = re.compile(r"<([^<>\s\x00-\x1f\x7f]+)>[ \t]*;[ \t]*(?i:rel)[ \t]*=[ \t]*\"(first|last)\"",
+                     re.ASCII)
 
 
 def invalid():
