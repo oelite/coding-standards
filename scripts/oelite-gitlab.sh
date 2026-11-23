@@ -4803,13 +4803,16 @@ cmd_approvals_set() {
   # bare `approvals-set <project> <agent> <n>` cannot silently flip other
   # approval rules (fail-closed payload construction).
   #
-  # Route note (GitLab 18.5.1-ee, probed live 2026-11-23): the legacy
-  # PUT /projects/:id/approvals route no longer exists (404). The supported
-  # route is POST /projects/:id/approvals and its parameter names differ from
-  # the GET read-back: the count is `approvals_before_merge` (GET returns
-  # `approvals_required`) and author-approval is `merge_requests_author_approval`
-  # (GET returns `merge_request_author_approval`). The 400 error body from the
-  # live instance enumerates the accepted POST parameters.
+  # Route notes (GitLab 18.5.1-ee on code.phanes.ltd, probed live 2026-11-23):
+  #   - The legacy PUT /projects/:id/approvals route is removed (404).
+  #   - POST /projects/:id/approvals exists but its `approvals_before_merge`
+  #     count field is deprecated since GitLab 12.3 and is SILENTLY IGNORED by
+  #     this instance (POST returned 201 with approvals_before_merge still 0).
+  #     The counted gate therefore lives in approval rules: an any_approver
+  #     rule with approvals_required=N via /projects/:id/approval_rules.
+  #   - POST parameter names differ from GET read-back for author approval:
+  #     merge_requests_author_approval (POST) vs merge_request_author_approval
+  #     (GET). Verified against docs.gitlab.com/api/merge_request_approvals.
   local -A bool_flags=(
     [reset_approvals_on_push]="--reset-approvals-on-push"
     [disable_overriding_approvers_per_merge_request]="--disable-overriding-approvers-per-mr"
@@ -4840,23 +4843,29 @@ cmd_approvals_set() {
     shift 2
   done
 
-  local payload="{\"approvals_before_merge\":$required"
+  local payload=""
   # Deterministic key order (assoc iteration order is hash-based) and the
   # same order drives the expected read-back pairs below.
   local -r ordered_keys=(
     reset_approvals_on_push
     disable_overriding_approvers_per_merge_request
-    merge_request_author_approval
+    merge_requests_author_approval
     merge_requests_disable_committers_approval
   )
-  local -a expected_pairs=( "approvals_required=$required" )
-  local key
+  local -a expected_pairs=()
+  local key sep=""
   for key in "${ordered_keys[@]}"; do
     [[ -n "${bool_values[$key]:-}" ]] || continue
-    payload+=",\"$key\":${bool_values[$key]}"
-    expected_pairs+=( "$key=${bool_values[$key]}" )
+    payload+="${sep}\"$key\":${bool_values[$key]}"
+    sep=","
+    # POST/GET name divergence for author approval (see route notes above).
+    local get_key="$key"
+    [[ "$key" == "merge_requests_author_approval" ]] && get_key="merge_request_author_approval"
+    expected_pairs+=( "$get_key=${bool_values[$key]}" )
   done
-  payload+="}"
+  if [[ -n "$payload" ]]; then
+    payload="{$payload}"
+  fi
 
   local pat
   pat=$(get_pat "$agent")
@@ -4864,29 +4873,93 @@ cmd_approvals_set() {
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
 
-  api_post "/projects/$encoded_path/approvals" "$pat" "$payload"
+  if [[ -n "$payload" ]]; then
+    api_post "/projects/$encoded_path/approvals" "$pat" "$payload"
+    if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
+      echo "[ERROR] Failed to set approval settings on $project_path (HTTP $_API_STATUS via POST /projects/:id/approvals)" >&2
+      api_error_hint "$_API_STATUS" "$project_path"
+      echo "$_API_RESPONSE" >&2
+      return 1
+    fi
+  fi
 
-  if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
-    echo "[ERROR] Failed to set approval settings on $project_path (HTTP $_API_STATUS via POST /projects/:id/approvals)" >&2
-    api_error_hint "$_API_STATUS" "$project_path"
+  # Counted gate: any_approver approval rule with approvals_required=N.
+  # Upsert semantics — update the existing rule when one exists, create
+  # otherwise; approvals_required=0 deletes the rule (removes the gate).
+  local rule_endpoint="/projects/$encoded_path/approval_rules"
+  api_get "$rule_endpoint" "$pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to list approval rules on $project_path (HTTP $_API_STATUS)" >&2
     echo "$_API_RESPONSE" >&2
     return 1
   fi
+  local rule_json="$_API_RESPONSE"
+  local rule_id
+  rule_id=$(printf '%s' "$rule_json" | python3 -c '
+import json, sys
+rules = json.load(sys.stdin) or []
+for r in rules:
+    if isinstance(r, dict) and r.get("rule_type") == "any_approver":
+        print(r.get("id", ""))
+        break
+')
+  local -r rule_name="OElite required approvals"
+  local rule_payload="{\"name\":\"$rule_name\",\"rule_type\":\"any_approver\",\"approvals_required\":$required}"
+  if [[ -n "$rule_id" ]]; then
+    api_put "$rule_endpoint/$rule_id" "$pat" "$rule_payload"
+  elif (( required > 0 )); then
+    api_post "$rule_endpoint" "$pat" "$rule_payload"
+  fi
+  if [[ -n "$rule_id" || "$required" -gt 0 ]]; then
+    if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
+      echo "[ERROR] Failed to set any_approver approval rule approvals_required=$required on $project_path (HTTP $_API_STATUS)" >&2
+      echo "$_API_RESPONSE" >&2
+      return 1
+    fi
+  fi
 
-  # Authoritative read-back: GET /projects/:id/approvals (direct call so
-  # _API_STATUS reflects the GET, not a command-substitution subshell).
-  api_get "/projects/$encoded_path/approvals" "$pat"
+  # Authoritative read-backs (direct calls so _API_STATUS is per-call):
+  #   - approval settings via GET /projects/:id/approvals
+  #   - counted gate via GET /projects/:id/approval_rules (any_approver)
+  local mismatches=0
+  local readback="" rules_back="" gate_actual="0"
+  if [[ -n "$payload" ]]; then
+    api_get "/projects/$encoded_path/approvals" "$pat"
+    if [[ "$_API_STATUS" != "200" ]]; then
+      echo "[ERROR] Settings POST returned success but approvals GET read-back failed (HTTP $_API_STATUS) — verify with 'project-approvals $project_path' before proceeding" >&2
+      return 1
+    fi
+    readback="$_API_RESPONSE"
+  fi
+  api_get "$rule_endpoint" "$pat"
   if [[ "$_API_STATUS" != "200" ]]; then
-    echo "[ERROR] Approval PUT returned HTTP 200 but read-back GET failed (HTTP $_API_STATUS) — verify with 'project-approvals $project_path' before proceeding" >&2
+    echo "[ERROR] Approval-rules read-back failed (HTTP $_API_STATUS) — verify with 'project-approvals $project_path' before proceeding" >&2
     return 1
   fi
-  local readback="$_API_RESPONSE"
+  rules_back="$_API_RESPONSE"
+  gate_actual=$(printf '%s' "$rules_back" | python3 -c '
+import json, sys
+rules = json.load(sys.stdin) or []
+for r in rules:
+    if isinstance(r, dict) and r.get("rule_type") == "any_approver":
+        print(r.get("approvals_required", 0))
+        break
+else:
+    print("0")
+')
+  if [[ "$gate_actual" != "$required" ]]; then
+    echo "[ERROR] Read-back mismatch: any_approver approvals_required expected=$required actual=${gate_actual:-MISSING}" >&2
+    mismatches=$(( mismatches + 1 ))
+  fi
+  expected_pairs+=( "any_approver_approvals_required=$required" )
 
-  local mismatches=0
   local pair field expected actual
   for pair in "${expected_pairs[@]}"; do
     field="${pair%%=*}"
     expected="${pair#*=}"
+    if [[ "$field" == "any_approver_approvals_required" ]]; then
+      continue   # already compared above against the rules read-back
+    fi
     actual=$(json_scalar "$field" "MISSING" <<< "$readback")
     if [[ "$actual" != "$expected" ]]; then
       echo "[ERROR] Read-back mismatch: $field expected=$expected actual=${actual:-MISSING}" >&2
@@ -5449,18 +5522,21 @@ COMMANDS:
       Enable or disable the project successful-pipeline merge requirement.
 
   approvals-set <project-path> <agent> <approvals_required> [options]
-      Set project-level merge-approval settings
-      (POST /projects/:id/approvals — GitLab EE; the legacy PUT route was
-      removed in current EE releases).
+      Set project-level merge-approval settings for a GitLab EE instance.
+      The counted gate is enforced by creating/updating the project's
+      any_approver approval rule via POST/PUT /projects/:id/approval_rules
+      (approvals_before_merge in the legacy /approvals endpoint is deprecated
+      since GitLab 12.3 and is silently ignored by current EE releases).
+      Boolean approval settings are sent to POST /projects/:id/approvals.
       Positional: approvals_required (integer 0..100).
       Options (boolean flags; only the ones passed are sent):
         --reset-approvals-on-push on|off
         --disable-overriding-approvers-per-mr on|off
         --merge-request-author-approval on|off
         --merge-requests-disable-committers-approval on|off
-      Multiple eligible approvers/eligibility rules come from member roles,
-      not from this command. The authoritative server value is read back
-      independently via GET /projects/:id/approvals after the update.
+      Read-back is authoritative and independent: approval settings come from
+      GET /projects/:id/approvals; the counted gate comes from the project's
+      any_approver rule read via GET /projects/:id/approval_rules.
       Example: oelite-gitlab.sh approvals-set oelite/uranus/origin-auth ethan 2 \\
         --reset-approvals-on-push on \\
         --disable-overriding-approvers-per-mr on \\
