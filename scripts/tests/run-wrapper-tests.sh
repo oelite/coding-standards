@@ -278,55 +278,7 @@ fi
 get_mr_state_for_branch() { print -r -- "$STUB_MR_STATE"; }
 api_get() { :; }  # neutralize the 500 stub (re-stubbed per-test as needed)
 
-# INFRA-288 TEST 11: mr-merge payload honors --keep-source-branch /
-# --delete-source-branch — exercises the REAL shipped cmd_mr_merge code
-# (Grace review, MR !91 blocker #1: the previous version of this test
-# rebuilt the payload with its OWN expression, testing a copy instead of
-# the shipped code). api_put is stubbed to capture the JSON payload and
-# get_pat is stubbed so no GitLab state is touched. The test FAILS if the
-# truthiness bug (`[[ $delete_source_branch ]]` — always true for a
-# non-empty string) is reintroduced, because --keep-source-branch would
-# then still emit should_remove_source_branch: true.
-print "\nTEST 11 (#288): mr-merge payload reflects source-branch flag (real cmd_mr_merge)"
-_captured_data=""
-api_put()   { _captured_data="$3"; _API_STATUS=200; _API_RESPONSE='{"state":"merged"}'; }
-get_pat()   { print "testpat"; }
-export OELITE_HUMAN=1  # skip post-merge local cleanup in cmd_mr_merge
-
-# --keep-source-branch must produce should_remove_source_branch: false
-_captured_data=""
-cmd_mr_merge oelite/helios/kortex 999 emma --keep-source-branch >/dev/null 2>&1 || true
-KEEP_PAYLOAD="$_captured_data"
-if [[ "$KEEP_PAYLOAD" == *'"should_remove_source_branch": false'* ]]; then
-  pass "--keep-source-branch payload has should_remove_source_branch=false (real cmd_mr_merge)"
-else
-  fail "--keep-source-branch payload wrong: $KEEP_PAYLOAD"
-fi
-if [[ "$KEEP_PAYLOAD" != *'"should_remove_source_branch": true'* ]]; then
-  pass "--keep-source-branch payload does NOT contain true (truthiness-bug regression guard)"
-else
-  fail "TRUTHINESS BUG reintroduced: --keep-source-branch still sends true"
-fi
-
-# Default (no flag) must produce should_remove_source_branch: true (unchanged)
-_captured_data=""
-cmd_mr_merge oelite/helios/kortex 999 emma >/dev/null 2>&1 || true
-DEFAULT_PAYLOAD="$_captured_data"
-if [[ "$DEFAULT_PAYLOAD" == *'"should_remove_source_branch": true'* ]]; then
-  pass "default payload has should_remove_source_branch=true (real cmd_mr_merge)"
-else
-  fail "default payload wrong: $DEFAULT_PAYLOAD"
-fi
-
-# Explicit --delete-source-branch must also produce true
-_captured_data=""
-cmd_mr_merge oelite/helios/kortex 999 emma --delete-source-branch >/dev/null 2>&1 || true
-DELETE_PAYLOAD="$_captured_data"
-if [[ "$DELETE_PAYLOAD" == *'"should_remove_source_branch": true'* ]]; then
-  pass "--delete-source-branch payload has should_remove_source_branch=true (real cmd_mr_merge)"
-else
-  fail "--delete-source-branch payload wrong: $DELETE_PAYLOAD"
-fi
+# #288 preservation assertions now run with the #166 merge fixture below.
 
 # INFRA-288 TEST 12: mr-merge rejects unknown flags (argument parsing) —
 # exercises the REAL shipped cmd_mr_merge via a stubbed api_put (no network).
@@ -422,94 +374,8 @@ fi
 unset -f api_post
 
 # ────────────────────────────────────────────────────────────────────
-# BUG-123 (#114): mr-merge returns HTTP 404 on this GitLab instance even
-# for approved, mergeable MRs. Safe probes (wrong-sha PUT returns 409, no
-# merge performed) proved the /merge route is method-sensitive here: PUT
-# reaches the merge handler, POST 404s. The wrapper now issues PUT.
-# Regression tests below stub the api_* helpers — no real merges, no
-# network — and exercise the REAL shipped cmd_mr_merge.
-#   — TEST 16: cmd_mr_merge issues PUT (not POST) to .../merge
-#   — TEST 17: PUT 200 merged-state success path prints state + skips cleanup
-#   — TEST 18: PUT 409 (sha mismatch / not mergeable) fails with HTTP in error
-#   — TEST 19: endpoint construction encodes nested project paths correctly;
-#     404 diagnostics include safe endpoint/status/body context, never PATs.
-# ────────────────────────────────────────────────────────────────────
+# #114 method, endpoint, and error assertions run with the #166 fixture below.
 
-print "\nTEST 16 (#114): cmd_mr_merge sends PUT (not POST) to /merge endpoint"
-# Restore REAL cmd_mr_merge in case earlier stubs lingered, then intercept
-# BOTH verbs and record which one the shipped code actually calls.
-set +e
-unset -f api_put api_post 2>/dev/null
-set -e
-source "$WRAPPER" help >/dev/null
-_merge_calls=""
-api_put()  { _merge_calls="$1|PUT"; _API_STATUS=200; _API_RESPONSE='{"state":"merged","merged_at":"2026-11-05T00:00:00Z","source_branch":"feature/x"}'; }
-api_post() { _merge_calls="$1|POST"; _API_STATUS=200; _API_RESPONSE='{"state":"merged","merged_at":"2026-11-05T00:00:00Z","source_branch":"feature/x"}'; }
-get_pat()  { print "testpat"; }
-export OELITE_HUMAN=1
-cmd_mr_merge oelite/coding-standards 999 emma >/dev/null 2>&1 || true
-ENDPOINT="${_merge_calls%%|*}"; VERB="${_merge_calls##*|}"
-if [[ "$VERB" == "PUT" && "$ENDPOINT" == "/projects/oelite%2Fcoding-standards/merge_requests/999/merge" ]]; then
-  pass "cmd_mr_merge issues PUT to /projects/<enc>/merge_requests/<iid>/merge"
-else
-  fail "wrong verb/endpoint: verb=$VERB endpoint=$ENDPOINT"
-fi
-if [[ "$ENDPOINT" == *"%2F"* && "$ENDPOINT" != *"/oelite/"* ]]; then
-  pass "nested project path URL-encoded (%2F), no raw slashes in path segment"
-else
-  fail "project path not URL-encoded: $ENDPOINT"
-fi
-_merge_calls=""
-cmd_mr_merge oelite/helios/nexus 93 emma >/dev/null 2>&1 || true
-if [[ "$_merge_calls" == "/projects/oelite%2Fhelios%2Fnexus/merge_requests/93/merge|PUT" ]]; then
-  pass "multi-segment namespace oelite/helios/nexus encoded and IID preserved"
-else
-  fail "Nexus endpoint/IID construction wrong: $_merge_calls"
-fi
-
-print "\nTEST 17 (#114): cmd_mr_merge success path reports merged state"
-# Re-stub with a recording PUT; success branch must print State: merged and
-# must NOT attempt any further verb fallback.
-_merge_calls=""
-api_put()  { _merge_calls="$_merge_calls PUT:$1"; _API_STATUS=200; _API_RESPONSE='{"state":"merged","merged_at":"2026-11-05T00:00:00Z","source_branch":"feature/x"}'; }
-# Call directly (NOT inside $(...)): command substitution runs in a subshell,
-# so mutations to _merge_calls would not propagate to this shell.
-OUT_FILE=$(mktemp)
-cmd_mr_merge oelite/helios/nexus 999 emma >"$OUT_FILE" 2>&1 || true
-OUT="$(<"$OUT_FILE")"; rm -f "$OUT_FILE"
-PUT_COUNT=$(print -r -- "$_merge_calls" | wc -w | tr -d ' ')
-if [[ "$OUT" == *"State:      merged"* && "$OUT" == *"[OK] MR !999 merged by emma"* ]]; then
-  pass "success output shows [OK] merged + State: merged"
-else
-  fail "success output wrong: $OUT"
-fi
-if [[ "$PUT_COUNT" -eq 1 ]]; then
-  pass "exactly one merge request issued (no redundant fallback on 200)"
-else
-  fail "expected 1 PUT, got $PUT_COUNT ($_merge_calls)"
-fi
-
-print "\nTEST 18 (#114): cmd_mr_merge surfaces precise error on 409 (non-mergeable)"
-api_put()  { _API_STATUS=409; _API_RESPONSE='{"message":"SHA does not match HEAD of source branch: abc123"}'; }
-RC=0
-OUT="$(cmd_mr_merge oelite/coding-standards 999 emma 2>&1)" || RC=$?
-if [[ $RC -eq 1 && "$OUT" == *"HTTP 409"* && "$OUT" == *"SHA does not match"* ]]; then
-  pass "409 fails with exit 1 and body context (no silent success, no issue side-effects)"
-else
-  fail "409 handling wrong (rc=$RC, out=$OUT)"
-fi
-
-print "\nTEST 19 (#114): merge error diagnostics never expose PAT material"
-# The error path prints HTTP status + response body only. Assert no token-
-# shaped secret appears in output for a failing call.
-api_put()  { _API_STATUS=404; _API_RESPONSE='{"error":"404 Not Found"}'; }
-RC=0
-OUT="$(cmd_mr_merge oelite/coding-standards 999 emma 2>&1)" || RC=$?
-if [[ $RC -eq 1 && "$OUT" == *"HTTP 404"* ]] && ! print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
-  pass "404 error includes endpoint context/status without any token leak"
-else
-  fail "404 diagnostics wrong or token leaked (rc=$RC, out=$OUT)"
-fi
 print "\nTEST 20 (#1809): upstream verification removes protected tracking"
 git -C "$TMPROOT" worktree add -q -b feature/upstream-unsafe "$TMPROOT/.worktrees/unsafe-1809"
 git -C "$TMPROOT" config branch.feature/upstream-unsafe.remote origin
@@ -879,179 +745,111 @@ fi
 unset -f api_get api_post api_put get_pat 2>/dev/null || true
 
 # ────────────────────────────────────────────────────────────────────
-# TASK-MR-REVIEWED-SHA (#166): --sha binds immediate mr-merge to an
-# explicitly reviewed source HEAD via GitLab's native merge `sha`
-# precondition. Offline only: api_put / get_pat are stubbed, so no
-# network call and no live merge.
-#   — TEST 38: --sha adds `sha` to the same merge payload as the
-#     existing parameters (all flag orders)
-#   — TEST 39: default invocation keeps the historical payload with NO
-#     sha key (caller compatibility)
-#   — TEST 40: malformed/incomplete --sha input fails closed before
-#     any API request (no truncated, non-hex, or injected values)
-#   — TEST 41: HTTP 409 mismatch fails closed, one PUT only, explicit
-#     mismatch diagnostic
-#   — TEST 42: HTTP 400 required-sha rejection fails closed
-#   — TEST 43: unknown/invalid flag combinations still rejected
-# ────────────────────────────────────────────────────────────────────
-set +e
-unset -f api_put api_post get_pat 2>/dev/null
-set -e
+# Exercise the production command via in-process transport doubles. The
+# fixture can advance the server head after preflight, at the merge PUT.
+print "\nTEST 38 (#166): reviewed SHA and preservation contract"
 source "$WRAPPER" help >/dev/null
-
-REVIEWED_SHA="00de935e78ca6f24a67c77ac89167023bb799fd3"
-
-print "\nTEST 38 (#166): --sha binds reviewed HEAD in the same merge payload"
-_api_calls=0
-_captured_data=""
-api_put() { _api_calls=$((_api_calls + 1)); _captured_data="$3"; _API_STATUS=200; _API_RESPONSE='{"state":"merged","merged_at":"2026-11-23T00:00:00Z","source_branch":"feature/x"}'; }
-get_pat() { print "testpat"; }
-export OELITE_HUMAN=1
-
-_captured_data=""
-cmd_mr_merge oelite/helios/kortex 999 emma --sha "$REVIEWED_SHA" >/dev/null 2>&1 || true
-SHA_PAYLOAD="$_captured_data"
-if [[ "$SHA_PAYLOAD" == *'"sha": "'"$REVIEWED_SHA"'"'* ]]; then
-  pass "--sha payload carries the full reviewed SHA"
-else
-  fail "--sha payload missing/malformed SHA: $SHA_PAYLOAD"
-fi
-if [[ "$SHA_PAYLOAD" == *'"should_remove_source_branch": true'* && "$SHA_PAYLOAD" == *'"squash": false'* ]]; then
-  pass "--sha merges with the pre-existing should_remove_source_branch/squash parameters"
-else
-  fail "--sha dropped existing merge parameters: $SHA_PAYLOAD"
-fi
-if python3 -c 'import json, sys; p=json.loads(sys.argv[1]); assert p.get("sha")=="'"$REVIEWED_SHA"'" and p.get("should_remove_source_branch") is True and p.get("squash") is False' "$SHA_PAYLOAD" 2>/dev/null; then
-  pass "--sha payload is valid JSON with exactly the expected keys"
-else
-  fail "--sha payload is not valid JSON: $SHA_PAYLOAD"
-fi
-
-# Flag order must not drop either the sha or the source-branch choice.
-_captured_data=""
-cmd_mr_merge oelite/helios/kortex 999 emma --keep-source-branch --sha "$REVIEWED_SHA" >/dev/null 2>&1 || true
-if [[ "$_captured_data" == *'"sha": "'"$REVIEWED_SHA"'"'* && "$_captured_data" == *'"should_remove_source_branch": false'* ]]; then
-  pass "--keep-source-branch + --sha compose correctly"
-else
-  fail "--keep-source-branch + --sha payload wrong: $_captured_data"
-fi
-_captured_data=""
-cmd_mr_merge oelite/helios/kortex 999 emma --sha "$REVIEWED_SHA" --keep-source-branch >/dev/null 2>&1 || true
-if [[ "$_captured_data" == *'"sha": "'"$REVIEWED_SHA"'"'* && "$_captured_data" == *'"should_remove_source_branch": false'* ]]; then
-  pass "--sha + --keep-source-branch (reversed order) composes correctly"
-else
-  fail "reversed-order payload wrong: $_captured_data"
-fi
-
-print "\nTEST 39 (#166): no --sha keeps the historical payload (no sha key)"
-_captured_data=""
-cmd_mr_merge oelite/helios/kortex 999 emma >/dev/null 2>&1 || true
-if [[ "$_captured_data" == *'"should_remove_source_branch": true'* && "$_captured_data" != *'"sha"'* ]]; then
-  pass "callers that omit --sha send no sha precondition (compatible)"
-else
-  fail "default payload changed unexpectedly: $_captured_data"
-fi
-
-print "\nTEST 40 (#166): malformed/incomplete --sha fails closed before any API call"
-# A repeated --sha could silently let the first reviewed SHA be overwritten;
-# the wrapper must refuse it instead of guessing.
-_api_calls=0
-RC=0
-OUT="$(cmd_mr_merge oelite/helios/kortex 999 emma --sha "$REVIEWED_SHA" --sha 1111111111111111111111111111111111111111 2>&1)" || RC=$?
-if [[ $RC -eq 1 && $_api_calls -eq 0 && "$OUT" == *"may be supplied only once"* ]]; then
-  pass "repeated --sha rejected before API (ambiguous review binding)"
-else
-  fail "repeated --sha not rejected (rc=$RC calls=$_api_calls): $OUT"
-fi
-api_put() { _api_calls=$((_api_calls + 1)); _captured_data="$3"; _API_STATUS=200; _API_RESPONSE='{"state":"merged"}'; }
-_invalid_cases=(
-  "abc123"
-  "${REVIEWED_SHA:0:39}"
-  "${REVIEWED_SHA}zz"
-  "SHA WITH SPACES${REVIEWED_SHA}"
-  "'; DROP TABLE merges; --"
-  '{"sha":"'"$REVIEWED_SHA"'"}'
-)
-for bad in "${_invalid_cases[@]}"; do
-  _api_calls=0
-  RC=0
-  OUT="$(cmd_mr_merge oelite/helios/kortex 999 emma --sha "$bad" 2>&1)" || RC=$?
-  if [[ $RC -eq 1 && $_api_calls -eq 0 && "$OUT" == *"--sha must be a full 40-character"* ]]; then
-    pass "invalid --sha rejected before API: [${bad}]"
-  else
-    fail "invalid --sha accepted or reached API (rc=$RC calls=$_api_calls): [${bad}] :: $OUT"
+unset OELITE_HUMAN
+REVIEWED_SHA=1234567890abcdef1234567890abcdef12345678
+MOVED_SHA=abcdef1234567890abcdef1234567890abcdef12
+MERGE_TREE="$TMPROOT/.worktrees/ethan-166"
+git -C "$TMPROOT" worktree add -q -b feature/merge-fixture "$MERGE_TREE"
+print -r -- 'keep untracked work' > "$MERGE_TREE/untracked"
+MERGE_REFS=$(git -C "$TMPROOT" show-ref)
+MERGE_TREES=$(git -C "$TMPROOT" worktree list --porcelain)
+get_pat() { print 'testpat'; }
+api_get() {
+  calls+=("GET:$1")
+  _API_STATUS=200
+  _API_RESPONSE="{\"sha\":\"$server_sha\"}"
+}
+api_put() {
+  calls+=("PUT:$1")
+  payload="$3"
+  if [[ "$scenario" == race ]]; then server_sha="$MOVED_SHA"; fi
+  local sent_sha
+  sent_sha=$(printf '%s' "$payload" | json_scalar sha '')
+  if [[ "$sent_sha" != "$server_sha" ]]; then
+    _API_STATUS=409
+    _API_RESPONSE='{"message":"SHA does not match HEAD of source branch"}'
+    return 0
   fi
+  _API_STATUS=200
+  _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$server_sha\",\"source_branch\":\"feature/merge-fixture\"}"
+  case "$scenario" in
+    pending) _API_RESPONSE="{\"state\":\"opened\",\"sha\":\"$server_sha\"}" ;;
+    unverified) _API_RESPONSE='{"state":"merged"}' ;;
+    400|404) _API_STATUS="$scenario"; _API_RESPONSE='{}' ;;
+    transport) return 56 ;;
+  esac
+}
+api_post() { calls+=("POST:$1"); return 99; }
+api_call() { calls+=("unexpected:$1"); return 99; }
+cleanup_local_worktree_for_branch() { calls+=(cleanup); return 99; }
+cmd_worktree_cleanup() { calls+=(cleanup); return 99; }
+
+merge_case() {
+  scenario="$1"
+  local expected_rc="$2" expected_diagnostic="$3" expected_calls="$4"
+  shift 4
+  server_sha="$REVIEWED_SHA"
+  case "$scenario" in
+    moved) server_sha="$MOVED_SHA" ;;
+    missing-head) server_sha='' ;;
+    malformed-head) server_sha='not-a-sha' ;;
+  esac
+  calls=() payload='' RC=0
+  cmd_mr_merge oelite/test/project 999 "$@" >"$TMPROOT/merge-output" 2>&1 || RC=$?
+  OUT=$(<"$TMPROOT/merge-output")
+  local endpoint=/projects/oelite%2Ftest%2Fproject/merge_requests/999 want_calls
+  case "$expected_calls" in
+    none) want_calls='' ;;
+    read) want_calls="GET:$endpoint" ;;
+    merge) want_calls="GET:$endpoint PUT:$endpoint/merge" ;;
+    conflict) want_calls="GET:$endpoint PUT:$endpoint/merge GET:$endpoint" ;;
+  esac
+  if [[ "$RC" == "$expected_rc" && "$OUT" == *"$expected_diagnostic"* && "${(j: :)calls}" == "$want_calls" ]] &&
+     { [[ "$expected_rc" == 0 ]] || [[ "$OUT" != *'[OK]'* ]]; } &&
+     [[ "$(git -C "$TMPROOT" show-ref)" == "$MERGE_REFS" &&
+        "$(git -C "$TMPROOT" worktree list --porcelain)" == "$MERGE_TREES" &&
+        "$(<"$MERGE_TREE/untracked")" == 'keep untracked work' ]]; then
+    pass "$scenario: expected result, transport sequence and local preservation"
+  else
+    fail "$scenario: rc=$RC calls=${(j: :)calls} output=$OUT"
+  fi
+  if [[ "$expected_calls" == merge || "$expected_calls" == conflict ]]; then
+    if python3 -c 'import json, sys; assert json.loads(sys.argv[1]) == {"sha": sys.argv[2], "should_remove_source_branch": False, "squash": False, "auto_merge": False}' "$payload" "$REVIEWED_SHA"; then
+      pass "$scenario: merge PUT carries only the expected guarded, non-deleting payload"
+    else
+      fail "$scenario: incorrect merge payload: $payload"
+    fi
+  fi
+}
+
+merge_case matching 0 '[OK] MR !999 merged by emma' merge emma --sha "$REVIEWED_SHA"
+merge_case preserve-flags 0 'Source branch and local worktrees preserved' merge --keep-source-branch --sha "${REVIEWED_SHA:u}" --preserve-worktree
+merge_case absent 1 'Supply --sha' none emma
+merge_case delete 1 'handle deletion separately' none emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case dangling 1 'full 40-character' none emma --sha
+for bad in '' abc123 "${REVIEWED_SHA}a" "${REVIEWED_SHA%?}z" "$REVIEWED_SHA"$'\n' '{"sha":"invalid"}'; do
+  merge_case malformed 1 'full 40-character' none emma --sha "$bad"
 done
-_api_calls=0
-RC=0
-cmd_mr_merge oelite/helios/kortex 999 emma --sha '' >"$TMPROOT/merge-output" 2>&1 || RC=$?
-OUT="$(<"$TMPROOT/merge-output")"
-if [[ $RC -eq 1 && $_api_calls -eq 0 && "$OUT" == *"--sha must be a full 40-character hexadecimal SHA-1"* ]]; then
-  pass "empty --sha rejected before API"
-else
-  fail "empty --sha not rejected (rc=$RC calls=$_api_calls, out=$OUT)"
-fi
-
-print "\nTEST 41 (#166): HTTP 409 SHA mismatch fails closed with no fallback"
-_puts=0
-api_put()  { _puts=$((_puts + 1)); _API_STATUS=409; _API_RESPONSE='{"message":"SHA does not match HEAD of source branch"}'; }
-get_pat()  { print "testpat"; }
-T41=$(mktemp)
-RC=0
-cmd_mr_merge oelite/uranus/origin-auth 1429 emma --sha "$REVIEWED_SHA" >"$T41" 2>&1 || RC=$?
-OUT="$(<"$T41")"; rm -f "$T41"
-if [[ $RC -eq 1 && $_puts -eq 1 ]]; then
-  pass "mismatch exits 1 after exactly one PUT (no retry/fallback)"
-else
-  fail "mismatch handling let a fallback happen (rc=$RC puts=$_puts)"
-fi
-if [[ "$OUT" == *"does not match the MR source HEAD"* && "$OUT" == *"HTTP 409"* ]]; then
-  pass "mismatch diagnostic names the server-side precondition explicitly"
-else
-  fail "mismatch diagnostic missing: $OUT"
-fi
-if [[ "$OUT" != *"[OK] MR"* ]]; then
-  pass "mismatch never reports a successful merge"
-else
-  fail "mismatch reported success: $OUT"
-fi
-
-print "\nTEST 42 (#166): HTTP 400 required-sha rejection fails closed"
-_puts=0
-api_put() { _puts=$((_puts + 1)); _API_STATUS=400; _API_RESPONSE='{"message":"SHA must be provided when merging"}'; }
-RC=0
-T42=$(mktemp)
-cmd_mr_merge oelite/uranus/origin-auth 1429 emma --sha "$REVIEWED_SHA" >"$T42" 2>&1 || RC=$?
-OUT="$(<"$T42")"; rm -f "$T42"
-if [[ $RC -eq 1 && $_puts -eq 1 && "$OUT" == *"server-side SHA requirement"* && "$OUT" != *"[OK] MR"* ]]; then
-  pass "400 rejection fails closed (one PUT, explicit diagnostic, no success claim)"
-else
-  fail "400 handling wrong (rc=$RC puts=$_puts out=$OUT)"
-fi
-
-print "\nTEST 43 (#166): invalid options still rejected with --sha present"
-RC=0
-OUT="$(cmd_mr_merge oelite/helios/kortex 999 emma --bogus --sha "$REVIEWED_SHA" 2>&1)" || RC=$?
-if [[ $RC -eq 1 && "$OUT" == *"Unknown option"* ]]; then
-  pass "unknown flag rejected regardless of --sha"
-else
-  fail "unknown flag accepted: $OUT"
-fi
-RC=0
-OUT="$(cmd_mr_merge oelite/helios/kortex 999 nosuchagent --sha "$REVIEWED_SHA" 2>&1)" || RC=$?
-if [[ $RC -eq 1 && "$OUT" == *"Unknown agent"* ]]; then
-  pass "unknown agent rejected regardless of --sha"
-else
-  fail "unknown agent accepted: $OUT"
-fi
+merge_case duplicate 1 'only once' none emma --sha "$REVIEWED_SHA" --sha "$MOVED_SHA"
+merge_case unknown-agent 1 'Unknown agent' none nosuchagent --sha "$REVIEWED_SHA"
+merge_case moved 1 "expected SHA $REVIEWED_SHA; observed SHA $MOVED_SHA" read emma --sha "$REVIEWED_SHA"
+merge_case missing-head 1 'observed SHA unavailable' read emma --sha "$REVIEWED_SHA"
+merge_case malformed-head 1 'observed SHA unavailable' read emma --sha "$REVIEWED_SHA"
+merge_case race 1 "(HTTP 409): expected SHA $REVIEWED_SHA; observed SHA $MOVED_SHA" conflict emma --sha "$REVIEWED_SHA"
+merge_case 400 1 'HTTP 400' merge emma --sha "$REVIEWED_SHA"
+merge_case 404 1 'HTTP 404' merge emma --sha "$REVIEWED_SHA"
 if ! print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
-  pass "--sha error surfaces contain no token material"
+  pass 'merge rejection does not disclose PAT material'
 else
-  fail "token leaked in --sha error output"
+  fail 'merge rejection disclosed PAT material'
 fi
-
-unset -f api_get api_post api_put get_pat 2>/dev/null || true
-unset OELITE_HUMAN 2>/dev/null || true
+merge_case pending 1 'Merge not confirmed' merge emma --sha "$REVIEWED_SHA"
+merge_case unverified 1 'observed SHA unavailable' merge emma --sha "$REVIEWED_SHA"
+merge_case transport 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA"
 
 print ""
 print "════════════════════════════════════"
