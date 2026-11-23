@@ -757,15 +757,18 @@ git -C "$TMPROOT" worktree add -q -b feature/merge-fixture "$MERGE_TREE"
 print -r -- 'keep untracked work' > "$MERGE_TREE/untracked"
 MERGE_REFS=$(git -C "$TMPROOT" show-ref)
 MERGE_TREES=$(git -C "$TMPROOT" worktree list --porcelain)
+MERGE_CALL_LOG="$TMPROOT/merge-calls"
+MERGE_PAYLOAD_LOG="$TMPROOT/merge-payload"
 get_pat() { print 'testpat'; }
 api_get() {
-  calls+=("GET:$1")
+  print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
   _API_STATUS=200
   _API_RESPONSE="{\"sha\":\"$server_sha\"}"
 }
 api_put() {
-  calls+=("PUT:$1")
+  print -r -- "PUT:$1" >> "$MERGE_CALL_LOG"
   payload="$3"
+  print -r -- "$payload" > "$MERGE_PAYLOAD_LOG"
   if [[ "$scenario" == race ]]; then server_sha="$MOVED_SHA"; fi
   local sent_sha
   sent_sha=$(printf '%s' "$payload" | json_scalar sha '')
@@ -779,14 +782,16 @@ api_put() {
   case "$scenario" in
     pending) _API_RESPONSE="{\"state\":\"opened\",\"sha\":\"$server_sha\"}" ;;
     unverified) _API_RESPONSE='{"state":"merged"}' ;;
+    wrong-result-sha) _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$MOVED_SHA\"}" ;;
+    malformed-result) _API_RESPONSE='{' ;;
     400|404) _API_STATUS="$scenario"; _API_RESPONSE='{}' ;;
     transport) return 56 ;;
   esac
 }
-api_post() { calls+=("POST:$1"); return 99; }
-api_call() { calls+=("unexpected:$1"); return 99; }
-cleanup_local_worktree_for_branch() { calls+=(cleanup); return 99; }
-cmd_worktree_cleanup() { calls+=(cleanup); return 99; }
+api_post() { print -r -- "POST:$1" >> "$MERGE_CALL_LOG"; return 99; }
+api_call() { print -r -- "unexpected:$1" >> "$MERGE_CALL_LOG"; return 99; }
+cleanup_local_worktree_for_branch() { print -r -- cleanup >> "$MERGE_CALL_LOG"; return 99; }
+cmd_worktree_cleanup() { print -r -- cleanup >> "$MERGE_CALL_LOG"; return 99; }
 
 merge_case() {
   scenario="$1"
@@ -798,9 +803,10 @@ merge_case() {
     missing-head) server_sha='' ;;
     malformed-head) server_sha='not-a-sha' ;;
   esac
-  calls=() payload='' RC=0
-  cmd_mr_merge oelite/test/project 999 "$@" >"$TMPROOT/merge-output" 2>&1 || RC=$?
-  OUT=$(<"$TMPROOT/merge-output")
+  : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"
+  payload='' RC=0
+  OUT=$(cd "$TMPROOT" && cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
+  calls=("${(@f)$(<"$MERGE_CALL_LOG")}")
   local endpoint=/projects/oelite%2Ftest%2Fproject/merge_requests/999 want_calls
   case "$expected_calls" in
     none) want_calls='' ;;
@@ -818,10 +824,11 @@ merge_case() {
     fail "$scenario: rc=$RC calls=${(j: :)calls} output=$OUT"
   fi
   if [[ "$expected_calls" == merge || "$expected_calls" == conflict ]]; then
-    if python3 -c 'import json, sys; assert json.loads(sys.argv[1]) == {"sha": sys.argv[2], "should_remove_source_branch": False, "squash": False, "auto_merge": False}' "$payload" "$REVIEWED_SHA"; then
-      pass "$scenario: merge PUT carries only the expected guarded, non-deleting payload"
+    if [[ -s "$MERGE_PAYLOAD_LOG" ]] &&
+       python3 -c 'import json, sys; assert json.loads(sys.argv[1]) == {"sha": sys.argv[2], "should_remove_source_branch": False, "squash": False, "auto_merge": False}' "$(<"$MERGE_PAYLOAD_LOG")" "$REVIEWED_SHA"; then
+      pass "$scenario: merge PUT carries the reviewed SHA and non-deleting flags"
     else
-      fail "$scenario: incorrect merge payload: $payload"
+      fail "$scenario: incorrect or missing merge payload: $(<"$MERGE_PAYLOAD_LOG")"
     fi
   fi
 }
@@ -849,6 +856,8 @@ else
 fi
 merge_case pending 1 'Merge not confirmed' merge emma --sha "$REVIEWED_SHA"
 merge_case unverified 1 'observed SHA unavailable' merge emma --sha "$REVIEWED_SHA"
+merge_case wrong-result-sha 1 "observed SHA $MOVED_SHA" merge emma --sha "$REVIEWED_SHA"
+merge_case malformed-result 1 'Merge not confirmed' merge emma --sha "$REVIEWED_SHA"
 merge_case transport 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA"
 
 print ""
