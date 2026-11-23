@@ -764,12 +764,16 @@ api_get() {
   print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
   _API_STATUS=200
   _API_RESPONSE="{\"sha\":\"$server_sha\"}"
+  case "$scenario" in
+    duplicate-head) _API_RESPONSE="{\"sha\":\"$MOVED_SHA\",\"sha\":\"$server_sha\"}" ;;
+    conflicting-head) _API_RESPONSE="{\"sha\":\"$server_sha\",\"diff_refs\":{\"head_sha\":\"$MOVED_SHA\"}}" ;;
+  esac
 }
 api_put() {
   print -r -- "PUT:$1" >> "$MERGE_CALL_LOG"
   payload="$3"
   print -r -- "$payload" > "$MERGE_PAYLOAD_LOG"
-  if [[ "$scenario" == race ]]; then server_sha="$MOVED_SHA"; fi
+  if [[ "$scenario" == race || "$scenario" == race-expect-sha ]]; then server_sha="$MOVED_SHA"; fi
   local sent_sha
   sent_sha=$(printf '%s' "$payload" | json_scalar sha '')
   if [[ "$sent_sha" != "$server_sha" ]]; then
@@ -784,27 +788,34 @@ api_put() {
     unverified) _API_RESPONSE='{"state":"merged"}' ;;
     wrong-result-sha) _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$MOVED_SHA\"}" ;;
     malformed-result) _API_RESPONSE='{' ;;
+    delete-failed) _API_STATUS=422; _API_RESPONSE='{}' ;;
     400|404) _API_STATUS="$scenario"; _API_RESPONSE='{}' ;;
     transport) return 56 ;;
   esac
 }
 api_post() { print -r -- "POST:$1" >> "$MERGE_CALL_LOG"; return 99; }
 api_call() { print -r -- "unexpected:$1" >> "$MERGE_CALL_LOG"; return 99; }
-cleanup_local_worktree_for_branch() { print -r -- cleanup >> "$MERGE_CALL_LOG"; return 99; }
+get_gitlab_project_path() { print -r -- oelite/test/project; }
+cleanup_local_worktree_for_branch() { print -r -- "cleanup:$2:$3:$4" >> "$MERGE_CALL_LOG"; }
 cmd_worktree_cleanup() { print -r -- cleanup >> "$MERGE_CALL_LOG"; return 99; }
 
 merge_case() {
   scenario="$1"
-  local expected_rc="$2" expected_diagnostic="$3" expected_calls="$4"
+  local expected_rc="$2" expected_diag="$3" expected_calls="$4"
   shift 4
   server_sha="$REVIEWED_SHA"
   case "$scenario" in
-    moved) server_sha="$MOVED_SHA" ;;
+    moved|moved-expect-sha) server_sha="$MOVED_SHA" ;;
     missing-head) server_sha='' ;;
     malformed-head) server_sha='not-a-sha' ;;
   esac
+  local delete=0 preserve=0 arg
+  for arg in "$@"; do
+    [[ "$arg" == --delete-source-branch ]] && delete=1
+    [[ "$arg" == --preserve-worktree ]] && preserve=1
+  done
   : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"
-  payload='' RC=0
+  RC=0
   OUT=$(cd "$TMPROOT" && cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
   calls=("${(@f)$(<"$MERGE_CALL_LOG")}")
   local endpoint=/projects/oelite%2Ftest%2Fproject/merge_requests/999 want_calls
@@ -814,39 +825,59 @@ merge_case() {
     merge) want_calls="GET:$endpoint PUT:$endpoint/merge" ;;
     conflict) want_calls="GET:$endpoint PUT:$endpoint/merge GET:$endpoint" ;;
   esac
-  if [[ "$RC" == "$expected_rc" && "$OUT" == *"$expected_diagnostic"* && "${(j: :)calls}" == "$want_calls" ]] &&
+  local expect_cleanup=no
+  if [[ "$delete" == 1 && "$preserve" == 0 && "$expected_calls" == merge && "$expected_rc" == 0 ]]; then
+    expect_cleanup=yes
+    want_calls+=" cleanup:feature/merge-fixture:true:$REVIEWED_SHA"
+  fi
+  if [[ "$RC" == "$expected_rc" && "$OUT" == *"$expected_diag"* && "${(j: :)calls}" == "$want_calls" ]] &&
      { [[ "$expected_rc" == 0 ]] || [[ "$OUT" != *'[OK]'* ]]; } &&
      [[ "$(git -C "$TMPROOT" show-ref)" == "$MERGE_REFS" &&
         "$(git -C "$TMPROOT" worktree list --porcelain)" == "$MERGE_TREES" &&
         "$(<"$MERGE_TREE/untracked")" == 'keep untracked work' ]]; then
-    pass "$scenario: expected result, transport sequence and local preservation"
+    pass "$scenario: rc, transport sequence and local preservation"
   else
     fail "$scenario: rc=$RC calls=${(j: :)calls} output=$OUT"
   fi
   if [[ "$expected_calls" == merge || "$expected_calls" == conflict ]]; then
+    local want_remove=False
+    [[ "$delete" == 1 ]] && want_remove=True
     if [[ -s "$MERGE_PAYLOAD_LOG" ]] &&
-       python3 -c 'import json, sys; assert json.loads(sys.argv[1]) == {"sha": sys.argv[2], "should_remove_source_branch": False, "squash": False, "auto_merge": False}' "$(<"$MERGE_PAYLOAD_LOG")" "$REVIEWED_SHA"; then
-      pass "$scenario: merge PUT carries the reviewed SHA and non-deleting flags"
+       python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["sha"]==sys.argv[2] and p["should_remove_source_branch"] is json.loads(sys.argv[3]) and p["squash"] is False and p["auto_merge"] is False' "$(<"$MERGE_PAYLOAD_LOG")" "$REVIEWED_SHA" "$want_remove"; then
+      pass "$scenario: merge PUT carries reviewed SHA and the expected branch flag"
     else
       fail "$scenario: incorrect or missing merge payload: $(<"$MERGE_PAYLOAD_LOG")"
     fi
+  fi
+  if [[ "$expect_cleanup" == yes ]]; then
+    [[ "${calls[@]}" == *"cleanup:feature/merge-fixture:true:$REVIEWED_SHA"* ]] && pass "$scenario: opt-in cleanup ran once at the reviewed SHA" || fail "$scenario: opt-in cleanup missing"
+  else
+    [[ "${(j: :)calls}" != *'cleanup'* ]] && pass "$scenario: no cleanup on this path" || fail "$scenario: unexpected cleanup"
   fi
 }
 
 merge_case matching 0 '[OK] MR !999 merged by emma' merge emma --sha "$REVIEWED_SHA"
 merge_case preserve-flags 0 'Source branch and local worktrees preserved' merge --keep-source-branch --sha "${REVIEWED_SHA:u}" --preserve-worktree
-merge_case absent 1 'Supply --sha' none emma
-merge_case delete 1 'handle deletion separately' none emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case matching-expect-sha 0 '[OK] MR !999 merged by emma' merge emma --expect-sha "$REVIEWED_SHA"
+merge_case delete 0 'Source SHA' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case delete-preserve 0 'Local worktrees preserved' merge --delete-source-branch --preserve-worktree --sha "$REVIEWED_SHA"
+merge_case delete-failed 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case absent 1 'Supply --expect-sha or --sha' none emma
 merge_case dangling 1 'full 40-character' none emma --sha
 for bad in '' abc123 "${REVIEWED_SHA}a" "${REVIEWED_SHA%?}z" "$REVIEWED_SHA"$'\n' '{"sha":"invalid"}'; do
   merge_case malformed 1 'full 40-character' none emma --sha "$bad"
 done
 merge_case duplicate 1 'only once' none emma --sha "$REVIEWED_SHA" --sha "$MOVED_SHA"
+merge_case duplicate-mixed 1 'only once' none emma --expect-sha "$REVIEWED_SHA" --sha "$MOVED_SHA"
 merge_case unknown-agent 1 'Unknown agent' none nosuchagent --sha "$REVIEWED_SHA"
 merge_case moved 1 "expected SHA $REVIEWED_SHA; observed SHA $MOVED_SHA" read emma --sha "$REVIEWED_SHA"
+merge_case moved-expect-sha 1 "expected SHA $REVIEWED_SHA; observed SHA $MOVED_SHA" read emma --expect-sha "$REVIEWED_SHA"
 merge_case missing-head 1 'observed SHA unavailable' read emma --sha "$REVIEWED_SHA"
 merge_case malformed-head 1 'observed SHA unavailable' read emma --sha "$REVIEWED_SHA"
+merge_case duplicate-head 1 'observed SHA unavailable' read emma --sha "$REVIEWED_SHA"
+merge_case conflicting-head 1 'observed SHA unavailable' read emma --sha "$REVIEWED_SHA"
 merge_case race 1 "(HTTP 409): expected SHA $REVIEWED_SHA; observed SHA $MOVED_SHA" conflict emma --sha "$REVIEWED_SHA"
+merge_case race-expect-sha 1 "(HTTP 409): expected SHA $REVIEWED_SHA; observed SHA $MOVED_SHA" conflict emma --expect-sha "$REVIEWED_SHA"
 merge_case 400 1 'HTTP 400' merge emma --sha "$REVIEWED_SHA"
 merge_case 404 1 'HTTP 404' merge emma --sha "$REVIEWED_SHA"
 if ! print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then

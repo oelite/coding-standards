@@ -1515,6 +1515,7 @@ except Exception:
 
 cleanup_local_worktree_for_branch() {
   local root="$1" branch="$2" delete_source_branch="$3"
+  local reviewed_sha="${4:-}"
   [[ -z "$branch" ]] && return 0
   # ISSUE #463 (oelite/helios/kortex): default to true when the caller does not
   # pass the flag (legacy call sites).
@@ -1569,6 +1570,26 @@ cleanup_local_worktree_for_branch() {
     fi
   fi
   # ── END ISSUE #463 gates ────────────────────────────────────────────────
+
+  if [[ -n "$reviewed_sha" ]]; then
+    # Immediate-merge opt-in: remove only a clean checkout whose local branch
+    # still points at the reviewed commit. No force removal, no pruning.
+    local ref="refs/heads/$branch" tip clean_path changes
+    git check-ref-format "$ref" || return 0
+    tip=$(git -C "$root" show-ref --hash --verify "$ref") || return 0
+    [[ "$tip" == "$reviewed_sha" ]] || return 0
+    clean_path=$(git -C "$root" worktree list --porcelain | awk -v ref="$ref" '
+      /^worktree / { path=substr($0,10) }
+      $0 == "branch " ref { print path }
+    ') || return 0
+    [[ -n "$clean_path" && "$clean_path" != "$root" && "$clean_path" != *$'\n'* ]] || return 0
+    changes=$(git -C "$clean_path" status --porcelain --untracked-files=all --ignored) || return 0
+    [[ -z "$changes" ]] || { echo "[SKIP] Local worktree has changes: $branch"; return 0; }
+    if git -C "$root" worktree remove -- "$clean_path"; then
+      git -C "$root" update-ref -d "$ref" "$reviewed_sha" || echo "[SKIP] Local branch moved: $branch"
+    fi
+    return 0
+  fi
 
   local wt_path
   # FIX #49 (audit): avoid `| head -1` under pipefail; awk prints only the
@@ -3943,13 +3964,27 @@ print("  Web URL:   {}".format(pipeline.get("web_url", "")))
 mr_merge_response_sha() {
   python3 -c '
 import json, re, sys
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = value
+    return obj
+
 try:
-    response = json.load(sys.stdin)
+    response = json.load(sys.stdin, object_pairs_hook=unique_object)
 except ValueError:
     sys.exit(1)
 sha = response.get("sha") if isinstance(response, dict) else None
 if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
     sys.exit(1)
+refs = response.get("diff_refs")
+if refs is not None:
+    diff_head = refs.get("head_sha") if isinstance(refs, dict) else None
+    if not isinstance(diff_head, str) or diff_head.lower() != sha.lower():
+        sys.exit(1)
 print(sha.lower())
 '
 }
@@ -3958,6 +3993,7 @@ cmd_mr_merge() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
   local agent=emma expected_sha=""
+  local delete_source_branch=false preserve_worktree=false
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
   [[ "$mr_iid" =~ '^[1-9][0-9]*$' ]] || { echo "[ERROR] MR IID must be a positive integer" >&2; return 1; }
@@ -3968,14 +4004,13 @@ cmd_mr_merge() {
   fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --keep-source-branch|--preserve-worktree) shift ;;
-      --delete-source-branch)
-        echo "[ERROR] mr-merge preserves the source branch; handle deletion separately after verifying the merge." >&2
-        return 1 ;;
-      --sha)
-        [[ -z "$expected_sha" ]] || { echo "[ERROR] --sha may be supplied only once" >&2; return 1; }
+      --delete-source-branch) delete_source_branch=true;  shift ;;
+      --keep-source-branch)   delete_source_branch=false; shift ;;
+      --preserve-worktree)    preserve_worktree=true;     shift ;;
+      --sha|--expect-sha)
+        [[ -z "$expected_sha" ]] || { echo "[ERROR] Supply --sha or --expect-sha only once" >&2; return 1; }
         if [[ ! "${2:-}" =~ '^[0-9a-fA-F]{40}$' ]]; then
-          echo "[ERROR] --sha must be a full 40-character hexadecimal SHA-1" >&2
+          echo "[ERROR] $1 must be a full 40-character hexadecimal SHA-1" >&2
           return 1
         fi
         expected_sha="${2:l}"
@@ -3983,7 +4018,7 @@ cmd_mr_merge() {
       *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
     esac
   done
-  [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
+  [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
   validate_agent "$agent" || return 1
 
   local encoded_path endpoint pat observed_sha data merge_http state
@@ -4003,7 +4038,7 @@ cmd_mr_merge() {
 
   # Only the SHA on the PUT can guard against a push after the read above.
   # The validated hex SHA needs no JSON escaping. Never request branch removal.
-  data=$(printf '{"sha": "%s", "should_remove_source_branch": false, "squash": false, "auto_merge": false}' "$expected_sha")
+  data=$(printf '{"sha": "%s", "should_remove_source_branch": %s, "squash": false, "auto_merge": false}' "$expected_sha" "$delete_source_branch")
   if ! api_put "$endpoint/merge" "$pat" "$data"; then
     echo "[ERROR] Merge request for MR !$mr_iid could not be verified: expected SHA $expected_sha; observed SHA unavailable after PUT. Check mr-status; no retry attempted." >&2
     return 1
@@ -4033,7 +4068,29 @@ cmd_mr_merge() {
   echo "[OK] MR !$mr_iid merged by $agent"
   echo "  State:      $state"
   echo "  Source SHA: $observed_sha"
-  echo "  Source branch and local worktrees preserved."
+  local source_branch
+  source_branch=$(printf '%s' "$_API_RESPONSE" | json_scalar source_branch '')
+
+  # Default preservation on every outcome. Only an explicit opt-in may run the
+  # scoped cleanup, and only after the merge is confirmed above.
+  if [[ "$delete_source_branch" != true ]]; then
+    echo "  Source branch and local worktrees preserved."
+    return 0
+  fi
+  if [[ "$preserve_worktree" == true || -n "${OELITE_HUMAN:-}" ]]; then
+    echo "  Local worktrees preserved."
+    return 0
+  fi
+  local root local_project
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
+  local_project=$(get_gitlab_project_path "$root" 2>/dev/null) || return 0
+  if [[ "$local_project" != "$project_path" || -z "$source_branch" ]]; then
+    echo "[INFO] Local cleanup skipped: source branch or matching checkout unavailable."
+    return 0
+  fi
+  OELITE_CLEANUP_PROJECT_PATH="$project_path" \
+    OELITE_PRESERVE_WORKTREE=false \
+    cleanup_local_worktree_for_branch "$root" "$source_branch" true "$expected_sha"
 }
 
 cmd_mr_close() {
@@ -5447,9 +5504,10 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] --sha <full 40-hex SHA> [--keep-source-branch] [--preserve-worktree]
+  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--keep-source-branch] [--preserve-worktree]
     Merge immediately as the specified agent (default emma).
     Supply the full SHA that was reviewed, not a newly fetched head.
+    --sha is an equivalent spelling; supply exactly one of the two flags.
     The same SHA is checked by GitLab on the merge PUT. A mismatch rejects
     the merge; there is no retry, unconditional fallback, or auto-merge.
     The source branch and worktrees are always preserved. The preservation

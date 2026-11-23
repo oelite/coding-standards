@@ -244,7 +244,7 @@ else
 fi
 
 # ── 5. Help text documents both new commands and omits argv transport ──
-help_out=$(zsh -c "source '$WRAPPER'; help" 2>/dev/null)
+help_out=$(zsh "$WRAPPER" help 2>/dev/null)
 if print -r -- "$help_out" | grep -q "ci-variable-set <project-path>"; then
   pass "help documents ci-variable-set"
 else
