@@ -3993,6 +3993,7 @@ cmd_mr_merge() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
   local agent=emma expected_sha=""
+  local delete_source_branch=false keep_source_branch=false preserve_worktree=false
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
   [[ "$mr_iid" =~ '^[1-9][0-9]*$' ]] || { echo "[ERROR] MR IID must be a positive integer" >&2; return 1; }
