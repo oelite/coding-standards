@@ -3945,17 +3945,30 @@ cmd_mr_merge() {
   local agent="${3:-emma}"
   local delete_source_branch=true
   local preserve_worktree=false
+  local expected_sha=""
 
-  # Optional flags AFTER the positional args (agent). Both flags are accepted
-  # for symmetry; --keep-source-branch is the opt-out for stacked MRs.
+  # Optional flags AFTER the positional args (agent). Both source-branch flags
+  # are accepted for symmetry; --sha binds the merge to an explicitly reviewed
+  # source HEAD commit.
   while [[ $# -gt 3 ]]; do
     case "$4" in
       --delete-source-branch) delete_source_branch=true;  shift ;;
       --keep-source-branch)   delete_source_branch=false; shift ;;
       --preserve-worktree)    preserve_worktree=true;     shift ;;
+      --sha)
+        [[ -z "$expected_sha" ]] || { echo "[ERROR] --sha may be supplied only once" >&2; return 1; }
+        [[ $# -ge 5 ]] || { echo "[ERROR] --sha requires a full 40-character SHA-1" >&2; return 1; }
+        expected_sha="$5"
+        shift 2
+        ;;
       *)               echo "[ERROR] Unknown option: $4" >&2; return 1 ;;
     esac
   done
+
+  if [[ -n "$expected_sha" && ! "$expected_sha" =~ '^[0-9a-fA-F]{40}$' ]]; then
+    echo "[ERROR] --sha must be a full 40-character hexadecimal SHA-1" >&2
+    return 1
+  fi
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
   [[ -z "$mr_iid" ]] && { echo "[ERROR] MR IID required" >&2; return 1; }
@@ -3973,13 +3986,21 @@ cmd_mr_merge() {
   # should_remove_source_branch is sent explicitly (caller's choice, default
   # true) rather than left to GitLab's project-level default, so the merge
   # payload is deterministic regardless of project settings.
+  #
+  # TASK-MR-REVIEWED-SHA (#166): when the caller passes --sha <full 40-hex>,
+  # the reviewed source HEAD is sent as GitLab's native `sha` merge
+  # precondition in the SAME merge request (official GitLab Merge Requests
+  # API). GitLab rejects a mismatch with HTTP 409 and a missing-required-sha
+  # case with HTTP 400; both are surfaced as-is with no retry and no fallback
+  # to an unguarded merge. Callers that omit --sha keep the pre-existing
+  # behavior (no sha key in the payload).
   # INFRA-288 review fix (Grace, MR !91 blocker #1): use STRING EQUALITY,
   # not truthiness — `[[ $delete_source_branch ]]` is always true for a
   # non-empty string, which silently made --keep-source-branch send
   # should_remove_source_branch: true (the exact stacked-MR failure this
   # guard exists to fix).
   local data
-  data=$(python3 -c "import json; print(json.dumps({'should_remove_source_branch': $( [[ "$delete_source_branch" == true ]] && echo True || echo False ), 'squash': False}))")
+  data=$(python3 -c "import json, sys; payload = {'should_remove_source_branch': $( [[ "$delete_source_branch" == true ]] && echo True || echo False ), 'squash': False}; sha = sys.argv[1]; payload.update({'sha': sha} if sha else {}); print(json.dumps(payload))" "$expected_sha")
 
   # This GitLab instance exposes the merge action as PUT. A wrong-sha PUT
   # returns 409 (route exists and merge is rejected), while POST returns 404.
@@ -4023,6 +4044,12 @@ cmd_mr_merge() {
       fi
     fi
   else
+    if [[ "$_API_STATUS" == "409" && -n "$expected_sha" ]]; then
+      echo "[ERROR] GitLab rejected merge: supplied --sha $expected_sha does not match the MR source HEAD (server-side precondition). No fallback attempted." >&2
+    fi
+    if [[ "$_API_STATUS" == "400" && -n "$expected_sha" ]]; then
+      echo "[ERROR] GitLab rejected merge: the supplied --sha was not accepted (server-side SHA requirement). No fallback attempted." >&2
+    fi
     echo "[ERROR] Failed to merge MR !$mr_iid via PUT $OELITE_GITLAB_API/projects/$encoded_path/merge_requests/$mr_iid/merge (HTTP $_API_STATUS)" >&2
     echo "[ERROR] GitLab response: $_API_RESPONSE" >&2
     return 1
@@ -5440,17 +5467,26 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] [--delete-source-branch|--keep-source-branch] [--preserve-worktree]
+  mr-merge <project-path> <mr-iid> [agent] [--delete-source-branch|--keep-source-branch] [--preserve-worktree] [--sha <full 40-hex SHA>]
     Merge a merge request as the specified agent (default emma).
     INFRA-288: source-branch deletion on merge is an explicit caller choice:
       --delete-source-branch  delete the source branch after merge (default)
       --keep-source-branch    keep the source branch (stacked-MR scenarios:
                               another open MR's source = this branch; deleting
                               it would break those downstream MRs)
+    TASK-MR-REVIEWED-SHA (#166): --sha binds the merge to an explicitly
+      reviewed source HEAD commit. When supplied, it is sent as GitLab's
+      native `sha` merge precondition in the same merge request, so the
+      server refuses a merge if the source HEAD changed since review:
+        HTTP 409 "SHA does not match HEAD of source branch" (mismatch)
+        HTTP 400 "SHA must be provided when merging" (required setting)
+      Both are surfaced as-is. There is NO retry or fallback to an unguarded
+      merge. Omit --sha to preserve pre-existing behavior (no sha key).
     This command never issues remote branch deletions itself; branch removal
     is delegated to GitLab's merge handler on a successful merge only.
     Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 grace
     Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 emma --keep-source-branch
+    Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 emma --sha 00de935e78ca6f24a67c77ac89167023bb799fd3
 
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.

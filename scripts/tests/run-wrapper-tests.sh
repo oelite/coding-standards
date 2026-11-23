@@ -878,6 +878,181 @@ fi
 
 unset -f api_get api_post api_put get_pat 2>/dev/null || true
 
+# ────────────────────────────────────────────────────────────────────
+# TASK-MR-REVIEWED-SHA (#166): --sha binds immediate mr-merge to an
+# explicitly reviewed source HEAD via GitLab's native merge `sha`
+# precondition. Offline only: api_put / get_pat are stubbed, so no
+# network call and no live merge.
+#   — TEST 38: --sha adds `sha` to the same merge payload as the
+#     existing parameters (all flag orders)
+#   — TEST 39: default invocation keeps the historical payload with NO
+#     sha key (caller compatibility)
+#   — TEST 40: malformed/incomplete --sha input fails closed before
+#     any API request (no truncated, non-hex, or injected values)
+#   — TEST 41: HTTP 409 mismatch fails closed, one PUT only, explicit
+#     mismatch diagnostic
+#   — TEST 42: HTTP 400 required-sha rejection fails closed
+#   — TEST 43: unknown/invalid flag combinations still rejected
+# ────────────────────────────────────────────────────────────────────
+set +e
+unset -f api_put api_post get_pat 2>/dev/null
+set -e
+source "$WRAPPER" help >/dev/null
+
+REVIEWED_SHA="00de935e78ca6f24a67c77ac89167023bb799fd3"
+
+print "\nTEST 38 (#166): --sha binds reviewed HEAD in the same merge payload"
+_api_calls=0
+_captured_data=""
+api_put() { _api_calls=$((_api_calls + 1)); _captured_data="$3"; _API_STATUS=200; _API_RESPONSE='{"state":"merged","merged_at":"2026-11-23T00:00:00Z","source_branch":"feature/x"}'; }
+get_pat() { print "testpat"; }
+export OELITE_HUMAN=1
+
+_captured_data=""
+cmd_mr_merge oelite/helios/kortex 999 emma --sha "$REVIEWED_SHA" >/dev/null 2>&1 || true
+SHA_PAYLOAD="$_captured_data"
+if [[ "$SHA_PAYLOAD" == *'"sha": "'"$REVIEWED_SHA"'"'* ]]; then
+  pass "--sha payload carries the full reviewed SHA"
+else
+  fail "--sha payload missing/malformed SHA: $SHA_PAYLOAD"
+fi
+if [[ "$SHA_PAYLOAD" == *'"should_remove_source_branch": true'* && "$SHA_PAYLOAD" == *'"squash": false'* ]]; then
+  pass "--sha merges with the pre-existing should_remove_source_branch/squash parameters"
+else
+  fail "--sha dropped existing merge parameters: $SHA_PAYLOAD"
+fi
+if python3 -c 'import json, sys; p=json.loads(sys.argv[1]); assert p.get("sha")=="'"$REVIEWED_SHA"'" and p.get("should_remove_source_branch") is True and p.get("squash") is False' "$SHA_PAYLOAD" 2>/dev/null; then
+  pass "--sha payload is valid JSON with exactly the expected keys"
+else
+  fail "--sha payload is not valid JSON: $SHA_PAYLOAD"
+fi
+
+# Flag order must not drop either the sha or the source-branch choice.
+_captured_data=""
+cmd_mr_merge oelite/helios/kortex 999 emma --keep-source-branch --sha "$REVIEWED_SHA" >/dev/null 2>&1 || true
+if [[ "$_captured_data" == *'"sha": "'"$REVIEWED_SHA"'"'* && "$_captured_data" == *'"should_remove_source_branch": false'* ]]; then
+  pass "--keep-source-branch + --sha compose correctly"
+else
+  fail "--keep-source-branch + --sha payload wrong: $_captured_data"
+fi
+_captured_data=""
+cmd_mr_merge oelite/helios/kortex 999 emma --sha "$REVIEWED_SHA" --keep-source-branch >/dev/null 2>&1 || true
+if [[ "$_captured_data" == *'"sha": "'"$REVIEWED_SHA"'"'* && "$_captured_data" == *'"should_remove_source_branch": false'* ]]; then
+  pass "--sha + --keep-source-branch (reversed order) composes correctly"
+else
+  fail "reversed-order payload wrong: $_captured_data"
+fi
+
+print "\nTEST 39 (#166): no --sha keeps the historical payload (no sha key)"
+_captured_data=""
+cmd_mr_merge oelite/helios/kortex 999 emma >/dev/null 2>&1 || true
+if [[ "$_captured_data" == *'"should_remove_source_branch": true'* && "$_captured_data" != *'"sha"'* ]]; then
+  pass "callers that omit --sha send no sha precondition (compatible)"
+else
+  fail "default payload changed unexpectedly: $_captured_data"
+fi
+
+print "\nTEST 40 (#166): malformed/incomplete --sha fails closed before any API call"
+# A repeated --sha could silently let the first reviewed SHA be overwritten;
+# the wrapper must refuse it instead of guessing.
+_api_calls=0
+RC=0
+OUT="$(cmd_mr_merge oelite/helios/kortex 999 emma --sha "$REVIEWED_SHA" --sha 1111111111111111111111111111111111111111 2>&1)" || RC=$?
+if [[ $RC -eq 1 && $_api_calls -eq 0 && "$OUT" == *"may be supplied only once"* ]]; then
+  pass "repeated --sha rejected before API (ambiguous review binding)"
+else
+  fail "repeated --sha not rejected (rc=$RC calls=$_api_calls): $OUT"
+fi
+api_put() { _api_calls=$((_api_calls + 1)); _captured_data="$3"; _API_STATUS=200; _API_RESPONSE='{"state":"merged"}'; }
+_invalid_cases=(
+  "abc123"
+  "${REVIEWED_SHA:0:39}"
+  "${REVIEWED_SHA}zz"
+  "SHA WITH SPACES${REVIEWED_SHA}"
+  "'; DROP TABLE merges; --"
+  '{"sha":"'"$REVIEWED_SHA"'"}'
+)
+for bad in "${_invalid_cases[@]}"; do
+  _api_calls=0
+  RC=0
+  OUT="$(cmd_mr_merge oelite/helios/kortex 999 emma --sha "$bad" 2>&1)" || RC=$?
+  if [[ $RC -eq 1 && $_api_calls -eq 0 && "$OUT" == *"--sha must be a full 40-character"* ]]; then
+    pass "invalid --sha rejected before API: [${bad}]"
+  else
+    fail "invalid --sha accepted or reached API (rc=$RC calls=$_api_calls): [${bad}] :: $OUT"
+  fi
+done
+# A dangling --sha with no value is refused as well.
+_api_calls=0
+RC=0
+OUT="$(cmd_mr_merge oelite/helios/kortex 999 emma --sha 2>&1)" || RC=$?
+if [[ $RC -eq 1 && $_api_calls -eq 0 && "$OUT" == *"--sha requires a full 40-character SHA-1"* ]]; then
+  pass "dangling --sha rejected before API"
+else
+  fail "dangling --sha not rejected (rc=$RC calls=$_api_calls, out=$OUT)"
+fi
+
+print "\nTEST 41 (#166): HTTP 409 SHA mismatch fails closed with no fallback"
+_puts=0
+api_put()  { _puts=$((_puts + 1)); _API_STATUS=409; _API_RESPONSE='{"message":"SHA does not match HEAD of source branch"}'; }
+get_pat()  { print "testpat"; }
+T41=$(mktemp)
+RC=0
+cmd_mr_merge oelite/uranus/origin-auth 1429 emma --sha "$REVIEWED_SHA" >"$T41" 2>&1 || RC=$?
+OUT="$(<"$T41")"; rm -f "$T41"
+if [[ $RC -eq 1 && $_puts -eq 1 ]]; then
+  pass "mismatch exits 1 after exactly one PUT (no retry/fallback)"
+else
+  fail "mismatch handling let a fallback happen (rc=$RC puts=$_puts)"
+fi
+if [[ "$OUT" == *"does not match the MR source HEAD"* && "$OUT" == *"HTTP 409"* ]]; then
+  pass "mismatch diagnostic names the server-side precondition explicitly"
+else
+  fail "mismatch diagnostic missing: $OUT"
+fi
+if [[ "$OUT" != *"[OK] MR"* ]]; then
+  pass "mismatch never reports a successful merge"
+else
+  fail "mismatch reported success: $OUT"
+fi
+
+print "\nTEST 42 (#166): HTTP 400 required-sha rejection fails closed"
+_puts=0
+api_put() { _puts=$((_puts + 1)); _API_STATUS=400; _API_RESPONSE='{"message":"SHA must be provided when merging"}'; }
+RC=0
+T42=$(mktemp)
+cmd_mr_merge oelite/uranus/origin-auth 1429 emma --sha "$REVIEWED_SHA" >"$T42" 2>&1 || RC=$?
+OUT="$(<"$T42")"; rm -f "$T42"
+if [[ $RC -eq 1 && $_puts -eq 1 && "$OUT" == *"server-side SHA requirement"* && "$OUT" != *"[OK] MR"* ]]; then
+  pass "400 rejection fails closed (one PUT, explicit diagnostic, no success claim)"
+else
+  fail "400 handling wrong (rc=$RC puts=$_puts out=$OUT)"
+fi
+
+print "\nTEST 43 (#166): invalid options still rejected with --sha present"
+RC=0
+OUT="$(cmd_mr_merge oelite/helios/kortex 999 emma --bogus --sha "$REVIEWED_SHA" 2>&1)" || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"Unknown option"* ]]; then
+  pass "unknown flag rejected regardless of --sha"
+else
+  fail "unknown flag accepted: $OUT"
+fi
+RC=0
+OUT="$(cmd_mr_merge oelite/helios/kortex 999 nosuchagent --sha "$REVIEWED_SHA" 2>&1)" || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"Unknown agent"* ]]; then
+  pass "unknown agent rejected regardless of --sha"
+else
+  fail "unknown agent accepted: $OUT"
+fi
+if ! print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
+  pass "--sha error surfaces contain no token material"
+else
+  fail "token leaked in --sha error output"
+fi
+
+unset -f api_get api_post api_put get_pat 2>/dev/null || true
+unset OELITE_HUMAN 2>/dev/null || true
+
 print ""
 print "════════════════════════════════════"
 print "Results: $PASS passed, $FAIL failed"
