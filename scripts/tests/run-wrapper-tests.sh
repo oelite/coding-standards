@@ -751,10 +751,10 @@ fi
 unset -f api_get api_put api_post get_pat 2>/dev/null || true
 
 # ── approvals-set (project-level approval settings; BUG-1934 AC-4 follow-up) ──
-print "\nTEST 33 (#1934): approvals-set PUTs correct payload and reads back via GET"
+print "\nTEST 33 (#1934): approvals-set POSTs correct payload and reads back via GET"
 get_pat() { print "testpat"; }
-_PUT_ENDPOINT=""; _PUT_DATA=""
-api_put() { _PUT_ENDPOINT="$1"; _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"approvals_required":2,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true}'; }
+_POST_ENDPOINT=""; _POST_DATA=""
+api_post() { _POST_ENDPOINT="$1"; _POST_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"approvals_required":2,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true}'; }
 api_get() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":2,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true}'; }
 T33=$(mktemp)
 RC=0
@@ -762,10 +762,10 @@ cmd_approvals_set oelite/uranus/origin-auth ethan 2 \
   --reset-approvals-on-push on \
   --disable-overriding-approvers-per-mr on >"$T33" 2>&1 || RC=$?
 OUT="$(<"$T33")"; rm -f "$T33"
-if [[ ${RC:-0} -eq 0 && "$_PUT_ENDPOINT" == "/projects/oelite%2Furanus%2Forigin-auth/approvals" && "$_PUT_DATA" == '{"approvals_required":2,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true}' ]]; then
-  pass "approvals-set PUTs approvals settings to encoded /projects/:id/approvals"
+if [[ ${RC:-0} -eq 0 && "$_POST_ENDPOINT" == "/projects/oelite%2Furanus%2Forigin-auth/approvals" && "$_POST_DATA" == '{"approvals_before_merge":2,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true}' ]]; then
+  pass "approvals-set POSTs approvals_before_merge payload to encoded /projects/:id/approvals"
 else
-  fail "approvals-set PUT wrong (ep=$_PUT_ENDPOINT data=$_PUT_DATA rc=$RC)"
+  fail "approvals-set POST wrong (ep=$_POST_ENDPOINT data=$_POST_DATA rc=$RC)"
 fi
 if [[ "$OUT" == *"approvals_required=2"* && "$OUT" == *"reset_approvals_on_push=true"* && "$OUT" == *"disable_overriding_approvers_per_merge_request=true"* ]]; then
   pass "approvals-set confirms applied values from authoritative read-back"
@@ -779,7 +779,7 @@ else
 fi
 
 print "\nTEST 34 (#1934): approvals-set read-back mismatch fails closed"
-api_put() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":2}'; }
+api_post() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":2}'; }
 # Server claims reset_approvals_on_push stayed false — must NOT report success.
 api_get() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":2,"reset_approvals_on_push":false}'; }
 RC=0
@@ -790,14 +790,14 @@ else
   fail "read-back mismatch not fail-closed (rc=$RC, out=$OUT)"
 fi
 
-print "\nTEST 35 (#1934): approvals-set PUT failure exits nonzero, no false success"
-api_put() { _API_STATUS=403; _API_RESPONSE='{"message":"403 Forbidden"}'; }
+print "\nTEST 35 (#1934): approvals-set POST failure exits nonzero, no false success"
+api_post() { _API_STATUS=403; _API_RESPONSE='{"message":"403 Forbidden"}'; }
 RC=0
 OUT="$(cmd_approvals_set oelite/x/y ethan 2 2>&1)" || RC=$?
 if [[ $RC -ne 0 && "$OUT" == *"HTTP 403"* ]]; then
-  pass "403 PUT fails closed"
+  pass "403 POST fails closed"
 else
-  fail "403 PUT not fail-closed (rc=$RC, out=$OUT)"
+  fail "403 POST not fail-closed (rc=$RC, out=$OUT)"
 fi
 
 print "\nTEST 36 (#1934): approvals-set argument validation"
@@ -811,20 +811,20 @@ RC=0
 OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push maybe 2>&1)" || RC=$?
 [[ $RC -ne 0 && "$OUT" == *"'on' or 'off'"* ]] && pass "invalid state rejected" || fail "invalid state accepted: $OUT"
 
-print "\nTEST 37 (#1934): approvals-set bare invocation sends approvals_required only"
-api_put() { _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"approvals_required":1}'; }
+print "\nTEST 37 (#1934): approvals-set bare invocation sends approvals_before_merge only"
+api_post() { _POST_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"approvals_required":1}'; }
 api_get() { _API_STATUS=200; _API_RESPONSE='{"approvals_required":1}'; }
 T37=$(mktemp)
 RC=0
 cmd_approvals_set oelite/x/y ethan 1 >"$T37" 2>&1 || RC=$?
 OUT="$(<"$T37")"; rm -f "$T37"
-if [[ $RC -eq 0 && "$_PUT_DATA" == '{"approvals_required":1}' ]]; then
-  pass "bare invocation mutates only approvals_required"
+if [[ $RC -eq 0 && "$_POST_DATA" == '{"approvals_before_merge":1}' ]]; then
+  pass "bare invocation mutates only the approval count"
 else
-  fail "bare invocation mutated other settings (data=$_PUT_DATA, rc=$RC, out=$OUT)"
+  fail "bare invocation mutated other settings (data=$_POST_DATA, rc=$RC, out=$OUT)"
 fi
 
-unset -f api_get api_put get_pat 2>/dev/null || true
+unset -f api_get api_post get_pat 2>/dev/null || true
 
 print ""
 print "════════════════════════════════════"

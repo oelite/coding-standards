@@ -4802,10 +4802,18 @@ cmd_approvals_set() {
   # Optional boolean settings — only include the ones explicitly passed so a
   # bare `approvals-set <project> <agent> <n>` cannot silently flip other
   # approval rules (fail-closed payload construction).
+  #
+  # Route note (GitLab 18.5.1-ee, probed live 2026-11-23): the legacy
+  # PUT /projects/:id/approvals route no longer exists (404). The supported
+  # route is POST /projects/:id/approvals and its parameter names differ from
+  # the GET read-back: the count is `approvals_before_merge` (GET returns
+  # `approvals_required`) and author-approval is `merge_requests_author_approval`
+  # (GET returns `merge_request_author_approval`). The 400 error body from the
+  # live instance enumerates the accepted POST parameters.
   local -A bool_flags=(
     [reset_approvals_on_push]="--reset-approvals-on-push"
     [disable_overriding_approvers_per_merge_request]="--disable-overriding-approvers-per-mr"
-    [merge_request_author_approval]="--merge-request-author-approval"
+    [merge_requests_author_approval]="--merge-request-author-approval"
     [merge_requests_disable_committers_approval]="--merge-requests-disable-committers-approval"
   )
   local -A bool_values=()
@@ -4832,7 +4840,7 @@ cmd_approvals_set() {
     shift 2
   done
 
-  local payload="{\"approvals_required\":$required"
+  local payload="{\"approvals_before_merge\":$required"
   # Deterministic key order (assoc iteration order is hash-based) and the
   # same order drives the expected read-back pairs below.
   local -r ordered_keys=(
@@ -4856,10 +4864,10 @@ cmd_approvals_set() {
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
 
-  api_put "/projects/$encoded_path/approvals" "$pat" "$payload"
+  api_post "/projects/$encoded_path/approvals" "$pat" "$payload"
 
   if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
-    echo "[ERROR] Failed to set approval settings on $project_path (HTTP $_API_STATUS)" >&2
+    echo "[ERROR] Failed to set approval settings on $project_path (HTTP $_API_STATUS via POST /projects/:id/approvals)" >&2
     api_error_hint "$_API_STATUS" "$project_path"
     echo "$_API_RESPONSE" >&2
     return 1
@@ -5441,7 +5449,9 @@ COMMANDS:
       Enable or disable the project successful-pipeline merge requirement.
 
   approvals-set <project-path> <agent> <approvals_required> [options]
-      Set project-level merge-approval settings (PUT /projects/:id/approvals).
+      Set project-level merge-approval settings
+      (POST /projects/:id/approvals — GitLab EE; the legacy PUT route was
+      removed in current EE releases).
       Positional: approvals_required (integer 0..100).
       Options (boolean flags; only the ones passed are sent):
         --reset-approvals-on-push on|off
