@@ -750,6 +750,134 @@ else
 fi
 unset -f api_get api_put api_post get_pat 2>/dev/null || true
 
+# ── approvals-set (project-level approval settings; BUG-1934 AC-4 follow-up) ──
+print "\nTEST 33 (#1934): approvals-set POSTs settings + upserts any_approver rule, reads both back"
+get_pat() { print "testpat"; }
+_POST_ENDPOINT=""; _POST_DATA=""; _PUT_ENDPOINT=""; _PUT_DATA=""; _RULE_POST=""
+api_post() {
+  if [[ "$1" == *"/approval_rules" ]]; then
+    _RULE_POST="$3"; _API_STATUS=201
+    _API_RESPONSE='{"id":77,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}'
+  else
+    _POST_ENDPOINT="$1"; _POST_DATA="$3"; _API_STATUS=200
+    _API_RESPONSE='{"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true,"merge_request_author_approval":false}'
+  fi
+}
+api_put() { _PUT_ENDPOINT="$1"; _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"id":77,"rule_type":"any_approver","approvals_required":2}'; }
+api_get() {
+  if [[ "$1" == *"/approval_rules" ]]; then
+    _API_STATUS=200
+    _API_RESPONSE='[{"id":77,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}]'
+  else
+    _API_STATUS=200
+    _API_RESPONSE='{"approvals_required":0,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true,"merge_request_author_approval":false}'
+  fi
+}
+T33=$(mktemp)
+RC=0
+cmd_approvals_set oelite/uranus/origin-auth ethan 2 \
+  --reset-approvals-on-push on \
+  --disable-overriding-approvers-per-mr on \
+  --merge-request-author-approval off >"$T33" 2>&1 || RC=$?
+OUT="$(<"$T33")"; rm -f "$T33"
+if [[ ${RC:-0} -eq 0 \
+   && "$_POST_ENDPOINT" == "/projects/oelite%2Furanus%2Forigin-auth/approvals" \
+   && "$_POST_DATA" == '{"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true,"merge_requests_author_approval":false}' ]]; then
+  pass "approvals-set POSTs boolean settings to /projects/:id/approvals (POST param names)"
+else
+  fail "approvals-set settings POST wrong (ep=$_POST_ENDPOINT data=$_POST_DATA rc=$RC)"
+fi
+if [[ "$_RULE_POST" == '{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}' || "$_PUT_DATA" == '{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}' ]]; then
+  pass "counted gate created/updated via any_approver approval rule with approvals_required=2"
+else
+  fail "any_approver rule payload wrong (post=$_RULE_POST put=$_PUT_DATA)"
+fi
+if [[ "$OUT" == *"reset_approvals_on_push=true"* && "$OUT" == *"disable_overriding_approvers_per_merge_request=true"* && "$OUT" == *"merge_request_author_approval=false"* && "$OUT" == *"any_approver_approvals_required=2"* ]]; then
+  pass "approvals-set confirms applied values from authoritative read-backs"
+else
+  fail "approvals-set confirmation missing: $OUT"
+fi
+if print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
+  fail "token leaked in approvals-set output"
+else
+  pass "approvals-set output contains no token material"
+fi
+
+print "\nTEST 34 (#1934): approvals-set gate-count read-back mismatch fails closed"
+api_post() {
+  if [[ "$1" == *"/approval_rules" ]]; then _API_STATUS=201; _API_RESPONSE='{"id":77,"rule_type":"any_approver","approvals_required":2}';
+  else _API_STATUS=200; _API_RESPONSE='{"reset_approvals_on_push":true}'; fi
+}
+api_put() { _API_STATUS=200; _API_RESPONSE='{"id":77,"rule_type":"any_approver","approvals_required":2}'; }
+# Server claims the any_approver rule stayed at 0 — must NOT report success.
+api_get() {
+  if [[ "$1" == *"/approval_rules" ]]; then
+    _API_STATUS=200
+    _API_RESPONSE='[{"id":77,"rule_type":"any_approver","approvals_required":0}]'
+  else
+    _API_STATUS=200; _API_RESPONSE='{"reset_approvals_on_push":true}'
+  fi
+}
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push on 2>&1)" || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *"Read-back mismatch"* && "$OUT" == *"any_approver approvals_required expected=2 actual=0"* ]]; then
+  pass "gate-count divergence reported and command exits nonzero"
+else
+  fail "gate-count mismatch not fail-closed (rc=$RC, out=$OUT)"
+fi
+
+print "\nTEST 35 (#1934): approvals-set POST failure exits nonzero, no false success"
+api_post() { _API_STATUS=403; _API_RESPONSE='{"message":"403 Forbidden"}'; }
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push on 2>&1)" || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *"HTTP 403"* ]]; then
+  pass "403 POST fails closed"
+else
+  fail "403 POST not fail-closed (rc=$RC, out=$OUT)"
+fi
+
+print "\nTEST 36 (#1934): approvals-set argument validation"
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan abc 2>&1)" || RC=$?
+[[ $RC -ne 0 && "$OUT" == *"non-negative integer"* ]] && pass "non-integer approvals_required rejected" || fail "non-integer accepted: $OUT"
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan 2 --bogus-flag on 2>&1)" || RC=$?
+[[ $RC -ne 0 && "$OUT" == *"Unknown approvals-set option"* ]] && pass "unknown option rejected" || fail "unknown option accepted: $OUT"
+RC=0
+OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push maybe 2>&1)" || RC=$?
+[[ $RC -ne 0 && "$OUT" == *"'on' or 'off'"* ]] && pass "invalid state rejected" || fail "invalid state accepted: $OUT"
+
+print "\nTEST 37 (#1934): approvals-set bare invocation creates the rule, sends no settings POST"
+_POST_ENDPOINT=""; _POST_DATA=""; _RULE_POST=""; _PUT_DATA=""
+api_post() {
+  if [[ "$1" == *"/approval_rules" ]]; then
+    _RULE_POST="$3"; _API_STATUS=201
+    _API_RESPONSE='{"id":78,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1}'
+  else
+    _POST_ENDPOINT="$1"; _POST_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{}'
+  fi
+}
+api_put() { _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"id":78,"rule_type":"any_approver","approvals_required":1}'; }
+api_get() {
+  if [[ "$1" == *"/approval_rules" ]]; then
+    _API_STATUS=200
+    _API_RESPONSE='[{"id":78,"rule_type":"any_approver","approvals_required":1}]'
+  else
+    _API_STATUS=200; _API_RESPONSE='{"approvals_required":0}'
+  fi
+}
+T37=$(mktemp)
+RC=0
+cmd_approvals_set oelite/x/y ethan 1 >"$T37" 2>&1 || RC=$?
+OUT="$(<"$T37")"; rm -f "$T37"
+if [[ $RC -eq 0 && -z "$_POST_ENDPOINT" && -z "$_POST_DATA" && ( "$_RULE_POST" == '{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1}' || "$_PUT_DATA" == '{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1}' ) ]]; then
+  pass "bare invocation mutates only the any_approver rule; no settings POST issued"
+else
+  fail "bare invocation behavior wrong (post_ep=$_POST_ENDPOINT data=$_POST_DATA rule=$_RULE_POST put=$_PUT_DATA rc=$RC out=$OUT)"
+fi
+
+unset -f api_get api_post api_put get_pat 2>/dev/null || true
+
 print ""
 print "════════════════════════════════════"
 print "Results: $PASS passed, $FAIL failed"
