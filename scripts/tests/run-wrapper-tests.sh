@@ -789,8 +789,15 @@ api_put() {
     wrong-result-sha) _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$MOVED_SHA\"}" ;;
     malformed-result) _API_RESPONSE='{' ;;
     delete-failed) _API_STATUS=422; _API_RESPONSE='{}' ;;
+    completion-lost)
+      _API_STATUS=200
+      _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$server_sha\",\"source_branch\":\"feature/merge-fixture\"}"
+      return 56 ;;
     delete-transport) return 56 ;;
     400|404) _API_STATUS="$scenario"; _API_RESPONSE='{}' ;;
+    lost-response)
+      _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$server_sha\"}"
+      return 56 ;;
     transport) return 56 ;;
   esac
 }
@@ -810,15 +817,13 @@ merge_case() {
     missing-head) server_sha='' ;;
     malformed-head) server_sha='not-a-sha' ;;
   esac
-  local delete=0 preserve=0 arg want_remove=false
+  local arg
   for arg in "$@"; do
-    case "$arg" in
-      --delete-source-branch) delete=1 ;;
-      --keep-source-branch)   delete=0 ;;
-      --preserve-worktree)    preserve=1 ;;
-    esac
+    if [[ "$arg" == --delete-source-branch ]]; then
+      expected_calls=none
+      break
+    fi
   done
-  [[ "$delete" == 1 ]] && want_remove=true
   : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"
   RC=0
   OUT=$(cd "$TMPROOT" && cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
@@ -830,11 +835,7 @@ merge_case() {
     merge) want_calls="GET:$endpoint PUT:$endpoint/merge" ;;
     conflict) want_calls="GET:$endpoint PUT:$endpoint/merge GET:$endpoint" ;;
   esac
-  local expect_cleanup=no
-  if [[ "$delete" == 1 && "$preserve" == 0 && "$expected_calls" == merge && "$expected_rc" == 0 ]]; then
-    expect_cleanup=yes
-    want_calls+=" cleanup:feature/merge-fixture:true:$REVIEWED_SHA"
-  fi
+
   if [[ "$RC" == "$expected_rc" && "$OUT" == *"$expected_diag"* && "${(j: :)calls}" == "$want_calls" ]] &&
      { [[ "$expected_rc" == 0 ]] || [[ "$OUT" != *'[OK]'* ]]; } &&
      [[ "$(git -C "$TMPROOT" show-ref)" == "$MERGE_REFS" &&
@@ -846,35 +847,29 @@ merge_case() {
   fi
   if [[ "$expected_calls" == merge || "$expected_calls" == conflict ]]; then
     if [[ -s "$MERGE_PAYLOAD_LOG" ]] &&
-       python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["sha"]==sys.argv[2] and p["should_remove_source_branch"] is json.loads(sys.argv[3]) and p["squash"] is False and p["auto_merge"] is False' "$(<"$MERGE_PAYLOAD_LOG")" "$REVIEWED_SHA" "$want_remove"; then
-      pass "$scenario: merge PUT carries reviewed SHA and the expected branch flag"
+       python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["sha"]==sys.argv[2] and p["should_remove_source_branch"] is False and p["squash"] is False and p["auto_merge"] is False' "$(<"$MERGE_PAYLOAD_LOG")" "$REVIEWED_SHA"; then
+      pass "$scenario: merge PUT carries reviewed SHA and preserves the source branch"
     else
       fail "$scenario: incorrect or missing merge payload: $(<"$MERGE_PAYLOAD_LOG")"
     fi
   fi
-  if [[ "$expect_cleanup" == yes ]]; then
-    [[ "${calls[@]}" == *"cleanup:feature/merge-fixture:true:$REVIEWED_SHA"* ]] && pass "$scenario: opt-in cleanup ran once at the reviewed SHA" || fail "$scenario: opt-in cleanup missing"
-  else
-    [[ "${(j: :)calls}" != *'cleanup'* ]] && pass "$scenario: no cleanup on this path" || fail "$scenario: unexpected cleanup"
-  fi
+  [[ "${(j: :)calls}" != *'cleanup'* ]] && pass "$scenario: no immediate-merge cleanup" || fail "$scenario: unexpected cleanup"
 }
 
 merge_case matching 0 '[OK] MR !999 merged by emma' merge emma --sha "$REVIEWED_SHA"
 merge_case preserve-flags 0 'Source branch and local worktrees preserved' merge --keep-source-branch --sha "${REVIEWED_SHA:u}" --preserve-worktree
 merge_case matching-expect-sha 0 '[OK] MR !999 merged by emma' merge emma --expect-sha "$REVIEWED_SHA"
-merge_case delete 0 'Source SHA' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
-merge_case delete-preserve 0 'Local worktrees preserved' merge --delete-source-branch --preserve-worktree --sha "$REVIEWED_SHA"
-merge_case delete-failed 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
-merge_case delete-pending 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
-merge_case delete-unverified 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
-merge_case delete-transport 1 'no cleanup performed' merge emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case delete-rejected 1 'preservation-only' none emma --sha "$REVIEWED_SHA" --delete-source-branch
+merge_case delete-rejected-with-preserve 1 'preservation-only' none emma --delete-source-branch --preserve-worktree --sha "$REVIEWED_SHA"
+merge_case delete-rejected-open-dependency 1 'preservation-only' none emma --delete-source-branch --sha "$REVIEWED_SHA"
+merge_case delete-rejected-unverifiable-dependency 1 'preservation-only' none emma --delete-source-branch --sha "$REVIEWED_SHA"
 merge_case absent 1 'Supply --expect-sha or --sha' none emma
 merge_case dangling 1 'full 40-character' none emma --sha
 for bad in '' abc123 "${REVIEWED_SHA}a" "${REVIEWED_SHA%?}z" "$REVIEWED_SHA"$'\n' '{"sha":"invalid"}' "${REVIEWED_SHA}0"; do
   merge_case malformed 1 'full 40-character' none emma --sha "$bad"
 done
 merge_case malformed-expect-sha 1 'full 40-character' none emma --expect-sha 'not-a-sha'
-merge_case keep-after-delete 0 'Source branch and local worktrees preserved' merge --delete-source-branch --keep-source-branch --sha "$REVIEWED_SHA"
+merge_case delete-rejected-with-legacy-keep 1 'preservation-only' none emma --delete-source-branch --keep-source-branch --sha "$REVIEWED_SHA"
 merge_case duplicate 1 'only once' none emma --sha "$REVIEWED_SHA" --sha "$MOVED_SHA"
 merge_case duplicate-mixed 1 'only once' none emma --expect-sha "$REVIEWED_SHA" --sha "$MOVED_SHA"
 merge_case unknown-agent 1 'Unknown agent' none nosuchagent --sha "$REVIEWED_SHA"
@@ -897,7 +892,8 @@ merge_case pending 1 'Merge not confirmed' merge emma --sha "$REVIEWED_SHA"
 merge_case unverified 1 'observed SHA unavailable' merge emma --sha "$REVIEWED_SHA"
 merge_case wrong-result-sha 1 "observed SHA $MOVED_SHA" merge emma --sha "$REVIEWED_SHA"
 merge_case malformed-result 1 'Merge not confirmed' merge emma --sha "$REVIEWED_SHA"
-merge_case transport 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA"
+merge_case lost-response 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA"
+merge_case completion-lost 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA" --preserve-worktree
 
 print ""
 print "════════════════════════════════════"

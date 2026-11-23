@@ -1414,12 +1414,16 @@ get_mr_state_for_branch() {
       _api_count=$(printf '%s' "$_api_response" | python3 -c '
 import sys, json
 try:
-  d = json.loads(sys.stdin.read() or "[]")
-  print(len(d) if isinstance(d, list) else 0)
-except Exception:
-  print(0)
-' 2>/dev/null) || _api_count=0
-      : "${_api_count:=0}"
+  data = json.loads(sys.stdin.read())
+except (ValueError, TypeError):
+  sys.exit(2)
+if not isinstance(data, list):
+  sys.exit(2)
+print(len(data))
+' 2>/dev/null) || {
+        echo "[ERROR] GitLab dependency response was malformed for project=$project_path branch=$source_branch state=$state" >&2
+        return 1
+      }
       if [[ "$_api_count" -gt 0 ]]; then
         echo "$state"
         return 0
@@ -3958,8 +3962,8 @@ print("  Web URL:   {}".format(pipeline.get("web_url", "")))
 # GitLab head is never substituted. The SHA rides on the merge PUT itself, so
 # the server enforces it atomically; a head that moves after our read is
 # rejected (HTTP 409). There is no retry, no unguarded fallback, and no
-# auto_merge. Source branches and local worktrees are preserved by default;
-# --delete-source-branch is an explicit opt-in after confirmed merge only.
+# auto_merge. The merge PUT is preservation-only. --delete-source-branch is
+# rejected here; cleanup belongs to the separate workflow after merge verification.
 # ---------------------------------------------------------------------------
 mr_merge_response_sha() {
   python3 -c '
@@ -3993,7 +3997,6 @@ cmd_mr_merge() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
   local agent=emma expected_sha=""
-  local delete_source_branch=false keep_source_branch=false preserve_worktree=false
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
   [[ "$mr_iid" =~ '^[1-9][0-9]*$' ]] || { echo "[ERROR] MR IID must be a positive integer" >&2; return 1; }
@@ -4004,9 +4007,12 @@ cmd_mr_merge() {
   fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --delete-source-branch) delete_source_branch=true;  shift ;;
-      --keep-source-branch)   keep_source_branch=true;    shift ;;
-      --preserve-worktree)    preserve_worktree=true;     shift ;;
+      --delete-source-branch)
+        echo "[ERROR] Immediate mr-merge is preservation-only: --delete-source-branch is not supported. Preserve the source branch and worktrees, then run the separate worktree-cleanup <agent> --delete-branch workflow after independent merge verification." >&2
+        return 1 ;;
+      --keep-source-branch|--preserve-worktree)
+        # Accepted for compatibility; immediate merge always preserves.
+        shift ;;
       --sha|--expect-sha)
         [[ -z "$expected_sha" ]] || { echo "[ERROR] Supply --sha or --expect-sha only once" >&2; return 1; }
         if [[ ! "${2:-}" =~ '^[0-9a-fA-F]{40}$' ]]; then
@@ -4019,8 +4025,6 @@ cmd_mr_merge() {
     esac
   done
   [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
-  # Preservation wins regardless of flag order; deletion is never implied.
-  [[ "$keep_source_branch" == true ]] && delete_source_branch=false
   validate_agent "$agent" || return 1
 
   local encoded_path endpoint pat observed_sha data merge_http state
@@ -4040,9 +4044,9 @@ cmd_mr_merge() {
 
   # Only the SHA on the PUT can guard against a push after the read above.
   # The validated hex SHA needs no JSON escaping.
-  data=$(printf '{"sha": "%s", "should_remove_source_branch": %s, "squash": false, "auto_merge": false}' "$expected_sha" "$delete_source_branch")
+  data=$(printf '{"sha": "%s", "should_remove_source_branch": false, "squash": false, "auto_merge": false}' "$expected_sha")
   if ! api_put "$endpoint/merge" "$pat" "$data"; then
-    echo "[ERROR] Merge request for MR !$mr_iid could not be verified: expected SHA $expected_sha; observed SHA unavailable after PUT. Check mr-status; no retry attempted; no cleanup performed." >&2
+    echo "[ERROR] Merge request for MR !$mr_iid could not be verified: expected SHA $expected_sha; observed SHA unavailable after PUT. Check mr-status; no retry attempted; no local cleanup performed." >&2
     return 1
   fi
   merge_http="$_API_STATUS"
@@ -4070,29 +4074,8 @@ cmd_mr_merge() {
   echo "[OK] MR !$mr_iid merged by $agent"
   echo "  State:      $state"
   echo "  Source SHA: $observed_sha"
-  local source_branch
-  source_branch=$(printf '%s' "$_API_RESPONSE" | json_scalar source_branch '')
-
-  # Default preservation on every outcome. Only an explicit opt-in may run the
-  # scoped cleanup, and only after the merge is confirmed above.
-  if [[ "$delete_source_branch" != true ]]; then
-    echo "  Source branch and local worktrees preserved."
-    return 0
-  fi
-  if [[ "$preserve_worktree" == true || -n "${OELITE_HUMAN:-}" ]]; then
-    echo "  Local worktrees preserved."
-    return 0
-  fi
-  local root local_project
-  root=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
-  local_project=$(get_gitlab_project_path "$root" 2>/dev/null) || return 0
-  if [[ "$local_project" != "$project_path" || -z "$source_branch" ]]; then
-    echo "[INFO] Local cleanup skipped: source branch or matching checkout unavailable."
-    return 0
-  fi
-  OELITE_CLEANUP_PROJECT_PATH="$project_path" \
-    OELITE_PRESERVE_WORKTREE=false \
-    cleanup_local_worktree_for_branch "$root" "$source_branch" true "$expected_sha"
+  echo "  Source branch and local worktrees preserved."
+  return 0
 }
 
 cmd_mr_close() {
@@ -5506,15 +5489,16 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--delete-source-branch] [--keep-source-branch] [--preserve-worktree]
+  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--keep-source-branch] [--preserve-worktree]
     Merge immediately as the specified agent (default emma).
     The reviewed full SHA is required; --sha is an equivalent spelling.
     GitLab checks that SHA on the merge PUT. A mismatch rejects the merge;
-    there is no retry, unguarded fallback, or auto-merge.
-    Source branch and local worktrees are preserved by default on every
-    outcome. --delete-source-branch opts in to remote deletion and scoped
-    local cleanup only after a confirmed merge at the reviewed SHA.
-    --keep-source-branch overrides deletion; --preserve-worktree skips local cleanup.
+    there is no retry, unguarded fallback, auto-merge, source deletion, or
+    local cleanup. Source branch and local worktrees are preserved on every
+    outcome. --keep-source-branch and --preserve-worktree remain accepted
+    compatibility flags. --delete-source-branch is refused; after independent
+    merge verification, use the separate worktree-cleanup workflow if cleanup
+    is required.
     Example: oelite-gitlab.sh mr-merge oelite/example 15 grace --expect-sha <reviewed-sha>
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.

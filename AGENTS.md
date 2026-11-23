@@ -567,7 +567,7 @@ The wrapper is the only supported interface for issues, worktrees, MRs, comments
 | `issue-notes <project> <iid> [agent]` | List non-system comments on an issue (read-only, shows up to 100 notes); defaults to emma's PAT |
 | `mr-check-eligible <project>` | List MRs meeting approval eligibility using per-MR pipeline evidence; unknown evidence fails closed |
 | `mr-auto-approve <project>` | Auto-approve all eligible MRs (records approvals under Emma's identity via the `emma` PAT) |
-| `mr-merge <project> <iid> [agent] --expect-sha <full 40-hex SHA>` | Merge only the caller-reviewed source HEAD (`--sha` is an alias), with no retry or fallback. Preserves the source branch and local worktrees by default; `--delete-source-branch` is an explicit opt-in after a confirmed merge. |
+| `mr-merge <project> <iid> [agent] --expect-sha <full 40-hex SHA>` | Merge only the caller-reviewed source HEAD (`--sha` is an alias), with no retry, fallback, or source deletion. Preserves the source branch and local worktrees on every outcome. `--keep-source-branch` and `--preserve-worktree` remain accepted compatibility flags; `--delete-source-branch` is refused before transport. Use the separate `worktree-cleanup <agent> --delete-branch` workflow after independent merge verification. |
 | `mr-close <project> <iid> <agent>` | Close MR without merging (e.g. superseded/obsolete) |
 | `issue-audit <project>` | List issues still open whose linked MRs are merged — used for post-merge audit |
 | `oe-scope <agent> [--task-type] [--issue] [--desc]` | Read/update per-worktree .oe-scope file (compaction-resilient context anchor) |
