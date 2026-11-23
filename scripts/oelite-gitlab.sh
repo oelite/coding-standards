@@ -299,23 +299,39 @@ api_header_count() {
 mr_update_link_rel() {
   python3 -c '
 import re, sys
+from urllib.parse import parse_qsl, urlsplit
 
 rel = sys.argv[1]
 raw = sys.stdin.read().strip()
-value = "<[^>]*>\\s*;\\s*rel=\"[^\"]+\""
+segment_pattern = re.compile(r"<([^<>]*)>\\s*;\\s*rel=\"([^\"]+)\"")
+valid_relations = {"first", "last", "next", "prev"}
 if not raw:
     print("UNPARSE")
     sys.exit(0)
-segments = [s.strip() for s in re.split(",(?=\\s*<)", raw) if s.strip()]
-if not segments or any(not re.fullmatch(value, s) for s in segments):
+segments = [s.strip() for s in re.split(r",(?=\\s*<)", raw)]
+if not segments or any(not segment_pattern.fullmatch(s) for s in segments):
     print("UNPARSE")
     sys.exit(0)
 pages = []
-for url, found in re.findall("<([^>]*)>\\s*;\\s*rel=\"([^\"]+)\"", raw):
-    if found != rel:
+for segment in segments:
+    match = segment_pattern.fullmatch(segment)
+    url, relations = match.groups()
+    tokens = relations.split()
+    if not tokens or any(token.lower() in valid_relations and token not in valid_relations for token in tokens):
+        print("ERR")
+        sys.exit(0)
+    if rel not in tokens:
         continue
-    match = re.search("[?&]page=(\\d+)(?:&|$)", url)
-    pages.append(match.group(1) if match else None)
+    try:
+        query = parse_qsl(urlsplit(url).query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        print("ERR")
+        sys.exit(0)
+    page_values = [value for key, value in query if key.lower() == "page"]
+    if len(page_values) != 1 or not page_values[0].isdigit():
+        pages.append(None)
+    else:
+        pages.append(page_values[0])
 if not pages:
     print("")
 elif len(pages) == 1 and pages[0] is not None:

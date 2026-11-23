@@ -1003,8 +1003,12 @@ run_approval_fixture 2
 for link in \
   "${link_first_last%last\"}Last\"" \
   'Link: <https://fixture.invalid/rules?page=1&page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1&per_page=100&page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1&per_page=100&page=2>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
   'Link: <https://fixture.invalid/rules?page=2&per_page=100>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
   'Link: <https://fixture.invalid/rules?page=1&page=2>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="First", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="first", malformed' \
   'Link: <https://fixture.invalid/rules?page=1&%70age=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
   "$link_first_last"$'\r\n\t, <https://fixture.invalid/rules?page=2>; rel="Prev"' \
   'Link: <https://fixture.invalid/rules?page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="first"' \
