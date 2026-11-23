@@ -1446,12 +1446,6 @@ print(len(data))
 # request references the branch as its source — preventing the
 # merge-gate-integrity defect where remote source branches vanish while
 # downstream MRs are still open (stacked-MR scenario).
-# NOTE (Grace review, MR !91 warning #3): this guard currently has NO call
-# sites — there are genuinely no remote-branch-deletion paths in the wrapper
-# today (verified by Grace). It is DEFENSIVE for future paths: any code that
-# adds a remote deletion (`git push origin --delete <branch>`, `git push
-# origin :<refspec>`, or a GitLab API branch-delete call) MUST invoke this
-# helper first and abort on its failure. Fails CLOSED on API errors.
 # Usage: assert_no_open_mr_references_branch <project-path> <branch>
 assert_no_open_mr_references_branch() {
   local project_path="$1"
@@ -4046,7 +4040,7 @@ cmd_mr_merge() {
   # The validated hex SHA needs no JSON escaping.
   data=$(printf '{"sha": "%s", "should_remove_source_branch": false, "squash": false, "auto_merge": false}' "$expected_sha")
   if ! api_put "$endpoint/merge" "$pat" "$data"; then
-    echo "[ERROR] Merge request for MR !$mr_iid could not be verified: expected SHA $expected_sha; observed SHA unavailable after PUT. Check mr-status; no retry attempted; no local cleanup performed." >&2
+    echo "[ERROR] Merge request for MR !$mr_iid could not be verified: expected SHA $expected_sha; observed SHA unavailable after PUT. Check mr-status; no retry attempted; no cleanup or deletion performed." >&2
     return 1
   fi
   merge_http="$_API_STATUS"
@@ -5492,13 +5486,13 @@ COMMANDS:
   mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--keep-source-branch] [--preserve-worktree]
     Merge immediately as the specified agent (default emma).
     The reviewed full SHA is required; --sha is an equivalent spelling.
-    GitLab checks that SHA on the merge PUT. A mismatch rejects the merge;
-    there is no retry, unguarded fallback, auto-merge, source deletion, or
-    local cleanup. Source branch and local worktrees are preserved on every
-    outcome. --keep-source-branch and --preserve-worktree remain accepted
-    compatibility flags. --delete-source-branch is refused; after independent
-    merge verification, use the separate worktree-cleanup workflow if cleanup
-    is required.
+    GitLab checks that SHA on the preservation-only merge PUT. A mismatch
+    rejects the merge; there is no retry, unguarded fallback, auto-merge,
+    source deletion, or local cleanup. Source branch and local worktrees are
+    preserved on every outcome. --keep-source-branch and --preserve-worktree
+    remain accepted compatibility flags. --delete-source-branch is refused
+    before any request. After independent merge verification, use the separate
+    worktree-cleanup <agent> --delete-branch workflow if cleanup is required.
     Example: oelite-gitlab.sh mr-merge oelite/example 15 grace --expect-sha <reviewed-sha>
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.

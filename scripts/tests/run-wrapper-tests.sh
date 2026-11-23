@@ -759,6 +759,7 @@ MERGE_REFS=$(git -C "$TMPROOT" show-ref)
 MERGE_TREES=$(git -C "$TMPROOT" worktree list --porcelain)
 MERGE_CALL_LOG="$TMPROOT/merge-calls"
 MERGE_PAYLOAD_LOG="$TMPROOT/merge-payload"
+MERGE_SERVER_STATE="$TMPROOT/merge-server-state"
 get_pat() { print 'testpat'; }
 api_get() {
   print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
@@ -792,6 +793,7 @@ api_put() {
     completion-lost)
       _API_STATUS=200
       _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$server_sha\",\"source_branch\":\"feature/merge-fixture\"}"
+      print -r -- 'server-completed-merge-before-response-loss' >> "$MERGE_SERVER_STATE"
       return 56 ;;
     delete-transport) return 56 ;;
     400|404) _API_STATUS="$scenario"; _API_RESPONSE='{}' ;;
@@ -824,7 +826,7 @@ merge_case() {
       break
     fi
   done
-  : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"
+  : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"; : > "$MERGE_SERVER_STATE"
   RC=0
   OUT=$(cd "$TMPROOT" && cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
   calls=("${(@f)$(<"$MERGE_CALL_LOG")}")
@@ -847,7 +849,7 @@ merge_case() {
   fi
   if [[ "$expected_calls" == merge || "$expected_calls" == conflict ]]; then
     if [[ -s "$MERGE_PAYLOAD_LOG" ]] &&
-       python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["sha"]==sys.argv[2] and p["should_remove_source_branch"] is False and p["squash"] is False and p["auto_merge"] is False' "$(<"$MERGE_PAYLOAD_LOG")" "$REVIEWED_SHA"; then
+       python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["sha"]==sys.argv[2] and p["should_remove_source_branch"] is False and p["squash"] is False and p["auto_merge"] is False and "remove_source_branch" not in p' "$(<"$MERGE_PAYLOAD_LOG")" "$REVIEWED_SHA"; then
       pass "$scenario: merge PUT carries reviewed SHA and preserves the source branch"
     else
       fail "$scenario: incorrect or missing merge payload: $(<"$MERGE_PAYLOAD_LOG")"
@@ -863,6 +865,39 @@ merge_case delete-rejected 1 'preservation-only' none emma --sha "$REVIEWED_SHA"
 merge_case delete-rejected-with-preserve 1 'preservation-only' none emma --delete-source-branch --preserve-worktree --sha "$REVIEWED_SHA"
 merge_case delete-rejected-open-dependency 1 'preservation-only' none emma --delete-source-branch --sha "$REVIEWED_SHA"
 merge_case delete-rejected-unverifiable-dependency 1 'preservation-only' none emma --delete-source-branch --sha "$REVIEWED_SHA"
+
+# Even the shared dependency guard must fail closed before any deletion-capable
+# caller can interpret malformed/unavailable evidence as an empty MR list.
+GUARD_CALLS="$TMPROOT/dependency-guard-calls"
+get_pat() { print testpat; }
+api_get() {
+  print -r -- "$1" >> "$GUARD_CALLS"
+  case "$scenario" in
+    downstream-open) _API_STATUS=200; _API_RESPONSE='[{"iid":42}]' ;;
+    dependency-unverifiable) _API_STATUS=200; _API_RESPONSE='not-json' ;;
+    dependency-unavailable) _API_STATUS=503; _API_RESPONSE='{}' ;;
+  esac
+}
+for scenario in downstream-open dependency-unverifiable dependency-unavailable; do
+  : > "$GUARD_CALLS"
+  RC=0
+  OUT="$(assert_no_open_mr_references_branch oelite/test/project feature/merge-fixture 2>&1)" || RC=$?
+  if [[ $RC -ne 0 && -s "$GUARD_CALLS" ]]; then
+    pass "$scenario: dependency check refuses before deletion or merge request"
+  else
+    fail "$scenario: dependency check did not fail closed (rc=$RC output=$OUT)"
+  fi
+done
+get_pat() { print 'testpat'; }
+api_get() {
+  print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
+  _API_STATUS=200
+  _API_RESPONSE="{\"sha\":\"$server_sha\"}"
+  case "$scenario" in
+    duplicate-head) _API_RESPONSE="{\"sha\":\"$MOVED_SHA\",\"sha\":\"$server_sha\"}" ;;
+    conflicting-head) _API_RESPONSE="{\"sha\":\"$server_sha\",\"diff_refs\":{\"head_sha\":\"$MOVED_SHA\"}}" ;;
+  esac
+}
 merge_case absent 1 'Supply --expect-sha or --sha' none emma
 merge_case dangling 1 'full 40-character' none emma --sha
 for bad in '' abc123 "${REVIEWED_SHA}a" "${REVIEWED_SHA%?}z" "$REVIEWED_SHA"$'\n' '{"sha":"invalid"}' "${REVIEWED_SHA}0"; do
