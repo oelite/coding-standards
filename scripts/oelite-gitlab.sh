@@ -303,20 +303,34 @@ from urllib.parse import parse_qsl, urlsplit
 
 rel = sys.argv[1]
 raw = sys.stdin.read().strip()
-segment_pattern = re.compile(r"<([^<>]*)>\\s*;\\s*rel=\"([^\"]+)\"")
+segment_pattern = re.compile(r"<([^<>]*)>\s*;\s*(.*)")
+parameter_pattern = re.compile(r"[!#$%&*+.^_`|~0-9A-Za-z-]+\s*=\s*(?:\"[^\"]*\"|[^;\s]+)")
 valid_relations = {"first", "last", "next", "prev"}
 if not raw:
     print("UNPARSE")
     sys.exit(0)
-segments = [s.strip() for s in re.split(r",(?=\\s*<)", raw)]
-if not segments or any(not segment_pattern.fullmatch(s) for s in segments):
+segments = [s.strip() for s in re.split(r",(?=\s*<)", raw)]
+if not segments:
     print("UNPARSE")
     sys.exit(0)
 pages = []
 for segment in segments:
     match = segment_pattern.fullmatch(segment)
-    url, relations = match.groups()
-    tokens = relations.split()
+    if not match:
+        print("UNPARSE")
+        sys.exit(0)
+    url, parameter_text = match.groups()
+    parameters = [part.strip() for part in parameter_text.split(";")]
+    if not parameters or any(not parameter_pattern.fullmatch(part) for part in parameters):
+        print("UNPARSE")
+        sys.exit(0)
+    relation_values = [part.split("=", 1)[1].strip()[1:-1]
+                       for part in parameters
+                       if part.lower().startswith("rel") and re.match(r"rel\s*=", part, re.I)]
+    if len(relation_values) != 1:
+        print("UNPARSE")
+        sys.exit(0)
+    tokens = relation_values[0].split()
     if not tokens or any(token.lower() in valid_relations and token not in valid_relations for token in tokens):
         print("ERR")
         sys.exit(0)
