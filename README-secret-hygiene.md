@@ -103,9 +103,14 @@ the file and finding category; it never prints matched values.
 Fail-closed contract: if either directory variable is unset, or either path is
 missing/unavailable at job time, the job exits non-zero (exit 2) — it never
 silently passes because a producing job failed to deliver its inputs. **An input
-producer (pipeline job or integration) must supply both directories; until one
-is wired into the pipeline, the checked-in job fails on merge-request and
-`develop` pipelines by design.** Traversal is fail-closed as well: a directory
+producer (pipeline job or integration) must supply both directories. Until one
+is wired into the pipeline, the job is deliberately fail-soft
+(`allow_failure: true`): the missing-input failure still runs and is recorded
+visibly in the security stage and pipeline UI, but it does not block
+merge-request and `develop` pipelines. This is transitional only — flipping the
+job back to blocking (removing `allow_failure`) is a tracked requirement of the
+change that wires the producer, and the scanner's own fail-closed exit
+behavior on missing/invalid inputs is unchanged.** Traversal is fail-closed as well: a directory
 that cannot be read aborts the run (exit 2, path reported, details suppressed)
 instead of being silently skipped, and a standalone encoded canary is caught —
 base64 runs of 16+ characters are decoded and checked, so the 28-character

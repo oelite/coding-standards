@@ -247,6 +247,10 @@ class ScannerTests(unittest.TestCase):
     def test_ci_job_fails_closed_on_missing_inputs(self) -> None:
         # The checked-in CI job must refuse to run without both input
         # directories (exit 2), never silently pass when a producer fails.
+        # Note: the job itself is currently fail-soft (allow_failure: true)
+        # until an input producer is wired; that pipeline-level flag is NOT
+        # asserted here — this test pins the scanner-side fail-closed guards,
+        # which are unchanged by the job's pipeline blocking behavior.
         ci_yml = Path(__file__).resolve().parents[2] / ".gitlab-ci.yml"
         text = ci_yml.read_text(encoding="utf-8")
         start = text.index("scan-session-secrets:")
