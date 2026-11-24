@@ -10,8 +10,8 @@
 | Gate | Rule | Enforcement |
 |------|------|-------------|
 | **Zero Malformatting** | All committed code MUST conform to `coding-standards/.editorconfig` and `coding-standards/formatting-standard.md` (JetBrains defaults). Reviewers MUST NOT manually reformat code in MRs — agents must format before commit. | Pre-commit hook (future), reviewer checklist, agent self-check via `cat coding-standards/.editorconfig` |
-| **Worktree Identity** | `scripts/oelite-gitlab.sh worktree-create <role> <branch>` BEFORE any edit | Pre-commit hook blocks commits outside worktree or on protected branches |
-| **Sync First** | `scripts/oelite-gitlab.sh worktree-sync` BEFORE worktree creation (safe sync — does NOT checkout develop) | Manual verification in bootstrap; `worktree-create` warns if develop is stale |
+| **Worktree Identity** | `oelite-gitlab worktree-create <role> <branch>` BEFORE any edit | Pre-commit hook blocks commits outside worktree or on protected branches |
+| **Sync First** | `oelite-gitlab worktree-sync` BEFORE worktree creation (safe sync — does NOT checkout develop) | Manual verification in bootstrap; `worktree-create` warns if develop is stale |
 | **Zero Mock Data** | No fake/placeholder/TODO/hard-coded data in delivered code | Olivia rejects; Grace/Felix reject |
 | **Zero Mock Persistence** | Integration/E2E tests use REAL Docker infra — the shared singleton stack at `infrastructure/oelite-stack/` (see `16-SHARED-LOCAL-INFRASTRUCTURE.md`). **NEVER** create a per-repo container for a shared service: no per-repo `docker-compose*.yml` defining MongoDB/Redis/ClickHouse/Kafka/RabbitMQ/MinIO/OpenSearch/Mailpit, no `docker run <shared-service>`, no Testcontainers fixture. If a shared service is down, **restart the shared stack** (`./oelite-stack.sh up`) — never create a replacement. Machine-enforced by `oelite-guard.sh` Gate E. | Guard Gate E (exit 2) + CI skips via `[Trait("Category","Integration")]` + `@skipCI` |
 | **No Type Suppression** | `as any`, `@ts-ignore`, `@ts-expect-error` = blocked | LSP diagnostics + code review |
@@ -147,24 +147,37 @@ Start empty, load from API, render explicit loading/empty/error states. If an AP
 
 ## 🔄 GIT WORKFLOW (MR-Centric, GitLab)
 
+### GitLab Launcher
+
+**No install required:** Set `OELITE_WORKSPACE` to the absolute path of the workspace directory that contains the main `coding-standards` checkout, not to the checkout or worktree itself. From your worktree, run this read-only check (replace `/absolute/path/to/oelite` with your workspace path):
+
+```bash
+OELITE_WORKSPACE=/absolute/path/to/oelite
+zsh "$OELITE_WORKSPACE/coding-standards/scripts/oelite-gitlab" status
+```
+
+Use the same `zsh` prefix in place of `oelite-gitlab` in the examples below and in the role and task pack docs. The [self-locating launcher](../../scripts/oelite-gitlab) finds the wrapper independently of your current directory; the wrapper still runs in your current repository or worktree.
+
+**Optional PATH setup:** The launcher is not executable in a fresh checkout. To use the bare `oelite-gitlab` command, first make the target executable locally with `chmod +x "$OELITE_WORKSPACE/coding-standards/scripts/oelite-gitlab"`, then symlink that file as `oelite-gitlab` in a directory on `PATH`. A symlink alone is not enough.
+
 ### Worktree-First Development
 ```bash
 # 1. Sync main develop (safe — does NOT checkout develop)
-../../coding-standards/scripts/oelite-gitlab.sh worktree-sync
+oelite-gitlab worktree-sync
 
 # 2. Create worktree with YOUR role identity
-../../coding-standards/scripts/oelite-gitlab.sh worktree-create <role> <feature-branch>
+oelite-gitlab worktree-create <role> <feature-branch>
 cd .worktrees/<role>/
 
 # 3. Work, commit (authored as <role>@phanes.ltd), push
 git push origin <feature-branch>
 
 # 4. Create MR targeting develop
-../../coding-standards/scripts/oelite-gitlab.sh mr-create <project> <role> <branch> develop "<title>"
+oelite-gitlab mr-create <project> <role> <branch> develop "<title>"
 
 # 5. After MR merged: cleanup
-../../coding-standards/scripts/oelite-gitlab.sh worktree-remove <role>
-../../coding-standards/scripts/oelite-gitlab.sh worktree-sync
+oelite-gitlab worktree-remove <role>
+oelite-gitlab worktree-sync
 ```
 
 ### Issue Lifecycle (Mandatory Labels + Comments)
@@ -172,7 +185,7 @@ git push origin <feature-branch>
 
 **Only Emma closes issues.** Reopening requires stakeholder/Emma approval.
 
-**Closure enforcement:** Labeling an issue `Done` is NOT sufficient — the issue MUST be closed in GitLab via `scripts/oelite-gitlab.sh issue-status <project> <iid> emma closed`. Emma MUST perform this in the same session as verifying the MR merge. A post-merge audit MUST be run periodically to catch any issues left open after their linked MRs were merged.
+**Closure enforcement:** Labeling an issue `Done` is NOT sufficient — the issue MUST be closed in GitLab via `oelite-gitlab issue-status <project> <iid> emma closed`. Emma MUST perform this in the same session as verifying the MR merge. A post-merge audit MUST be run periodically to catch any issues left open after their linked MRs were merged.
 
 ### Commit Format
 ```
