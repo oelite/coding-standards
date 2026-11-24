@@ -3716,6 +3716,88 @@ for r in runners:
 '
 }
 
+# ── #113: read-only container-registry commands ────────────────────────
+# Gate-3 image-pin evidence for DEPLOYMENT-OBSERVABILITY-STANDARD: list a
+# project's registry repositories and resolve one tag to its immutable
+# digest. Both are strictly read-only and use the emma PAT (read-lane
+# convention, same as pipeline-job-trace / mr-notes).
+cmd_registry_repositories() {
+  # READ-ONLY: GET /projects/:id/registry/repositories — id + location list.
+  local project_path="${1:-}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path")
+  pat=$(get_pat "emma")
+  api_get "/projects/$encoded_path/registry/repositories?per_page=100" "$pat"
+
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to fetch registry repositories (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("[ERROR] Unparseable registry-repositories response")
+    raise SystemExit(1)
+repos = data if isinstance(data, list) else []
+if not repos:
+    print("No registry repositories found")
+    raise SystemExit(0)
+print("ID       | LOCATION")
+print("-" * 70)
+for r in repos:
+    print("{:<8} | {}".format(r.get("id", ""), r.get("location", "")))
+'
+}
+
+cmd_registry_tag() {
+  # READ-ONLY: GET /projects/:id/registry/repositories/:rid/tags/:tag —
+  # resolve a tag to its immutable digest for image-pin evidence. Input is
+  # validated before any request; error diagnostics are status+class only
+  # (#162/#165 hygiene) — the response body is never printed.
+  local project_path="${1:-}"
+  local repository_id="${2:-}"
+  local tag="${3:-}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  [[ -z "$repository_id" || ! "$repository_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric repository ID required" >&2; return 1; }
+  [[ -z "$tag" ]] && { echo "[ERROR] Tag name required" >&2; return 1; }
+
+  local encoded_path pat encoded_tag
+  encoded_path=$(url_encode_path "$project_path")
+  encoded_tag=$(url_encode_query "$tag")
+  pat=$(get_pat "emma")
+  api_get "/projects/$encoded_path/registry/repositories/$repository_id/tags/$encoded_tag" "$pat"
+
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to fetch registry tag $repository_id/$tag (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    t = json.load(sys.stdin)
+except Exception:
+    print("[ERROR] Unparseable registry-tag response")
+    raise SystemExit(1)
+if not isinstance(t, dict):
+    print("[ERROR] Unexpected registry-tag response shape")
+    raise SystemExit(1)
+print("name       :", t.get("name", ""))
+print("digest     :", t.get("digest") or "(absent)")
+print("location   :", t.get("location", ""))
+print("created_at :", t.get("created_at") or "(absent)")
+'
+}
+
 cmd_pipeline_job_trace() {
   local project_path="${1:-}"
   local job_id="${2:-}"
@@ -6429,6 +6511,17 @@ COMMANDS:
       Example: oelite-gitlab.sh job-artifact oelite/venus/obelisk 93425 dist/sbom.json --info
       Example: oelite-gitlab.sh job-artifact oelite/venus/obelisk 93425 dist/sbom.json --output sbom.json
 
+   registry-repositories <project-path>
+      READ-ONLY: list the project's container-registry repositories (id + location).
+      Empty registry prints a friendly message (exit 0).
+      Example: oelite-gitlab.sh registry-repositories oelite/jupiter/apex
+
+   registry-tag <project-path> <repository-id> <tag>
+      READ-ONLY: resolve one container-registry tag to its immutable digest
+      (name/digest/location/created_at) for Gate-3 image-pin evidence. Input is
+      validated before any request; errors report HTTP status only (no body).
+      Example: oelite-gitlab.sh registry-tag oelite/jupiter/apex 42 v1.2.3
+
    project-merge-method <project-path>
    project-merge-method <project-path> <agent> ff
       Read mode: print the project's current merge method (read-only).
@@ -6572,6 +6665,8 @@ case "$command" in
   pipeline-job-play) cmd_pipeline_job_play "$@" ;;
   runner-list) cmd_runner_list "$@" ;;
   runner-show) cmd_runner_show "$@" ;;
+  registry-repositories) cmd_registry_repositories "$@" ;;
+  registry-tag) cmd_registry_tag "$@" ;;
   pipelines) cmd_pipelines "$@" ;;
   pipeline-cancel) cmd_pipeline_cancel "$@" ;;
   pipeline-retry) cmd_pipeline_retry "$@" ;;
