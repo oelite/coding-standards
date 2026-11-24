@@ -139,6 +139,20 @@ class ScannerTests(unittest.TestCase):
             path.write_bytes(b"harmless\n")
             path.chmod(0o000)
             try:
+                # Capability probe: some runners (root, unrestricted ACLs) can
+                # still read mode-000 files regardless of ownership, so the
+                # denied scenario cannot be produced there. Skip rather than
+                # assert runner-specific behavior.
+                try:
+                    with open(path, "rb"):
+                        pass
+                except PermissionError:
+                    pass
+                else:
+                    self.skipTest(
+                        "runner reads mode-000 files regardless of ownership "
+                        "(e.g., root); permission-denied path not testable here"
+                    )
                 result = self.run_scanner(str(path))
             finally:
                 path.chmod(0o644)
@@ -174,11 +188,10 @@ class ScannerTests(unittest.TestCase):
         self.assertIn("scanned 1 file(s)", result.stdout)
 
     # ── fail-closed traversal (AC-1a: unreadable directory never silently passes)
+    # Runner-agnostic: probe the actual denial instead of testing identity
+    # (geteuid), so privileged non-root runners and platforms where mode bits
+    # are advisory skip consistently with the file-level twin below.
 
-    @unittest.skipIf(
-        hasattr(os, "geteuid") and os.geteuid() == 0,
-        "permission-denied traversal requires a non-root runner",
-    )
     def test_unreadable_directory_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -190,6 +203,19 @@ class ScannerTests(unittest.TestCase):
             (locked / "hidden.log").write_bytes(b"FAKE_VALUE_DO_NOT_USE\n")
             locked.chmod(0o000)
             try:
+                # Same capability probe as the file-level twin: if the runner
+                # can still list the mode-000 directory, the denied scenario
+                # is not testable here.
+                try:
+                    os.listdir(locked)
+                except PermissionError:
+                    pass
+                else:
+                    self.skipTest(
+                        "runner traverses mode-000 directories regardless of "
+                        "ownership (e.g., root); permission-denied path not "
+                        "testable here"
+                    )
                 result = self.run_scanner(str(root))
             finally:
                 locked.chmod(0o755)
