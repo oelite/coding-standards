@@ -4148,6 +4148,179 @@ print(sha.lower())
 '
 }
 
+# ---------------------------------------------------------------------------
+# #165 (TASK-49-GATE): fail-closed merge preflight gate.
+#
+# Immediately before the merge PUT the wrapper verifies, live:
+#   CI axis      — the MR head pipeline exists, is successful, and its sha
+#                  equals the reviewed source head. Stale or other-SHA
+#                  pipeline evidence refuses.
+#   Approval axis — at least one recorded approval from a user other than the
+#                  MR author whose approved_at is not older than the head
+#                  pipeline's creation, i.e. the approval must not predate the
+#                  current head. Zero recorded approvals, author-only
+#                  approvals, and approvals lacking a usable approved_at
+#                  refuse. approvals_required=0 and the approved boolean are
+#                  never treated as approval evidence.
+# Unknown, malformed, or unavailable evidence refuses (fail closed). This is
+# the wrapper-verifiable floor of the ratified #165 note 121033 contract, not
+# a substitute for required reviewers; SHA-conditional approval attestations
+# and the reviewer-roster gate (#167) remain future wrapper work. Only the
+# source SHA on the merge PUT is server-atomic: approval or CI changes after
+# the final readback are outside this guard's window. The gate covers the
+# immediate wrapper merge path only.
+# ---------------------------------------------------------------------------
+mr_merge_gate() {
+  python3 - "$@" <<'PYGATE'
+import json, re, sys
+from datetime import datetime
+
+
+def refuse(*parts):
+    print("REFUSE", *parts)
+    sys.exit(0)
+
+
+def load(path):
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate JSON key")
+            obj[key] = value
+        return obj
+    with open(path) as handle:
+        return json.load(handle, object_pairs_hook=unique_object)
+
+
+def parse_ts(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        ts = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return None if ts.tzinfo is None else ts
+
+
+def main():
+    mode = sys.argv[1]
+    mr = load(sys.argv[2])
+    head = mr.get("sha") if isinstance(mr, dict) else None
+    pipeline = mr.get("head_pipeline") if isinstance(mr, dict) else None
+    if not isinstance(pipeline, dict):
+        pipeline = None
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+        refuse("pipeline_missing")
+    if mode == "ci":
+        if pipeline is None:
+            refuse("pipeline_missing")
+        status = pipeline.get("status")
+        if status != "success":
+            refuse("pipeline_status", status if isinstance(status, str) and status else "unknown")
+        p_sha = pipeline.get("sha")
+        if not isinstance(p_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", p_sha) or p_sha.lower() != head.lower():
+            refuse("pipeline_sha", p_sha if isinstance(p_sha, str) and p_sha else "unknown")
+        if parse_ts(pipeline.get("created_at")) is None:
+            refuse("pipeline_created_at")
+        print("PROCEED")
+        return
+    # Approval axis: live approvals readback bound to the reviewed head.
+    if pipeline is None:
+        refuse("pipeline_missing")
+    pipeline_created = parse_ts(pipeline.get("created_at"))
+    if pipeline_created is None:
+        refuse("pipeline_created_at")
+    approvals = load(sys.argv[3])
+    if not isinstance(approvals, dict):
+        refuse("approvals_malformed")
+    approved_by = approvals.get("approved_by")
+    if approved_by is None:
+        approved_by = []
+    if not isinstance(approved_by, list):
+        refuse("approvals_malformed")
+    required = approvals.get("approvals_required")
+    required_text = str(required) if isinstance(required, int) and not isinstance(required, bool) else "unknown"
+    entries = []
+    for entry in approved_by:
+        user = entry.get("user") if isinstance(entry, dict) else None
+        username = user.get("username") if isinstance(user, dict) else None
+        if not isinstance(username, str) or not username:
+            refuse("approvals_malformed")
+        entries.append((username, parse_ts(entry.get("approved_at"))))
+    if not entries:
+        refuse("approvals_none", "approvals_required=" + required_text)
+    author = mr.get("author")
+    author_name = author.get("username") if isinstance(author, dict) else None
+    if not isinstance(author_name, str) or not author_name:
+        refuse("author_unknown")
+    independent = [entry for entry in entries if entry[0] != author_name]
+    if not independent:
+        refuse("approvals_author_only", author_name)
+    fresh = [entry for entry in independent if entry[1] is not None and entry[1] >= pipeline_created]
+    if not fresh:
+        username, approved_at = independent[0]
+        refuse(
+            "approvals_not_exact_head",
+            username,
+            "approved_at=" + (approved_at.isoformat() if approved_at else "unknown"),
+            "head_pipeline_created_at=" + pipeline_created.isoformat(),
+        )
+    print("PROCEED")
+
+
+try:
+    main()
+except Exception:
+    refuse("gate_error")
+PYGATE
+}
+
+# Map a gate refusal verdict to its diagnostic. Refusals name exactly which
+# check failed and never disclose credential material.
+mr_merge_gate_refuse() {
+  local mr_iid="$1" expected_sha="$2" verdict="$3"
+  shift 3
+  rm -f "$@"
+  case "$verdict" in
+    REFUSE\ pipeline_missing)
+      echo "[ERROR] MR !$mr_iid has no head pipeline evidence for the reviewed SHA $expected_sha; CI cannot be verified on the exact head. No merge sent." >&2
+      echo "[HINT] Check mr-status for CI evidence on the current head before merging." >&2 ;;
+    REFUSE\ pipeline_status\ *)
+      echo "[ERROR] MR !$mr_iid head pipeline is '${verdict#REFUSE pipeline_status }' (not success) at the reviewed SHA $expected_sha. No merge sent." >&2
+      echo "[HINT] Resolve CI on the reviewed head before merging." >&2 ;;
+    REFUSE\ pipeline_sha\ *)
+      echo "[ERROR] MR !$mr_iid head pipeline evidence belongs to a different head (${verdict#REFUSE pipeline_sha }), not the reviewed SHA $expected_sha; stale or other-SHA evidence cannot authorize a merge. No merge sent." >&2
+      echo "[HINT] Wait for CI on the current head, re-review it, then merge with its SHA." >&2 ;;
+    REFUSE\ pipeline_created_at)
+      echo "[ERROR] MR !$mr_iid head pipeline creation time is unavailable; approval freshness cannot be evaluated (fail closed). No merge sent." >&2 ;;
+    REFUSE\ approvals_http*)
+      echo "[ERROR] MR !$mr_iid approval evidence unavailable ${verdict#REFUSE approvals_http}; approvals cannot be assumed (fail closed). No merge sent." >&2
+      echo "[HINT] Check mr-status; if approvals remain unreadable the merge cannot proceed." >&2 ;;
+    REFUSE\ approvals_malformed)
+      echo "[ERROR] MR !$mr_iid approval evidence is unreadable or malformed (fail closed). No merge sent." >&2 ;;
+    REFUSE\ approvals_none\ *)
+      echo "[ERROR] MR !$mr_iid has zero recorded approvals (${verdict#REFUSE approvals_none }); approval cannot be inferred from the requirement. No merge sent." >&2
+      echo "[HINT] Record an independent approval first: oelite-gitlab.sh mr-approve <project-path> $mr_iid <agent>" >&2 ;;
+    REFUSE\ approvals_author_only\ *)
+      echo "[ERROR] MR !$mr_iid only recorded approval(s) belong to the MR author ${verdict#REFUSE approvals_author_only }; the approver must be independent. No merge sent." >&2
+      echo "[HINT] Record an independent approval first: oelite-gitlab.sh mr-approve <project-path> $mr_iid <agent>" >&2 ;;
+    REFUSE\ approvals_not_exact_head\ *)
+      local approver detail
+      approver="${verdict#REFUSE approvals_not_exact_head }"
+      approver="${approver%% *}"
+      detail="${verdict#REFUSE approvals_not_exact_head }"
+      detail="${detail#* }"
+      echo "[ERROR] MR !$mr_iid independent approval by $approver ($detail) is not bound to the head pipeline for the reviewed SHA $expected_sha; the approval must cover the current head. No merge sent." >&2
+      echo "[HINT] The approver must re-approve the current head: oelite-gitlab.sh mr-unapprove <project-path> $mr_iid <agent> && oelite-gitlab.sh mr-approve <project-path> $mr_iid <agent>" >&2 ;;
+    REFUSE\ author_unknown)
+      echo "[ERROR] MR !$mr_iid author identity is unavailable; approver independence cannot be verified (fail closed). No merge sent." >&2 ;;
+    *)
+      echo "[ERROR] MR !$mr_iid merge preflight could not be evaluated ($verdict); refusing (fail closed). No merge sent." >&2 ;;
+  esac
+  return 1
+}
+
 # Reject --delete-source-branch before any merge request is built or sent.
 # Immediate merge is preservation-only; the flag also passes through sourced
 # callers that invoke cmd_mr_merge directly.
@@ -4208,6 +4381,33 @@ cmd_mr_merge() {
     echo "[ERROR] MR !$mr_iid source HEAD moved: expected SHA $expected_sha; observed SHA $observed_sha. Review the new head before merging." >&2
     return 1
   fi
+
+  # #165 fail-closed preflight: exact-head CI, then an independent approval
+  # bound to the current head, both verified live at merge time. Evidence is
+  # never assumed from approvals_required=0 or the approved boolean.
+  local mr_json="$_API_RESPONSE" gate_mr_file gate_approvals_file verdict
+  gate_mr_file=$(mktemp) || return 1
+  gate_approvals_file=$(mktemp) || return 1
+  printf '%s' "$mr_json" > "$gate_mr_file"
+
+  verdict=$(mr_merge_gate ci "$gate_mr_file")
+  if [[ "$verdict" != PROCEED ]]; then
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file"
+    return 1
+  fi
+
+  if ! api_get "$endpoint/approvals" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "REFUSE approvals_http (HTTP ${_API_STATUS:-unknown})" "$gate_mr_file" "$gate_approvals_file"
+    return 1
+  fi
+  printf '%s' "$_API_RESPONSE" > "$gate_approvals_file"
+
+  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file")
+  if [[ "$verdict" != PROCEED ]]; then
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file"
+    return 1
+  fi
+  rm -f "$gate_mr_file" "$gate_approvals_file"
 
   # Only the SHA on the PUT can guard against a push after the read above.
   # The validated hex SHA needs no JSON escaping.
@@ -5740,7 +5940,17 @@ COMMANDS:
   mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--keep-source-branch] [--preserve-worktree]
     Merge immediately as the specified agent (default emma).
     The reviewed full SHA is required; --sha is an equivalent spelling.
-    GitLab checks that SHA on the preservation-only merge PUT. A mismatch
+    Before the merge PUT the wrapper verifies live, and refuses otherwise:
+    a head pipeline that is successful on that exact SHA (stale or other-SHA
+    CI evidence refuses), and at least one recorded approval from a user
+    other than the MR author whose approved_at is not older than the head
+    pipeline's creation. Zero recorded approvals, author-only approvals, and
+    missing or unreadable evidence refuse; approvals_required=0 and the
+    approved flag are never treated as approval (#165). Only the source SHA
+    on the PUT is server-atomic: approval or CI changes after the final
+    readback are outside this guard's window; closing that residual race
+    needs a project-level approval gate, which this wrapper does not change.
+    GitLab checks the SHA on the preservation-only merge PUT. A mismatch
     rejects the merge; there is no retry, unguarded fallback, auto-merge,
     source deletion, or local cleanup. Source branch and local worktrees are
     preserved on every outcome. --keep-source-branch and --preserve-worktree
