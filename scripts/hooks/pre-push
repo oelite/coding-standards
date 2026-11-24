@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Inspect Git's pre-push tuples. Never modify refs or contact the remote.
+set -euo pipefail
+export LC_ALL=C
+export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+
+block() {
+  printf '[ERROR] Push blocked: %s\n' "$1" >&2
+  exit 1
+}
+
+# Git sends newline-terminated text. Reading up to NUL also lets us reject
+# binary input rather than having Bash silently discard embedded NULs.
+if IFS= read -r -d '' tuples; then
+  block 'malformed push input (NUL byte).'
+fi
+[[ -n "$tuples" ]] || exit 0
+[[ "$tuples" == *$'\n' ]] || block 'unterminated push tuple.'
+
+case "$(git rev-parse --show-object-format)" in
+  sha1) oid_length=40 ;;
+  sha256) oid_length=64 ;;
+  *) block 'cannot determine the Git object format.' ;;
+esac
+zero=$(printf '%0*d' "$oid_length" 0)
+oid="[0-9a-f]{$oid_length}"
+tuple="^([^[:space:]]+) ($oid) (refs/(heads|tags)/[^[:space:]]+) ($oid)$"
+
+while IFS= read -r line; do
+  [[ "$line" =~ $tuple ]] || block 'malformed or unsupported push tuple.'
+  source_ref=${BASH_REMATCH[1]}
+  local_oid=${BASH_REMATCH[2]}
+  destination=${BASH_REMATCH[3]}
+  remote_oid=${BASH_REMATCH[5]}
+  git check-ref-format "$destination" >/dev/null 2>&1 || block 'invalid destination ref.'
+
+  case "$destination" in
+    refs/heads/develop|refs/heads/uat|refs/heads/main|refs/heads/master)
+      block "'$destination' is protected; use a merge request."
+      ;;
+  esac
+
+  if [[ "$source_ref" == '(delete)' ]]; then
+    [[ "$local_oid" == "$zero" && "$remote_oid" != "$zero" ]] || block 'malformed deletion tuple.'
+    continue
+  fi
+  [[ "$local_oid" != "$zero" ]] || block 'missing local object ID.'
+  case "$source_ref" in
+    refs/*) git check-ref-format "$source_ref" >/dev/null 2>&1 || block 'invalid source ref.' ;;
+    HEAD) ;;
+    *) [[ "$source_ref" == "$local_oid" ]] || block 'unsupported source ref.' ;;
+  esac
+
+  object_type=$(git cat-file -t "$local_oid" 2>/dev/null) || block 'local object is unavailable.'
+  if [[ "$destination" == refs/tags/* ]]; then
+    [[ "$remote_oid" == "$zero" || "$remote_oid" == "$local_oid" ]] || block "refusing to replace tag '$destination'."
+    continue
+  fi
+  [[ "$object_type" == commit ]] || block 'branch updates require a commit.'
+  [[ "$remote_oid" == "$zero" ]] && continue
+
+  remote_type=$(git cat-file -t "$remote_oid" 2>/dev/null) || block "remote tip for '$destination' is unavailable; fetch it first."
+  [[ "$remote_type" == commit ]] || block 'remote branch tip is not a commit.'
+  if git merge-base --is-ancestor "$remote_oid" "$local_oid" 2>/dev/null; then
+    continue
+  else
+    rc=$?
+    [[ "$rc" == 1 ]] || block "cannot verify ancestry for '$destination'."
+    block "non-fast-forward update to '$destination'; integrate the remote tip first."
+  fi
+done <<< "${tuples%$'\n'}"

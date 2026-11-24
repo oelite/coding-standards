@@ -419,11 +419,141 @@ repo_root() {
   echo "$root"
 }
 
+is_protected_workflow_branch() {
+  case "$1" in develop|uat|main|master) return 0 ;; esac
+  return 1
+}
+
+verify_worktree_push_config() {
+  local wt_path="$1" branch="$2" rc=0
+  if is_protected_workflow_branch "$branch"; then
+    echo "[ERROR] Push blocked: protected branches are MR-only." >&2
+    return 1
+  fi
+  # These options can redirect a bare push away from the verified upstream.
+  # Do not print their values: push URLs may carry credentials.
+  git -C "$wt_path" config --get-regexp \
+    '^(remote\..*\.(push|pushurl|mirror)|remote\.pushdefault|branch\..*\.pushremote|url\..*\.pushinsteadof)$' >/dev/null || rc=$?
+  if [[ "$rc" != 1 ]]; then
+    echo "[ERROR] Push blocked: cannot verify safe push configuration; ask a maintainer to reconcile remote push overrides." >&2
+    return 1
+  fi
+}
+
+install_worktree_hooks() {
+  local wt_path="$1" mode="${2:-install}" hooks_dir common_dir
+  hooks_dir=$(git -C "$wt_path" rev-parse --path-format=absolute --git-path hooks) || return 1
+  common_dir=$(git -C "$wt_path" rev-parse --path-format=absolute --git-common-dir) || return 1
+  # Do not write into a checkout, a global hooks directory, or an arbitrary
+  # core.hooksPath. Custom dispatchers require separate maintainer integration.
+  if [[ "$hooks_dir" != "$common_dir/hooks" || -L "$hooks_dir" ]]; then
+    echo "[ERROR] Refusing to install hooks outside the standard Git common hooks directory; ask a maintainer to reconcile core.hooksPath." >&2
+    return 1
+  fi
+
+  local hook src dst staging
+  for hook in pre-commit pre-push; do
+    src="$SCRIPT_DIR/hooks/$hook"
+    dst="$hooks_dir/$hook"
+    if [[ ! -f "$src" || ! -r "$src" || ! -x "$src" ]]; then
+      echo "[ERROR] Required hook source is unreadable or not executable: $src" >&2
+      echo "       The tracked hook must have executable mode 100755." >&2
+      return 1
+    fi
+    if [[ -e "$dst" || -L "$dst" ]]; then
+      if [[ -L "$dst" || ! -f "$dst" || ! -x "$dst" ]] || ! cmp -s "$src" "$dst"; then
+        echo "[ERROR] Refusing to replace or modify existing $hook hook at $dst; ask a maintainer to reconcile it." >&2
+        return 1
+      fi
+    fi
+  done
+
+  [[ "$mode" == check ]] && return 0
+  mkdir -p "$hooks_dir" || return 1
+  local stage_dir failed="" cleanup_failed=false
+  local -a pending=() published=()
+  stage_dir=$(mktemp -d "$hooks_dir/.oelite-hooks.XXXXXX") || return 1
+
+  # Prepare every missing hook before publishing either destination.
+  for hook in pre-commit pre-push; do
+    src="$SCRIPT_DIR/hooks/$hook"
+    dst="$hooks_dir/$hook"
+    if [[ -e "$dst" || -L "$dst" ]]; then
+      continue
+    fi
+    staging="$stage_dir/$hook"
+    if ! cp "$src" "$staging" || ! chmod 755 "$staging" ||
+       [[ ! -x "$staging" ]] || ! cmp -s "$src" "$staging"; then
+      failed="Could not stage $hook"
+      break
+    fi
+    pending+=("$hook")
+  done
+
+  if [[ -z "$failed" ]]; then
+    for hook in "${pending[@]}"; do
+      # A hard link publishes the complete file without replacing any entry.
+      if ! python3 -c 'import os, sys; os.link(sys.argv[1], sys.argv[2])' "$stage_dir/$hook" "$hooks_dir/$hook"; then
+        failed="Could not safely install $hook at $hooks_dir/$hook"
+        break
+      fi
+      published+=("$hook")
+    done
+  fi
+
+  if [[ -z "$failed" ]]; then
+    for hook in pre-commit pre-push; do
+      dst="$hooks_dir/$hook"
+      if [[ -L "$dst" || ! -f "$dst" || ! -x "$dst" ]] || ! cmp -s "$SCRIPT_DIR/hooks/$hook" "$dst"; then
+        failed="Could not verify $hook at $dst"
+        break
+      fi
+    done
+  fi
+
+  if [[ -n "$failed" ]]; then
+    echo "[ERROR] $failed" >&2
+    for hook in "${published[@]}"; do
+      dst="$hooks_dir/$hook"
+      # Keep the staging link until rollback so a replacement, even one with
+      # identical bytes, is not mistaken for this invocation's file.
+      if [[ ! -L "$dst" && "$dst" -ef "$stage_dir/$hook" ]]; then
+        rm -- "$dst" || { echo "[ERROR] Could not roll back $dst; maintainer inspection required." >&2; cleanup_failed=true; }
+      fi
+    done
+  fi
+
+  if $cleanup_failed; then
+    echo "[ERROR] Preserving staging files at $stage_dir for inspection." >&2
+    return 1
+  fi
+  if ! rm -f -- "$stage_dir/pre-commit" "$stage_dir/pre-push" || ! rmdir -- "$stage_dir"; then
+    echo "[ERROR] Could not clean hook staging directory $stage_dir." >&2
+    return 1
+  fi
+  [[ -z "$failed" ]] || return 1
+  echo "  Hooks:  pre-commit and pre-push verified at $hooks_dir"
+}
+
+# Reports the exact residue of a worktree that was created but whose #131 hook
+# installation or upstream verification failed. Nothing is auto-cleaned: the
+# caller must see that the checkout exists while setup is INCOMPLETE — it is
+# not a usable, verified worktree and must not be treated as success.
+report_incomplete_worktree_setup() {
+  local wt_path="$1" reason="$2" branch="${3:-}"
+  echo "" >&2
+  echo "[INCOMPLETE] Worktree setup did not finish; treat as failure:" >&2
+  echo "  Path:   $wt_path" >&2
+  [[ -n "$branch" ]] && echo "  Branch: $branch" >&2
+  echo "  Reason: $reason" >&2
+  echo "  State:  checkout and branch were retained; setup has not been verified." >&2
+  echo "  Action: do not use this checkout until a maintainer reconciles the failure." >&2
+}
+
 verify_worktree_upstream() {
   local wt_path="$1"
   local branch="${2:-$(git -C "$wt_path" symbolic-ref --quiet --short HEAD 2>/dev/null || true)}"
   local merge_ref remote
-
   if [[ -z "$branch" ]]; then
     echo "[ERROR] Cannot verify upstream: $wt_path is not on a local branch" >&2
     return 1
@@ -431,12 +561,13 @@ verify_worktree_upstream() {
 
   merge_ref=$(git -C "$wt_path" config --get "branch.$branch.merge" 2>/dev/null || true)
   remote=$(git -C "$wt_path" config --get "branch.$branch.remote" 2>/dev/null || true)
-  if [[ "$merge_ref" == refs/heads/develop || "$merge_ref" == refs/heads/main || "$merge_ref" == refs/heads/master ]]; then
+  if [[ "$merge_ref" == refs/heads/develop || "$merge_ref" == refs/heads/uat || "$merge_ref" == refs/heads/main || "$merge_ref" == refs/heads/master ]]; then
     echo "[ERROR] Refusing protected upstream for $branch: $remote/$merge_ref" >&2
     git -C "$wt_path" config --unset "branch.$branch.remote" 2>/dev/null || true
     git -C "$wt_path" config --unset "branch.$branch.merge" 2>/dev/null || true
   fi
 
+  verify_worktree_push_config "$wt_path" "$branch" || return 1
   if git -C "$wt_path" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
     git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null
   else
@@ -456,9 +587,10 @@ cmd_push_check() {
   branch=$(git -C "$wt_path" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
   merge_ref=$(git -C "$wt_path" config --get "branch.$branch.merge" 2>/dev/null || true)
   remote=$(git -C "$wt_path" config --get "branch.$branch.remote" 2>/dev/null || true)
-  if [[ -z "$branch" || "$branch" == develop || "$branch" == main || "$branch" == master || "$remote" != origin || "$merge_ref" != "refs/heads/$branch" ]]; then
-    echo "[ERROR] Push blocked: $branch must track origin/$branch (remote='$remote', merge='$merge_ref')" >&2
-    echo "       Set the feature upstream explicitly after its remote branch exists; never push to develop/main/master." >&2
+  verify_worktree_push_config "$wt_path" "$branch" || return 1
+  if [[ -z "$branch" || "$remote" != origin || "$merge_ref" != "refs/heads/$branch" ]]; then
+    echo "[ERROR] Push blocked: $branch must track origin/$branch." >&2
+    echo "       Set the feature upstream explicitly after its remote branch exists; never push to a protected branch." >&2
     return 1
   fi
   if ! git -C "$wt_path" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
@@ -983,6 +1115,11 @@ cmd_worktree_create() {
   fi
 
   validate_agent "$agent" || return 1
+  if is_protected_workflow_branch "$branch" || [[ "$branch" == -* || "$branch" == refs/* ]] ||
+     ! git check-ref-format "refs/heads/$branch" >/dev/null; then
+    echo '[ERROR] worktree-create requires a valid, non-protected branch name.' >&2
+    return 1
+  fi
 
   # Backward-compat: if $3 is set and does NOT start with '--', treat it as
   # the legacy positional base_branch. This preserves the documented call form
@@ -1140,7 +1277,9 @@ cmd_worktree_create() {
   fi
 
   local root
-  root=$(repo_root)
+  root=$(repo_root) || return 1
+  verify_worktree_push_config "$root" "$branch" || return 1
+  install_worktree_hooks "$root" check || return 1
   local wt_suffix="$agent"
   if [[ -n "$issue" ]]; then
     wt_suffix="${agent}-${issue}"
@@ -1157,10 +1296,12 @@ cmd_worktree_create() {
   # before attempting git worktree add. An orphan is a .worktrees/<agent>* dir on disk
   # that is not tracked by git — git would refuse with "fatal: '<path>' already exists".
   # Suggest cleanup so the user is not stuck.
-  local orphans=""
-  detect_orphan_worktrees "$agent" > /tmp/oelite-orphans-$$.txt 2>/dev/null || true
-  orphans=$(</tmp/oelite-orphans-$$.txt)
-  rm -f /tmp/oelite-orphans-$$.txt
+  local orphans="" orphan_rc=0
+  orphans=$(detect_orphan_worktrees "$agent") || orphan_rc=$?
+  if (( orphan_rc != 0 )) && [[ -z "$orphans" ]]; then
+    echo '[ERROR] Could not check for orphan worktrees.' >&2
+    return 1
+  fi
   if [[ -n "$orphans" ]]; then
     echo "[ERROR] Orphaned worktree directory detected for agent '$agent':" >&2
     while IFS= read -r line; do
@@ -1193,8 +1334,9 @@ cmd_worktree_create() {
     fi
   fi
 
+  base_branch=${base_branch#origin/}
   echo "Fetching latest from origin..."
-  git fetch origin --quiet
+  git fetch origin --quiet || return 1
 
   if ! git show-ref --verify --quiet "refs/heads/$branch"; then
     if ! git show-ref --verify --quiet "refs/remotes/origin/$base_branch"; then
@@ -1202,35 +1344,61 @@ cmd_worktree_create() {
       return 1
     fi
     echo "Creating branch $branch from origin/$base_branch..."
-    git branch "$branch" "origin/$base_branch"
+    # Never inherit upstream from the base, even with branch.autoSetupMerge=always.
+    git branch --no-track "$branch" "refs/remotes/origin/$base_branch" || return 1
   fi
 
   echo "Creating worktree at $wt_path..."
-  git worktree add "$wt_path" "$branch"
+  if ! git worktree add "$wt_path" "$branch"; then
+    echo "[ERROR] git worktree add failed for $wt_path; inspect the checkout and branch before retrying." >&2
+    return 1
+  fi
 
-  # ── Fail-closed upstream safety (#1809) ──
-  # `git branch <feature> origin/develop` makes git auto-track origin/develop,
-  # so a bare `git push` would target the protected branch. Normalize to
-  # origin/<feature> when it exists, else remove the upstream entirely.
-  verify_worktree_upstream "$wt_path" "$branch"
+  # An existing same-name remote feature branch may be used as upstream.
+  if ! verify_worktree_upstream "$wt_path" "$branch"; then
+    report_incomplete_worktree_setup "$wt_path" "upstream verification failed" "$branch"
+    return 1
+  fi
 
-  git config extensions.worktreeConfig true
+  if ! git config extensions.worktreeConfig true; then
+    report_incomplete_worktree_setup "$wt_path" "could not enable worktree-specific configuration" "$branch"
+    return 1
+  fi
 
   local owner_name
   owner_name=$(get_agent_name "$owner")
   local owner_email
   owner_email=$(get_agent_email "$owner")
 
-  git -C "$wt_path" config --worktree user.name "$owner_name"
-  git -C "$wt_path" config --worktree user.email "$owner_email"
+  if ! git -C "$wt_path" config --worktree user.name "$owner_name" ||
+     ! git -C "$wt_path" config --worktree user.email "$owner_email"; then
+    report_incomplete_worktree_setup "$wt_path" "worktree owner identity configuration failed" "$branch"
+    return 1
+  fi
 
-  echo "$owner" > "$wt_path/.git-worktree-owner"
+  if ! printf '%s\n' "$owner" > "$wt_path/.git-worktree-owner"; then
+    report_incomplete_worktree_setup "$wt_path" "could not write .git-worktree-owner" "$branch"
+    return 1
+  fi
 
   local repo_rel_path
   repo_rel_path=$(basename "$root")
   local gitlab_project="oelite/$(git -C "$root" remote get-url origin 2>/dev/null | sed 's|.*oelite/||; s|\.git$||' || echo "unknown/$repo_rel_path")"
 
-  cat > "$wt_path/.oe-scope" <<OE_SCOPE
+  # ── Install worktree hooks (worktree enforcement, #131) ──
+  # Resolves the EFFECTIVE hooks directory (`git rev-parse --git-path hooks`
+  # honors core.hooksPath for linked worktrees). Installs the pre-commit
+  # enforcement hook and the pre-push destination guard, preserving any
+  # unrelated hooks: a conflicting existing hook fails closed (no clobber,
+  # no silently skipping the guard). Every hook is staged and verified before
+  # either destination is published; a failure rolls back only files this
+  # invocation created and reports the setup as INCOMPLETE.
+  if ! install_worktree_hooks "$wt_path"; then
+    report_incomplete_worktree_setup "$wt_path" "worktree hook installation failed" "$branch"
+    return 1
+  fi
+  # Do not write a scope anchor or modify .gitignore until the hooks verify.
+  if ! cat > "$wt_path/.oe-scope" <<OE_SCOPE
 # OElite Worktree Scope — auto-generated by worktree-create
 # This file is NOT committed (gitignored). It is a per-worktree context anchor.
 # After context compaction, read this file to restore your working scope.
@@ -1246,34 +1414,16 @@ ISSUE=$issue
 TASK_DESCRIPTION=
 CREATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 OE_SCOPE
+  then
+    report_incomplete_worktree_setup "$wt_path" "could not write .oe-scope" "$branch"
+    return 1
+  fi
 
   if ! grep -qx '.oe-scope' "$wt_path/.gitignore" 2>/dev/null; then
-    echo '.oe-scope' >> "$wt_path/.gitignore"
-  fi
-
-  # ── Install pre-commit hook (worktree enforcement) ──
-  # In a worktree, $wt_path/.git is a file (gitdir pointer), not a directory.
-  # The real gitdir comes from `git rev-parse --git-dir`, which is the only
-  # path where `hooks/` is actually a directory.
-  local hook_src="$SCRIPT_DIR/hooks/pre-commit"
-  local hook_gitdir hook_dst
-  hook_gitdir=$(git -C "$wt_path" rev-parse --git-dir 2>/dev/null || true)
-  if [[ -z "$hook_gitdir" ]]; then
-    hook_dst="$wt_path/.git/hooks/pre-commit"
-  else
-    # Resolve relative paths (e.g. ".git") against the worktree root.
-    case "$hook_gitdir" in
-      /*) hook_dst="$hook_gitdir/hooks/pre-commit" ;;
-      *)  hook_dst="$wt_path/$hook_gitdir/hooks/pre-commit" ;;
-    esac
-  fi
-  if [[ -f "$hook_src" ]]; then
-    mkdir -p "$(dirname "$hook_dst")"
-    cp "$hook_src" "$hook_dst"
-    chmod +x "$hook_dst"
-    echo "  Hook:   pre-commit hook installed at $hook_dst"
-  else
-    echo "  [WARN] Pre-commit hook source not found at: $hook_src" >&2
+    printf '%s\n' '.oe-scope' >> "$wt_path/.gitignore" || {
+      report_incomplete_worktree_setup "$wt_path" "could not append .oe-scope to .gitignore" "$branch"
+      return 1
+    }
   fi
 
   if [[ "$owner" != "$agent" ]]; then
