@@ -159,6 +159,16 @@ run_gates --service mongo --inventory "$WORKDIR/badsvc/inventory.txt" --evidence
 check_status 'unknown service refused' "$st" refuse
 assert_contains 'refusal lists known services' "$out" 'known service (mongo redis clickhouse rabbitmq minio mongostudioui)'
 
+# ── --service flag must match the inventory's service= value ────────────────
+# A mismatched flag is never silently ignored (review M-2): refusal names both.
+make_inventory "$WORKDIR/svcflag"; make_evidence "$WORKDIR/svcflag/evidence"
+sed -i '' 's/^service=.*/service=redis/' "$WORKDIR/svcflag/inventory.txt"
+run_gates --service mongo --inventory "$WORKDIR/svcflag/inventory.txt" --evidence-dir "$WORKDIR/svcflag/evidence" --maintenance-window-approved; st=$GATES_ST
+check_status 'mismatched --service flag refused' "$st" refuse
+assert_contains 'refusal names the --service flag value' "$out" "--service 'mongo' does not match"
+assert_contains 'refusal names the inventory service value' "$out" "service= value 'redis'"
+assert_not_contains 'mismatch never reports gates passed' "$out" 'GATES PASSED'
+
 make_inventory "$WORKDIR/nocons"; make_evidence "$WORKDIR/nocons/evidence"
 grep -v '^consumer|' "$WORKDIR/nocons/inventory.txt" > "$WORKDIR/nocons/tmp" && mv "$WORKDIR/nocons/tmp" "$WORKDIR/nocons/inventory.txt"
 run_gates --service mongo --inventory "$WORKDIR/nocons/inventory.txt" --evidence-dir "$WORKDIR/nocons/evidence" --maintenance-window-approved; st=$GATES_ST

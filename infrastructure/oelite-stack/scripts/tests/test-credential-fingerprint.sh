@@ -3,6 +3,11 @@
 # Synthetic values only: no real .env is read, no service/network is contacted,
 # and no actual credential is ever handled. The fingerprint subcommand must
 # record only a SHA-256 prefix plus a timestamp and never echo the value.
+#
+# Known fail-closed quirk (documented in the script header, not changed here):
+# a value piped WITHOUT a trailing newline is refused — `read` hits EOF before
+# the line delimiter and returns nonzero, so the partial value is discarded.
+# All fixtures below therefore pipe values WITH a trailing newline.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

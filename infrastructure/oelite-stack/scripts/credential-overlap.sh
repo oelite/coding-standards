@@ -17,7 +17,12 @@
 #   fingerprint  Read ONE credential value from stdin and record only a
 #                timestamped SHA-256 fingerprint (first 12 hex chars). The
 #                value itself is never echoed. Empty or multi-line input is
-#                refused. This defines the redacted evidence format.
+#                refused. This defines the redacted evidence format. Note:
+#                a value piped WITHOUT a trailing newline is also refused —
+#                `read` hits EOF before the line delimiter and returns
+#                nonzero, so the value is discarded. Fail-closed by design:
+#                always pipe the value with a trailing newline
+#                (e.g. printf '%s\n' "$value").
 #
 # Follows the generate-secrets.sh (#136/#137) guard pattern: every refusal
 # happens BEFORE any action that could have side effects, and refusal output
@@ -32,6 +37,8 @@
 #   ./scripts/credential-overlap.sh --help
 #
 # Services: mongo | redis | clickhouse | rabbitmq | minio | mongostudioui
+# A --service flag that contradicts the inventory's service= value is refused
+# (naming both values) — it is never silently ignored.
 # Inventory format (v1) and evidence files are documented in
 # docs/CREDENTIAL-OVERLAP-RUNBOOK.md. Tests: scripts/tests/test-credential-overlap.sh
 # and scripts/tests/test-credential-fingerprint.sh (offline; synthetic values only).
@@ -145,6 +152,13 @@ EOF
 
   if [ -n "$IN_SERVICE" ] && ! printf '%s' "$IN_SERVICE" | grep -Eq "$SERVICES_REGEX"; then
     MISSING+=("known service ($SERVICES); got '$IN_SERVICE'")
+  fi
+
+  # A --service flag that contradicts the inventory's service= header would
+  # silently run the wrong service's gate set and procedure summary; refuse
+  # naming both values rather than guessing which one is correct. Fail-closed.
+  if [ -n "$SERVICE" ] && [ -n "$IN_SERVICE" ] && [ "$SERVICE" != "$IN_SERVICE" ]; then
+    MISSING+=("--service '$SERVICE' does not match the inventory's service= value '$IN_SERVICE' (rerun with --service matching the inventory)")
   fi
 
   # A deterministic same-user password rewrite is NOT overlap (#123 AC):
@@ -362,6 +376,6 @@ cat <<'GLOBAL'
   invalidation note: for this service, fresh-connection rejection and
   existing-connection invalidation are distinct events; the per-service
   procedure above states which requires explicit termination. Full matrix:
-  runbook §3.
+  runbook §13 (§3 is the consumer inventory).
 GLOBAL
 rm -f "$CONSUMERS_FILE"
