@@ -54,7 +54,9 @@ Evaluate policy, roster, contributors, context, verdicts and HOLDs alongside the
 
 **Only the source SHA comparison is atomic.** The final read narrows but cannot eliminate races: a same-SHA HOLD, verdict change, revocation, roster or link edit, retarget, or CI change can occur after the relevant read and before the PUT. Multiple reads are not a GitLab transaction. Notes are editable, author-attributed records, not cryptographic receipts. The proposed register helps establish continuity and detect changes at evaluation; it does not make the merge atomic. Web, direct API, native auto-merge and other paths are not covered. GitLab required approval rules and native blocking **Request changes** are Premium/Ultimate features; neither feature, the deployed tier, nor any setting is assumed or changed. A requirement for server-atomic reviewer enforcement needs a separate decision.
 
-## 7. Offline acceptance scenarios
+## 7. Offline acceptance scenarios (complete offline test specification for this design)
+
+> **Note:** This section is the complete offline test specification for this design. No separate test artifact is required, because AC #4 of issue #167 asks for the positive and negative offline test cases to be included in the design document itself.
 
 Use deterministic input snapshots and a recorded merge-call boundary. Positive cases assume the existing #165 checks and complete evidence unless stated. In every preflight refusal, assert **zero merge PUTs**, and in an auto-approval consumer assert no approval for that MR.
 
