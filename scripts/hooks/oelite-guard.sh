@@ -191,15 +191,20 @@ docker_cmd_targets_shared_infra() {
 compose_files_from_cmd() {
   local tok in_f=0
   for tok in $1; do
-    case "$tok" in
-      -f|--file) in_f=1; continue ;;
-      -f=*)      printf '%s\n' "${tok#-f=}"; continue ;;
-      --file=*)  printf '%s\n' "${tok#--file=}"; continue ;;
-    esac
-    if (( in_f )); then
-      printf '%s\n' "$tok"
-      in_f=0
+    if (( ! in_f )); then
+      case "$tok" in
+        -f|--file) in_f=1; continue ;;
+        -f=*|--file=*) tok="${tok#*=}" ;;
+        *) continue ;;
+      esac
     fi
+    # Word splitting retains literal quotes in both `-f "file"` and `--file="file"`.
+    case "$tok" in
+      \"*\") tok="${tok#\"}"; tok="${tok%\"}" ;;
+      \'*\') tok="${tok#\'}"; tok="${tok%\'}" ;;
+    esac
+    printf '%s\n' "$tok"
+    in_f=0
   done
   return 0
 }
@@ -635,60 +640,69 @@ done
 # ── Gate E (Bash): block docker commands that would create a second instance ──
 # The shared stack is managed only through oelite-stack.sh / the shared compose
 # file. `docker run <shared-image>` and per-repo compose files are prohibited.
-is_docker_cmd() {
-  [[ "$CMD" =~ (^|[[:space:]/])docker(-compose)?[[:space:]] ]]
+check_compose_file() {
+  local path="$1" content
+  [[ -f "$path" ]] || return 0
+  in_shared_stack "$path" && return 0
+  if ! content="$(cat "$path" 2>/dev/null)" || compose_declares_shared_infra "$content"; then
+    block "$path" "standalone-infra-cmd" "Bash(docker compose)"
+  fi
 }
-# Best-effort CWD of the command being evaluated: honour a `cd <dir>` that is
-# separated from the docker command by shell operators (`&&`, `||`, `;`,
-# newline), so relative -f paths resolve the way the shell would resolve them.
-# Handles `cd X && docker compose ...`, `cd X; docker compose ...` and
-# `cd X\n docker compose ...` alike. Falls back to $PWD when no resolvable
-# `cd` is present (issue #30 root cause 3).
+
+check_docker_segment() {
+  local segment="$1" base_dir="$2" compose_arg default_cf saw_compose_file=0
+  # `docker run` is never the sanctioned way to manage the singleton.
+  if [[ "$segment" =~ (^|[[:space:]/])docker[[:space:]]+(-[^[:space:]]+[[:space:]]+)*run([[:space:]]|$) ]] \
+     && docker_cmd_targets_shared_infra "$segment"; then
+    block "$segment" "standalone-infra-cmd" "Bash(docker run)"
+  fi
+  [[ "$segment" =~ (^|[[:space:]/])(docker[[:space:]]+(-[^[:space:]]+[[:space:]]+)*compose|docker-compose)([[:space:]]|$) ]] || return 0
+  while IFS= read -r compose_arg; do
+    [[ -z "$compose_arg" ]] && continue
+    saw_compose_file=1
+    [[ "$compose_arg" != /* ]] && compose_arg="$base_dir/$compose_arg"
+    check_compose_file "$compose_arg"
+  done < <(compose_files_from_cmd "$segment")
+
+  # With no -f, check every supported default filename in the command's CWD.
+  if (( saw_compose_file == 0 )); then
+    for default_cf in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+      check_compose_file "$base_dir/$default_cf"
+    done
+  fi
+}
+
+# Track literal cd segments in order without evaluating shell code. Gate E
+# checks each Docker command at its own apparent CWD, not the final directory.
 cmd_base_dir() {
-  local prefix="${CMD%%docker compose*}" tok
-  prefix="${prefix//$'\n'/;}"
-  prefix="${prefix//&&/;}"
-  prefix="${prefix//||/;}"
-  [[ -z "$prefix" ]] && { printf '%s\n' "$PWD"; return 0; }
+  local cur="$PWD" tok joined="$CMD" mode="${1:-cwd}"
   local -a segments=()
-  IFS=';' read -r -a segments <<< "$prefix"
-  for tok in "${segments[@]}"; do
+  local continuation=$'\\\n'
+  joined="${joined//"$continuation"/}"
+  joined="${joined//$'\n'/;}"
+  joined="${joined//&&/;}"
+  joined="${joined//||/;}"
+  IFS=';' read -r -a segments <<< "$joined"
+  for tok in ${segments[@]+"${segments[@]}"}; do
     tok="${tok#"${tok%%[![:space:]]*}"}"
     tok="${tok%"${tok##*[![:space:]]}"}"
-    [[ "$tok" == cd\ * || "$tok" == cd ]] || continue
+    if [[ ! "$tok" =~ ^cd[[:space:]]+ ]]; then
+      if [[ "$mode" == docker ]]; then check_docker_segment "$tok" "$cur"; fi
+      continue
+    fi
     tok="${tok#cd}"
     tok="${tok#"${tok%%[![:space:]]*}"}"
     tok="${tok%\"}"; tok="${tok#\"}"
     tok="${tok%\'}"; tok="${tok#\'}"
     [[ -z "$tok" ]] && continue
-    [[ "$tok" != /* ]] && tok="$PWD/$tok"
+    [[ "$tok" != /* ]] && tok="$cur/$tok"
     tok="$(canon "$tok")"
-    [[ -d "$tok" ]] && { printf '%s\n' "$tok"; return 0; }
+    [[ -d "$tok" ]] && cur="$tok"
   done
-  printf '%s\n' "$PWD"
+  if [[ "$mode" == cwd ]]; then printf '%s\n' "$cur"; fi
 }
-if is_docker_cmd; then
-  base_dir="$(cmd_base_dir)"
-  saw_compose_file=0
-  while IFS= read -r compose_arg; do
-    [[ -z "$compose_arg" ]] && continue
-    saw_compose_file=1
-    [[ "$compose_arg" != /* ]] && compose_arg="$base_dir/$compose_arg"
-    in_shared_stack "$compose_arg" && continue
-    if [[ -f "$compose_arg" ]] && compose_declares_shared_infra "$(cat "$compose_arg" 2>/dev/null)"; then
-      block "$compose_arg" "standalone-infra-cmd" "Bash(docker compose)"
-    fi
-  done < <(compose_files_from_cmd "$CMD")
-  # `docker run` is never the sanctioned way to manage the singleton.
-  if [[ "$CMD" =~ (^|[[:space:]/])docker(-compose)?[[:space:]]+(-[^[:space:]]+[[:space:]]+)*run([[:space:]]|$) ]] \
-     && docker_cmd_targets_shared_infra "$CMD"; then
-    block "$CMD" "standalone-infra-cmd" "Bash(docker run)"
-  fi
-  # No -f at all: the default compose file in the command's CWD.
-  if (( saw_compose_file == 0 )) && [[ -f "$base_dir/docker-compose.yml" ]] \
-     && compose_declares_shared_infra "$(cat "$base_dir/docker-compose.yml" 2>/dev/null)"; then
-    block "$base_dir/docker-compose.yml" "standalone-infra-cmd" "Bash(docker compose)"
-  fi
+if [[ "$CMD" == *docker* ]]; then
+  cmd_base_dir docker
 fi
 
 # ── Gate F (Bash): git mutations against the WORKSPACE root repo ────────────
