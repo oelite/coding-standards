@@ -296,7 +296,7 @@ test:
     - dotnet test --configuration Release --filter "Category!=Integration"
 ```
 
-**Never** attempt to spawn Docker containers in CI/CD. The CI environment does not have Docker available, and container spawning is a security and resource risk.
+**Never** attempt to spawn Docker containers in CI/CD. The CI environment does not have Docker available, and container spawning is a security and resource risk. The only runner-side container provisioning in CI is job-declared GitLab `services:` for a protected-branch integration job that actually consumes them (see `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §1/§2.4 and standard 16 § "CI Runner Service Scope"); without such a job, integration tests are filtered out of CI and run against the developer's shared stack.
 
 ---
 
@@ -309,7 +309,7 @@ test:
 | Assertions on hardcoded data ("Test Product") | Tests pass even if the API returns completely different data |
 | Unit test calling `MongoDbCentre` directly | This IS an integration test — must use `[Trait("Category", "Integration")]` |
 | No cleanup of test data after test | Tests become non-deterministic and flaky |
-| Running integration tests in CI/CD | Docker containers are not permitted in CI/CD |
+| Running integration tests in CI/CD without a dedicated CI integration job + ephemeral runner `services:` | CI has no Docker engine access for ad-hoc spawning; only job-declared GitLab `services:` provide runner-side containers, permitted for protected-branch integration jobs per `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §1/§2.4. Without such a job, keep the `Category!=Integration` filter and run integration tests against the shared stack locally. |
 | **Per-repo `docker-compose.test.yml` / `docker-compose.dev.yml` defining MongoDB, Redis, RabbitMQ, etc.** | Violates the singleton model — the shared stack owns these services. Duplicates drain dev-machine resources. Blocked by `oelite-guard.sh` Gate E. |
 | **`docker run mongo:8.0` (or any shared-service image) to satisfy a test** | Same as above. If the shared stack is down, restart it — never create a replacement. Blocked by `oelite-guard.sh` Gate E. |
 | **Testcontainers-style fixture that starts its own MongoDB/Redis** | The stack is a machine-wide singleton; a per-test container is a second instance. Blocked by `oelite-guard.sh` Gate E. |

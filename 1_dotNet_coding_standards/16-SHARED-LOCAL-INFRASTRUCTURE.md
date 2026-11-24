@@ -93,8 +93,12 @@ mongodb://localhost:27017/?directConnection=true
 3. **Connection strings use canonical ports** (27017, 6379, 8123, 9000, 9092, 5672, 1025 SMTP, 8025 Mailpit UI/API).
 4. **Per-project databases/buckets/vhosts** are created by running the project onboarding scripts during project setup. Credentials are stored in the project's own gitignored secrets. Never committed to coding-standards.
 5. **Worktrees never spin up containers.** New worktrees connect to the existing singleton.
-6. **CI/CD skips integration tests** with `Category!=Integration` filter. CI never touches this stack.
+6. **The shared stack is developer-machine infrastructure; CI never touches it.** Integration tests normally run locally against this singleton. CI uses `Category!=Integration` unless a protected-branch CI integration job actually runs those tests using runner-provided, job-scoped GitLab `services:` (see `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §1 and §2.4).
 7. **A stopped or unhealthy shared service is recovered by restarting the shared stack** — `./oelite-stack.sh up` (idempotent). This is the ONLY sanctioned recovery path. **Never** create a replacement container, a per-repo compose file, or a Testcontainers fixture to stand in for a down service.
+
+### CI Runner Service Scope
+
+The singleton and Gate E rules above govern developer machines and their worktrees. They do not prohibit ephemeral, job-scoped GitLab runner `services:` declared in `.gitlab-ci.yml`: those runner-side services are not instances of, and must never connect to, a developer's shared stack. CI service provisioning is governed by `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md`; it is permitted only when a CI integration job actually consumes the services. If integration tests are filtered out and no such job consumes them, the service declarations are dead configuration and MUST be removed. Apex #794 / MR !405 is the audit precedent: unused service containers were removed after confirming no integration job consumed them.
 
 ### ❌ PROHIBITED
 
@@ -139,7 +143,7 @@ No application code changes are required — connection string is the only edit.
 
 ## What This Standard Does NOT Cover
 
-- **Production infrastructure** (Kubernetes, CI/CD, cloud deployments) — see `agents/packs/infrastructure.md` for CI/CD pipeline requirements, and `5_git_workflow_standards/GIT-WORKFLOW-STANDARDS.md` §2.1.2 ("Branch Promotion & Deployment Gates") for the promotion-gate standard governing develop → uat → main deployments
+- **Production infrastructure** (Kubernetes, CI/CD, cloud deployments). In particular, runner-side ephemeral GitLab `services:` are outside this developer-machine singleton standard and are governed by `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §1 and §2.4; they are retained only for a CI integration job that consumes them. See `agents/packs/infrastructure.md` for CI/CD pipeline requirements, and `5_git_workflow_standards/GIT-WORKFLOW-STANDARDS.md` §2.1.2 ("Branch Promotion & Deployment Gates") for the promotion-gate standard governing develop → uat → main deployments.
 - **Application-level sharding decisions** (which collections to shard, which shard keys) — owned by each app
 - **Cross-region replication** — not needed in local dev
 
@@ -171,3 +175,4 @@ After implementation, the **shared infrastructure** is owned by **Ethan** (DevOp
 | 2026-09-28 | Ethan (Sisyphus) | Add Service Recovery Procedure; extend PROHIBITED with `docker run`, Testcontainers, and per-repo test/dev compose files; add Gate E verification. Issue #29. |
 | 2026-10-15 | Ethan | Add shared Mailpit v1.30.2, canonical SMTP/API endpoints, and singleton enforcement. Issue #45. |
 | 2026-11-20 | Ethan | Add the ClickHouse minimum-4 GiB-RAM HARD RULE (Code 241 rationale) to the canonical infra standard; cite the UAT/Production runtime evidence and the staged-manifest drift reconciliation. Issue #145. |
+| 2026-11-24 | Ethan | Clarify that runner-side ephemeral CI `services:` are outside the developer-machine singleton, and retain them only for consuming CI integration jobs. Apex #794 / MR !405; issue #41. |

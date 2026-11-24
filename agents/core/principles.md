@@ -13,7 +13,7 @@
 | **Worktree Identity** | `oelite-gitlab worktree-create <role> <branch>` BEFORE any edit | Pre-commit hook blocks commits outside worktree or on protected branches |
 | **Sync First** | `oelite-gitlab worktree-sync` BEFORE worktree creation (safe sync — does NOT checkout develop) | Manual verification in bootstrap; `worktree-create` warns if develop is stale |
 | **Zero Mock Data** | No fake/placeholder/TODO/hard-coded data in delivered code | Olivia rejects; Grace/Felix reject |
-| **Zero Mock Persistence** | Integration/E2E tests use REAL Docker infra — the shared singleton stack at `infrastructure/oelite-stack/` (see `16-SHARED-LOCAL-INFRASTRUCTURE.md`). **NEVER** create a per-repo container for a shared service: no per-repo `docker-compose*.yml` defining MongoDB/Redis/ClickHouse/Kafka/RabbitMQ/MinIO/OpenSearch/Mailpit, no `docker run <shared-service>`, no Testcontainers fixture. If a shared service is down, **restart the shared stack** (`./oelite-stack.sh up`) — never create a replacement. Machine-enforced by `oelite-guard.sh` Gate E. | Guard Gate E (exit 2) + CI skips via `[Trait("Category","Integration")]` + `@skipCI` |
+| **Zero Mock Persistence** | Integration/E2E tests use REAL infrastructure (never mock persistence). On developer machines, use the shared singleton stack at `infrastructure/oelite-stack/` (see `16-SHARED-LOCAL-INFRASTRUCTURE.md`); **NEVER** create a per-repo shared-service container via compose, `docker run`, or Testcontainers. Gate E enforces this developer-machine boundary. CI runners never touch the developer stack: a protected-branch CI integration job may use real, ephemeral runner-side GitLab `services:` per `CI-PIPELINE-EFFICIENCY-STANDARD.md` §1/§2.4, retained only while a job consumes them (Apex #794 / MR !405); otherwise filter integration tests out and report the CI gap. | Guard Gate E (exit 2) + CI tier/filter policy |
 | **No Type Suppression** | `as any`, `@ts-ignore`, `@ts-expect-error` = blocked | LSP diagnostics + code review |
 | **Verification Mandatory** | Build + tests + health check = required before "done" | Role-specific verification checklists |
 | **Issue-First** | No work begins (no worktree, no code, no exploration) until a GitLab issue ticket exists and meets Definition of Ready (`TASK-TEMPLATES.md` §1), created using `ISSUE-MR-TEMPLATES.md` | Bootstrap refuses to proceed without issue IID; reviewers reject MRs with no linked issue |
@@ -114,7 +114,7 @@ Start empty, load from API, render explicit loading/empty/error states. If an AP
 - MongoDB, Redis, ClickHouse, OpenSearch, RabbitMQ, Kafka, MinIO
 - **MUST NOT create per-repo containers** — the 8 shared services are a machine-wide singleton; if a service is down, restart the shared stack (`./oelite-stack.sh up`), never create a replacement. Enforced by `oelite-guard.sh` Gate E.
 - Mark: `[Trait("Category", "Integration")]` + `[Category("SkipCI")]`
-- CI runs: `dotnet test --filter "Category!=Integration"`
+- CI default: `dotnet test --filter "Category!=Integration"`. The CI integration-tier exception is limited to protected-branch jobs using runner-provided ephemeral `services:` per `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §2.4; such services must have a consuming integration job or be removed as dead config. CI never connects to the developer singleton.
 
 ### E2E Browser Tests (Playwright)
 - **MANDATORY for all web apps** — unit tests alone insufficient

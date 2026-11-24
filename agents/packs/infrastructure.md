@@ -64,8 +64,9 @@ Ethan (primary), Marcus (architecture review)
 
 ## CI/CD Pipeline Requirements
 - Stage pattern: `version → build → test → pack/deploy → build_docker → deploy_k8s`
-- Skip data-layer integration tests: `dotnet test --filter "Category!=Integration"`
-- Skip E2E browser tests in MR pipelines (no E2E in MR pipelines). E2E runs in CI only as part of the promotion chain: blocking E2E in the `develop → uat` promotion soak and `uat → main` promotion evidence (see `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §2.3). No nightly/scheduled E2E pipelines. Developers run the full E2E suite locally before marking an MR Ready (§2.2).
+- Skip data-layer integration tests: `dotnet test --filter "Category!=Integration"` (unless a protected-branch integration job actually runs them).
+- **CI service scope**: runner-side ephemeral GitLab `services:` are outside standard 16's developer-machine singleton and Gate E; they are governed by `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §1/§2.4. Retain `services:` ONLY for a CI integration job that consumes them; otherwise remove them as dead config instead of leaving them on filtered-out test jobs.
+- **No E2E browser tests in any CI/CD pipeline**, including MR, protected-branch, and `develop → uat` / `uat → main` promotion pipelines. No nightly/scheduled E2E pipelines. Developers run the full E2E suite locally against the shared stack before marking an MR Ready (see `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §2.1–§2.3).
 - Registries:
   - NuGet: `nuget.org` (main) / `packages.phanes.ltd` (develop/uat)
   - Docker: `registry.phanes.ltd/oelite`
@@ -86,7 +87,7 @@ Ethan (primary), Marcus (architecture review)
 - [ ] **Gate E active**: creating a per-repo compose file with a shared service is blocked (exit 2)
 - [ ] Health endpoint responds 200
 - [ ] K8s rollout status succeeds
-- [ ] CI pipeline configured to skip integration/E2E tests
+- [ ] CI pipeline skips integration tests unless a protected-branch CI integration job consumes runner-provided ephemeral `services:`; remove any unconsumed service declarations. E2E remains governed by the CI efficiency standard's prohibition on all CI/CD E2E.
 
 ## Handoff Target
 - Olivia (container health validation) + Maya (secrets review, if applicable) [parallel] → Isabella (docs + biz validation)
