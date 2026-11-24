@@ -80,10 +80,16 @@ class ReadinessTests(unittest.TestCase):
             self.assertNotIn("CI not green", reasons)
 
     def test_unknown_approval_is_not_approved(self):
+        # #165: the approved boolean and approvals_required are never approval
+        # evidence; evidence is the approved_by list, exact-head-verified.
         self.assertEqual(module.approval_axis(None)[0], "unknown")
-        self.assertEqual(module.approval_axis({})[0], "unknown")
-        self.assertEqual(module.approval_axis({"approved": False, "approved_by": [{}], "approvals_required": 2})[0], "pending")
-        self.assertEqual(module.approval_axis({"approved": True, "approved_by": [{"user": {"username": "x"}}]})[0], "approved")
+        self.assertEqual(module.approval_axis({})[0], "none (0 recorded)")
+        self.assertEqual(
+            module.approval_axis({"approved": False, "approved_by": [{}], "approvals_required": 2})[0],
+            "unknown (1 recorded, exact-head unverifiable)")
+        self.assertEqual(
+            module.approval_axis({"approved": True, "approved_by": [{"user": {"username": "x"}}]})[0],
+            "unknown (1 recorded, exact-head unverifiable)")
 
     def test_opened_report_has_three_axis_verdict(self):
         output = io.StringIO()
@@ -97,15 +103,31 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn("Approvals:       unknown", text)
 
     def test_approval_axis_returns_state_count_required(self):
+        # #165: counts come from approved_by; the approved flag alone proves
+        # nothing, so unverifiable evidence reports unknown, not approved.
         self.assertEqual(
             module.approval_axis({"approved": True, "approved_by": [{"user": {}}, {"user": {}}],
                                   "approvals_required": 2}),
-            ("approved", "2", "2"))
+            ("unknown (2 recorded, exact-head unverifiable)", "2", "2"))
         self.assertEqual(
             module.approval_axis({"approved": False, "approved_by": []}),
-            ("pending", "0", "n/a"))
+            ("none (0 recorded)", "0", "n/a"))
         self.assertEqual(module.approval_axis(None), ("unknown", "n/a", "n/a"))
-        self.assertEqual(module.approval_axis({}), ("unknown", "n/a", "n/a"))
+        self.assertEqual(module.approval_axis({}), ("none (0 recorded)", "0", "n/a"))
+
+    def test_approval_axis_records_exact_head_evidence(self):
+        mr = {"head_pipeline": {"id": 1, "status": "success",
+                                "created_at": "2020-01-01T00:00:00Z"}}
+        self.assertEqual(
+            module.approval_axis({"approved": True, "approvals_required": 1,
+                                  "approved_by": [{"user": {"username": "x"},
+                                                   "approved_at": "2020-01-02T00:00:00Z"}]}, mr),
+            ("recorded (1 recorded, exact-head)", "1", "1"))
+        self.assertEqual(
+            module.approval_axis({"approved": True, "approvals_required": 1,
+                                  "approved_by": [{"user": {"username": "x"},
+                                                   "approved_at": "2019-12-31T00:00:00Z"}]}, mr),
+            ("pending (1 recorded, not exact-head)", "1", "1"))
 
     def test_status_report_renders_approval_counts_separately(self):
         output = io.StringIO()
@@ -113,7 +135,7 @@ class ReadinessTests(unittest.TestCase):
             module.status_report(self.fixture(),
                                  {"approved": True, "approved_by": [{"user": {}}],
                                   "approvals_required": 2})
-        self.assertIn("Approvals:       approved (approved_by=1, approvals_required=2)",
+        self.assertIn("Approvals:       unknown (1 recorded, exact-head unverifiable) (approved_by=1, approvals_required=2)",
                       output.getvalue())
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
