@@ -2,10 +2,10 @@
 
 **Document ID**: OELITE-ENG-M2M-001
 **Status**: Active (since 2026-11-05)
-**Version**: 1.0
+**Version**: 1.1
 **Owner**: Marcus (architecture), Maya (security), Daniel (backend implementation)
 **Source issue**: coding-standards #112
-**Related**: `SECURITY-PATTERNS.md`, `06-API-RESPONSE-PATTERNS.md`, `04-DATABASE-ENTITIES.md`, `14-TESTING-STANDARDS.md`, `agents/skills/cross-service-integration-pattern/SKILL.md` (XIP-1), `agents/skills/security-design/SKILL.md`
+**Related**: `SECURITY-PATTERNS.md`, `06-API-RESPONSE-PATTERNS.md`, `04-DATABASE-ENTITIES.md`, `14-TESTING-STANDARDS.md`, `1_dotNet_coding_standards/20-SANDBOX-LIVE-MODE-STANDARD.md` (doc 20), `agents/skills/cross-service-integration-pattern/SKILL.md` (XIP-1), `agents/skills/security-design/SKILL.md`
 **Applies to**: All OElite platforms exposing services to machine consumers — Origin Auth, Apex Billing, Orion, Kortex, and all future products.
 
 ---
@@ -48,6 +48,8 @@ Each product owns all 15 M2M responsibilities within its existing application ar
 1. M2M API endpoints; 2. Machine identity registration; 3. Authentication; 4. Authorisation; 5. Delegated access for human-authorised agents; 6. Registration/onboarding; 7. Subscription catalogue & pricing; 8. Subscription management; 9. Product resource provisioning; 10. Entitlement enforcement; 11. Product-specific compliance workflows; 12. Abuse prevention; 13. Credential lifecycle; 14. Audit logging; 15. Events & webhooks.
 
 Products MAY reuse approved libraries, schemas, SDKs and conformance tests; they MUST NOT depend on a separate OElite provisioning application or runtime control plane for their basic M2M responsibilities. Integration with another OElite product (e.g. Apex Billing processing payments) is an explicit business integration, never an architectural prerequisite.
+
+**Conformance manifest (normative).** Reuse of conformance tests is keyed to a versioned, machine-readable **conformance manifest** published by each M2M product alongside its OpenAPI document (§14): it declares the implemented suites, the contract versions each suite verifies, and pass-evidence references. The manifest is product-owned and product-generated — shared suite implementations under it are optional reuse, never a central test service (GR4).
 
 ### 1.3 Relationship to XIP-1 (Cross-Service Integration Pattern)
 
@@ -126,6 +128,16 @@ A registration endpoint MUST require a bootstrap trust mechanism: authenticated 
 
 Identities in any state other than `active` receive no operational access.
 
+### 3.4 Trusted-lane cross-product onboarding for represented third parties
+
+The standard's provisioning lanes today are: the open third-party lane (doc 20 enrollment — an organisation acts for itself), the XIP-1 first-party pair lane (§1.3 — operator-minted Provisioning Token), and the **#1831 grant-based trusted lane** (verified partners skip open enrollment; its ratified ACs are unchanged — doc 20 §10.3, spec concurrence note 105156 Q2). This section extends those ratified trusted-lane semantics to the cross-product journey they do not yet cover normatively: **product A provisions product B's tenant/account on behalf of a third-party organisation that is registering with A** (e.g. Apex Billing provisions an Origin Auth tenant for a new merchant; Orion provisions an Apex merchant/billing account for a new workspace customer). This is not a new trust class and not a shared control plane: each product still owns and operates its own provisioning (GR4 intact), and the representing product is merely an authenticated bootstrap client under §3.2.
+
+**Contract (GIVEN/WHEN/THEN).** GIVEN a previously unknown application presents an approved bootstrap trust mechanism (§3.2 — excluding the doc 20 open lane and the XIP-1 pair lane, which keep their ratified contracts), WHEN it requests new-organisation onboarding with minimal required data, THEN the provider MUST create or return **exactly one** provisional organisation and account, idempotently keyed on a provider-declared key pair (candidate shape: `(bootstrap-mechanism reference, application stable external identity)` — §4.4 defines the stable external identity), returning `org_…`, a `prov_…`/enrollment reference, `statusUrl`, and one scoped machine credential — with no portal navigation before the first sandbox-capable API call (GR1; doc 20 invariant 1 is the capability floor).
+
+- **Mode on creation defaults to `sandbox`** (doc 20). A trusted-lane account MAY be born Live **only** where a ratified contract already declares verified status — the XIP-1 pair lanes and the #1831 verified-partner grant lane (doc 20 §10.3, note 105156 Q2). Born-Live for other trust mechanisms admitted by this section is **not** ratified here; it remains policy decision D-1 (`docs/assessments/M2M-SELF-PROVISIONING-ASSESSMENT.md` §8; risk R-3) and MUST NOT be enabled by configuration alone.
+- The doc 20 §4.2/§7 anti-abuse controls apply to this lane (velocity caps, challenge posture, TTL clamp) with provider-configured thresholds; the challenge is non-disableable and the TTL clamp fails closed.
+- **Downstream provisioning on behalf of the represented organisation** (product A creates product B artifacts — a tenant, billing account or merchant link): the representing product MUST use a **scoped, budget-capped, tenant-allowlisted downstream provisioning credential** derived from the represented organisation's consent trail — never a platform-admin credential (XIP-1 §5 least-privilege rule, carried into doc 19). Budget and tenant-allowlist values are commercial configuration (D-3); the mechanism is this rule. Downstream provisioning follows §9.5 dependency-resilience semantics: it is eventually-linked and MUST NOT block the representing product's primary lifecycle on the partner's availability (§9.5 cycle-cut rule).
+
 ---
 
 ## 4. API Design and Endpoint Conventions
@@ -184,7 +196,10 @@ SPENDING_LIMIT_EXCEEDED   QUOTE_EXPIRED                PROVISIONING_CONFLICT
 PROVISIONING_IN_PROGRESS  PROVISIONING_FAILED          VERIFICATION_REQUIRED
 COMPLIANCE_REVIEW_REQUIRED COMPLIANCE_REJECTED         PAYOUT_NOT_ELIGIBLE
 RATE_LIMIT_EXCEEDED       RESOURCE_LIMIT_EXCEEDED      IDEMPOTENCY_KEY_CONFLICT
+DEPENDENCY_UNAVAILABLE
 ```
+
+`DEPENDENCY_UNAVAILABLE` is fail-closed (§9.5): it asserts that a cross-product dependency's state is **unknown** and therefore refuses a safety-critical operation. It MUST NOT be used to mask validation, authorisation or compliance failures, and MUST be accompanied by `Retry-After`.
 
 RFC 9457 Problem Details MAY be used only for externally published partner APIs where the OElite envelope is contractually unsuitable — requires an ADR and MUST NOT replace the envelope on internal OElite surfaces.
 
@@ -195,6 +210,12 @@ When human intervention is required, the error MUST identify the action explicit
 Every request carries/generates Request ID, Correlation ID, Trace ID (distributed tracing), and an `Idempotency-Key` for consequential mutating operations. Keys are scoped to the authenticated client; same key + equivalent payload replays the original result; same key + different payload → `409 IDEMPOTENCY_KEY_CONFLICT` + audit alarm (Stripe-style semantics, aligned with XIP-1 §2). Records have a defined retention period.
 
 **Idempotent replay MUST NOT re-deliver secret material**: the replay cache stores credential-creation/rotation responses with the secret stripped (credential reference only). A replayed credential-creation request returns the existing `crd_…` metadata with no secret; the client must rotate to obtain a new secret.
+
+**Provisioning resumability, stable external identity and client persistence (extension).** Provider-side, every provisioning/enrollment/credential operation MUST be resumable for its defined retention window: repeating the call with the same stable external identity + idempotency key returns the original resource/operation — including its terminal state — never a duplicate organisation/account/subscription, and never secret re-disclosure (rule above). The **stable external identity off the XIP-1 pair lane** is the application-level, provider-recognised identifier the integrating application defines and durably persists for its installation/tenant; the provider MUST NOT require it to change across retries, timeouts or process restarts. XIP-1's `(external_id, clientInstanceId)` keying remains the pair-lane contract (XIP-1 §2).
+
+Client-side, each product's M2M integration documentation MUST publish a **"persist before proceeding" checklist** that integrating applications MUST satisfy: provider base URL + API version; provider-assigned stable references (enrollment/`prov_…` IDs); show-once secrets at issuance time, or the documented recovery-path reference; the application's own stable external identity; idempotency keys; credential metadata (`crd_…`). Secret material is never persisted to logs or telemetry (§10.1).
+
+**Machine-credential total-loss recovery.** GIVEN an application that retains its enrollment reference (or, on the pair lane, its Provisioning Token channel) but has lost all machine credentials, WHEN it completes the provider's recovery flow (enrollment-secret-authenticated, or XIP-1 rotate for pairs — both require valid authentication, §5.3), THEN the provider issues a replacement scoped credential with show-once delivery, revokes the lost credential set with token-propagation (§8.4), and audits the recovery event. Recovery failures use constant responses — no enumeration oracle, mirroring `ENROLLMENT_SECRET_INVALID` semantics (doc 20 §6.4). If the enrollment secret itself is lost, doc 20 §5.1 secret-replacement is the recovery path — unchanged.
 
 ### 4.5 Technology-abstraction naming for cross-product services (platform-general)
 
@@ -338,6 +359,8 @@ Products may omit irrelevant stages but MUST NOT bypass a mandatory security, co
 
 `pending → validating → action_required → approved → provisioning → active` (terminal: `failed | rejected | cancelled | expired`). Maintain **separate** lifecycle dimensions for machine client, delegation, provisioning request, subscription, product resource, compliance case, capability and financial eligibility — never one status field.
 
+**Human action-required completion** is likewise tracked as its own named dimension: it already behaves like one via the `action_required` state plus checklist items (doc 20 §2.4/§5), and MUST NOT be folded into another status field. Whenever a provisioning status or error payload reports `action_required` — or names a required action per §4.3 — the payload MUST include, machine-readably: the action type, the requirement ID(s), the secure expiring action reference (§4.3 rule), and the **currently allowed capability set** (`allowed_capabilities`: the capabilities the principal may still use, capability-level per §11.1), so a client can compute what remains available without probing. No-silent-failure and no-premature-regulated-privilege remain governed by GR8/§11.1 as ratified — cited, not restated.
+
 ### 9.3 Failure and compensation
 
 Provisioning spans multiple services/providers; handle partial failure with durable orchestration (mercury Backplane), bounded retries and compensating operations (XIP-1 §4 never-delete semantics: re-sync attaches missing links or fails cleanly for admin review — never deletes the partner resource on missing correlation). A reconciliation job identifies and corrects inconsistent states; drift is recorded, never silent.
@@ -345,6 +368,17 @@ Provisioning spans multiple services/providers; handle partial failure with dura
 ### 9.4 Entitlements and quotas
 
 Subscription → concrete capabilities + quotas, enforced **server-side on every request** (not frontend visibility, client flags, CLI rules, agent instructions or cached data). High-concurrency products use atomic/concurrency-safe quota reservation. Downgrades: calculate impact, identify over-limit resources, notify, apply grace/restricted policy, prevent new over-limit usage, preserve data.
+
+### 9.5 Cross-product dependency resilience
+
+Governs how an M2M product operates when another OElite product it integrates with is unreachable, degraded or returns unknown state. Every element composes existing ratified rules — GR4, §9.3, §8.4, XIP-1 §3–§4 — into one normative assembly; originating analysis: `docs/assessments/M2M-SELF-PROVISIONING-ASSESSMENT.md` (OELITE-ARCH-ASSESS-121, coding-standards #121) §4 AC-4 / §6.
+
+1. **Minimum viable bootstrap (extends GR4).** Each M2M product MUST be able to complete a brand-new organisation's bootstrap to sandbox-operational using only local authority — its own organisation/account/credential issuance plus its own domain resources — with zero cross-product calls. Cross-product artifacts (an Origin Auth tenant, an Apex billing account, a merchant link) are **eventually-linked**: created/linked asynchronously via the XIP-1 lane with durable retry (§9.3), and the journey MUST NOT block on them for sandbox capability (GR1; doc 20 invariant 1).
+2. **Cycle-cut rule.** For every M2M pair, each data domain has exactly one authoritative owner per the pair's XIP-1 §3 source-of-truth matrix (mandatory before implementation). Where both products need a peer artifact, the consumer stores the peer's external ID (XIP-1 cross-reference store) and MUST NOT block its own primary lifecycle on the peer's availability. Reference ownership for Origin Auth ↔ Apex: identity/tenant/credential → Origin Auth; subscription/merchant/payment/payout → Apex; each degrades independently.
+3. **Bounded degraded mode.** A product operating without a reachable partner MUST (a) emit a durable degraded-state event (`m2m.dependency.degraded`, with reason code and correlation ID — §10.1), (b) operate only within local-authority scope — new regulated/financial capabilities remain gated (GR8; the four Apex decisions are not relaxed under degradation), (c) queue all partner mutations durably with bounded retries (§9.3), and (d) cap the degraded window by provider configuration (configs-only pattern, §8.3); exceeding the cap escalates to an admin-visible `action_required`-style state (§9.2) — never silent divergence.
+4. **Circuit breakers — fail closed on unknown state.** Cross-product runtime calls (entitlement/verification lookups, payment-instrument validation, webhook fan-out) use bounded circuit breakers. When a dependency's state is unknown, operations that could create payment/transaction integrity loss — charging, payout, entitlement escalation, merchant activation — MUST be refused with `DEPENDENCY_UNAVAILABLE` + `Retry-After` (registered §4.3), never decided from cached or assumed peer state. Read-only/low-risk operations MAY proceed within the degraded cap.
+5. **Durable retry + reconciliation.** XIP-1 §4 is normative for every M2M pair lane: webhook-first with polling fallback, background reconciliation, drift recorded to audit (`cross_service_drift`), never-delete compensation (re-sync attaches missing links or fails cleanly for admin review — §9.3).
+6. **Payment/transaction safety.** No payment, payout or financial-record mutation MAY be committed on cached or assumed cross-product state — this extends the §8.4 stale-cache rule across product boundaries. A dependency outage MUST NOT cause payment/transaction integrity loss.
 
 ---
 
@@ -416,6 +450,9 @@ Every M2M product MUST have automated tests (unit under hermetic rules; integrat
 | Compliance (where relevant) | restricted capabilities gated, evidence access-controlled, approvals attributable |
 | Abuse | registration limits, quota bypass under concurrency, suspension blocks provisioning, correct 429 behaviour |
 | API conformance | response envelopes, error-code registry, versioning, idempotency, event envelope, webhook signatures, OpenAPI validity |
+| Cross-product dependency failure (§9.5) | partner outage during bootstrap → local minimum-viable bootstrap still completes; `m2m.dependency.degraded` events emitted; degraded-window cap enforced with escalation, never silent divergence; circuit breaker fails closed for payment/payout/entitlement-escalation/merchant-activation on unknown dependency state (`DEPENDENCY_UNAVAILABLE` + `Retry-After`), read-only continues within the cap; queued partner mutations replay with exactly-once effect after recovery (XIP-1 keyed); reconciliation produces drift records — never silent gaps or partner-resource deletion (XIP-1 §4); mode/credential revocation propagation verified during outage (§8.4; doc 20 §3.3 test 4 semantics do not depend on the partner) |
+
+**Conformance manifest (normative, per §1.2).** Each M2M product publishes a versioned, machine-readable conformance manifest (JSON) alongside its OpenAPI document, declaring: the implemented suites (suites 1–8 above, plus the doc 20 §8 additions where the two-mode model is implemented), the contract versions each suite verifies (OpenAPI document version, error-registry version, event-schema version, checklist-kind registry version), and pass-evidence references. A suite declared in the manifest whose verified contract version is not the published one fails conformance review (fail-closed). Products MAY reuse a shared suite implementation keyed to the manifest (§1.2); the manifest itself is product-owned — no central test service (GR4).
 
 ---
 
@@ -457,3 +494,4 @@ New products plan all applicable priorities at architecture design even when imp
 | 2026-11-05 | Marcus | Initial standard from coding-standards issue #112: refined the draft golden standard — resolved RFC 9457 vs OElite response-envelope conflict (§4.3), defined boundary with XIP-1 (§1.3), added normative OElite implementation mapping (§8), identifier conventions (§2.1), OElite testing/acceptance alignment (§14–15). |
 | 2026-11-13 | Isabella | Added §0 cross-reference (coding-standards #143): the Sandbox/Live two-mode model is now platform-general for ALL Open/public API applications (`docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md`); M2M remains the reference implementation via the M2M instance spec + doc 20. Additive only — no ratified content changed. |
 | 2026-11-24 | Isabella | Added §4.5 platform-general technology-abstraction naming rule, Orion SDK/config/env conventions, and §13 Orion product-name guidance (coding-standards #147); references origin-auth contract §8.7 (MR !1368). |
+| 2026-11-24 | Marcus | C-1 amendment from coding-standards #121 (originating analysis: `docs/assessments/M2M-SELF-PROVISIONING-ASSESSMENT.md`): new §3.4 trusted-lane cross-product onboarding for represented third parties — reconciled with the ratified #1831 grant-based trusted lane per doc 20 §10.3 (Grace review reconciliation F-1: extends, does not replace, existing lane semantics; born-Live for the new lane remains decision D-1, default sandbox per F-2); new §9.5 cross-product dependency resilience (minimum viable bootstrap, cycle-cut rule, bounded degraded mode, fail-closed circuit breakers, durable retry + reconciliation); §4.4 extension (resumability, stable external identity off the pair lane, client persistence checklist, machine-credential total-loss recovery); §9.2 extension (action_required payloads disclose `allowed_capabilities`); §14 suite 8 (cross-product dependency failure) and normative versioned conformance manifest (§1.2); `DEPENDENCY_UNAVAILABLE` registered in §4.3. Additive only — Golden Rules, idempotency, lifecycle separation, four-decision model and sandbox posture cited verbatim, not restated. Marcus + Maya + Grace review per the C-1 plan. |
