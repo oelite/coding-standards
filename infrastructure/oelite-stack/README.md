@@ -247,13 +247,17 @@ credentials on first `up` and stores them in a per-machine, gitignored file.
 # View current credentials (SENSITIVE — do not share or commit)
 ./scripts/generate-secrets.sh --print
 
-# Rotate ALL secrets (regenerates random passwords, requires service restart)
-./oelite-stack.sh secrets
-
-# Rotate just one secret manually
+# --rotate makes no changes. It prints the live-rotation runbook (Security
+# REST API, exact .env update, Dashboards recreate, health verification).
 ./scripts/generate-secrets.sh --rotate
 
-# Full reset (removes volumes AND credentials)
+# Existing .env with an EMPTY OpenSearch value is refused even with this flag.
+# For a NON-EMPTY legacy password recovered from the first-init-seeded live
+# admin, this flag accepts/preserves that supplied value after recovery. It
+# never invents or regenerates an OpenSearch password.
+./scripts/generate-secrets.sh --confirm-opensearch-rotation
+
+# Full reset (DESTROYS volumes AND credentials; last resort)
 ./oelite-stack.sh clean && ./oelite-stack.sh up && ./oelite-stack.sh init
 ```
 
@@ -262,6 +266,17 @@ credentials on first `up` and stores them in a per-machine, gitignored file.
 The OpenSearch admin password is seeded into the data volume on **first init**
 (`OPENSEARCH_INITIAL_ADMIN_PASSWORD` is only consumed when the volume is
 empty). Editing `.env` afterwards does **not** rotate the live admin password.
+`generate-secrets.sh` preserves an existing compliant password on ordinary runs.
+If an existing value is empty or non-compliant, it stops with a warning rather
+than silently regenerating it; after recovering the actual live value, use the
+explicit `--confirm-opensearch-rotation` flag to accept/preserve the supplied
+value. `--rotate` refuses before writing any secret and prints the live
+rotation steps; it does not rotate credentials by itself. The confirmation flag
+is only for a nonempty, non-compliant legacy password recovered from the live
+seeded admin; it preserves that exact supplied value. Empty OpenSearch values
+are always rejected before any credential write, even with confirmation.
+Offline behavior is covered by
+`scripts/tests/test-generate-secrets-opensearch.sh`.
 Symptoms: `./oelite-stack.sh health` reports `401 unauthorized` for OpenSearch,
 OpenSearch Dashboards loops on `[ResponseError]` and serves 503 on 5601, while
 the OpenSearch container itself still reports `healthy` (its own healthcheck
