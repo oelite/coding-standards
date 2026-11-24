@@ -9,11 +9,11 @@ Implement correct, standards-compliant .NET 10 backend features strictly from Em
 1. **Verify issue exists** in GitLab with acceptance criteria + owner assigned
 2. **Safe sync** (does NOT checkout develop — avoids footgun):
  ```bash
- ../../coding-standards/scripts/oelite-gitlab.sh worktree-sync
+ oelite-gitlab worktree-sync
  ```
 3. **Create worktree** with YOUR role identity:
  ```bash
- ../../coding-standards/scripts/oelite-gitlab.sh worktree-create <role> feature/<branch> --issue <iid>
+ oelite-gitlab worktree-create <role> feature/<branch> --issue <iid>
  ```
 4. **Enter worktree**:
  ```bash
