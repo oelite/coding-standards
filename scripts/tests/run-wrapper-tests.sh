@@ -65,6 +65,13 @@ git -C "$TMPROOT" worktree add -q -b feature/wt-b "$TMPROOT/.worktrees/daniel-43
 # A decoy worktree for another agent that must never be touched.
 git -C "$TMPROOT" worktree add -q -b feature/wt-c "$TMPROOT/.worktrees/sophia-37"
 
+# Supply only synthetic credentials when the wrapper sources its environment.
+security() {
+  [[ "$1" == find-generic-password ]] || return 1
+  print -r -- 'offline-wrapper-fixture'
+}
+export OELITE_VALIDATE_PATS=false
+
 # ── Source the wrapper. Passing "help" prevents the top-level dispatcher
 #    from exiting the harness; it only prints usage. This also imports the
 #    production `set -euo pipefail` under which the SIGPIPE bug fired. ──
@@ -554,133 +561,394 @@ else
 fi
 unset -f api_get api_put api_post get_pat 2>/dev/null || true
 
-# ── approvals-set (project-level approval settings; BUG-1934 AC-4 follow-up) ──
-print "\nTEST 33 (#1934): approvals-set POSTs settings + upserts any_approver rule, reads both back"
-get_pat() { print "testpat"; }
-_POST_ENDPOINT=""; _POST_DATA=""; _PUT_ENDPOINT=""; _PUT_DATA=""; _RULE_POST=""
-api_post() {
-  if [[ "$1" == *"/approval_rules" ]]; then
-    _RULE_POST="$3"; _API_STATUS=201
-    _API_RESPONSE='{"id":77,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}'
-  else
-    _POST_ENDPOINT="$1"; _POST_DATA="$3"; _API_STATUS=200
-    _API_RESPONSE='{"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true,"merge_request_author_approval":false}'
-  fi
+# Offline approvals-set fixtures (#164). Log to a file so independent GETs
+# made in command substitutions are counted too.
+approval_log="$TMPROOT/approval-calls"
+approval_base='/projects/fixture%2Fproject'
+approval_rules="$approval_base/approval_rules"
+approval_settings="$approval_base/merge_request_approval_setting"
+approval_marker='synthetic-sensitive-response'
+fixture_gate() {
+  print -r -- "[{\"id\":77,\"rule_type\":\"any_approver\",\"approvals_required\":$1,\"applies_to_all_protected_branches\":false,\"contains_hidden_groups\":false,\"users\":[],\"groups\":[],\"protected_branches\":[]}]"
 }
-api_put() { _PUT_ENDPOINT="$1"; _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"id":77,"rule_type":"any_approver","approvals_required":2}'; }
+get_pat() { print -r -- 'offline-fixture'; }
+fixture_settings() {
+  python3 -c '
+import json, sys
+keys = ("retain_approvals_on_push", "allow_author_approval",
+        "allow_committer_approval", "allow_overrides_to_approver_list_per_merge_request")
+snapshot = {key: {"value": False, "locked": False} for key in keys}
+for key in sys.argv[1].split(","):
+    if key:
+        snapshot[key] = {"value": True, "locked": False}
+print(json.dumps(snapshot))
+' "$1"
+}
+fixture_reset() {
+  : > "$approval_log"
+  rules_before='[]'; rules_after=$(fixture_gate 2)
+  settings_before=$(fixture_settings retain_approvals_on_push)
+  settings_after=$(fixture_settings '')
+  rules_http=200; settings_http=200; write_http=''; rule_headers=''; rule_headers_after=''
+}
 api_get() {
-  if [[ "$1" == *"/approval_rules" ]]; then
-    _API_STATUS=200
-    _API_RESPONSE='[{"id":77,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}]'
+  print -r -- "GET $1" >> "$approval_log"
+  local after=no
+  grep -qE '^(POST|PUT) ' "$approval_log" && after=yes
+  case "$1" in
+    "$approval_rules?per_page=100&page=1")
+      _API_STATUS=$rules_http; _API_HEADERS=$rule_headers
+      if [[ "$after" == yes ]]; then
+        _API_RESPONSE=$rules_after; _API_HEADERS=${rule_headers_after:-$rule_headers}
+      else
+        _API_RESPONSE=$rules_before
+      fi ;;
+    "$approval_settings")
+      _API_STATUS=$settings_http
+      if [[ "$after" == yes ]]; then _API_RESPONSE=$settings_after; else _API_RESPONSE=$settings_before; fi ;;
+    *) return 1 ;;
+  esac
+  if [[ "$_API_STATUS" != 200 ]]; then _API_RESPONSE="$approval_marker"; fi
+}
+fixture_write() {
+  local method="$1" ok_status="$2" endpoint="$3" payload="${4:-}"
+  print -r -- "$method $endpoint $payload" >> "$approval_log"
+  _API_STATUS=${write_http:-$ok_status}
+  _API_RESPONSE="$approval_marker"
+  print -u2 -r -- "$approval_marker"
+  return 0
+}
+api_post() { fixture_write POST 201 "$1" "$3"; }
+api_put() { fixture_write PUT 200 "$1" "$3"; }
+run_approval_fixture() {
+  RC=0
+  OUT=$(cmd_approvals_set fixture/project ethan "$@" 2>&1) || RC=$?
+  writes=$(grep -E '^(POST|PUT) ' "$approval_log" || true)
+}
+expect_approval_rejection() {
+  if [[ $RC -ne 0 && "$OUT" == *"$2"* && "$OUT" != *'[OK]'* && "$OUT" != *"$approval_marker"* && -z "$writes" ]]; then
+    pass "$1"
   else
-    _API_STATUS=200
-    _API_RESPONSE='{"approvals_required":0,"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true,"merge_request_author_approval":false}'
+    fail "$1 (rc=$RC, calls=$(<"$approval_log"), output=$OUT)"
   fi
 }
-T33=$(mktemp)
-RC=0
-cmd_approvals_set oelite/uranus/origin-auth ethan 2 \
-  --reset-approvals-on-push on \
-  --disable-overriding-approvers-per-mr on \
-  --merge-request-author-approval off >"$T33" 2>&1 || RC=$?
-OUT="$(<"$T33")"; rm -f "$T33"
-if [[ ${RC:-0} -eq 0 \
-   && "$_POST_ENDPOINT" == "/projects/oelite%2Furanus%2Forigin-auth/approvals" \
-   && "$_POST_DATA" == '{"reset_approvals_on_push":true,"disable_overriding_approvers_per_merge_request":true,"merge_requests_author_approval":false}' ]]; then
-  pass "approvals-set POSTs boolean settings to /projects/:id/approvals (POST param names)"
-else
-  fail "approvals-set settings POST wrong (ep=$_POST_ENDPOINT data=$_POST_DATA rc=$RC)"
-fi
-if [[ "$_RULE_POST" == '{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}' || "$_PUT_DATA" == '{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}' ]]; then
-  pass "counted gate created/updated via any_approver approval rule with approvals_required=2"
-else
-  fail "any_approver rule payload wrong (post=$_RULE_POST put=$_PUT_DATA)"
-fi
-if [[ "$OUT" == *"reset_approvals_on_push=true"* && "$OUT" == *"disable_overriding_approvers_per_merge_request=true"* && "$OUT" == *"merge_request_author_approval=false"* && "$OUT" == *"any_approver_approvals_required=2"* ]]; then
-  pass "approvals-set confirms applied values from authoritative read-backs"
-else
-  fail "approvals-set confirmation missing: $OUT"
-fi
-if print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
-  fail "token leaked in approvals-set output"
-else
-  pass "approvals-set output contains no token material"
-fi
 
-print "\nTEST 34 (#1934): approvals-set gate-count read-back mismatch fails closed"
-api_post() {
-  if [[ "$1" == *"/approval_rules" ]]; then _API_STATUS=201; _API_RESPONSE='{"id":77,"rule_type":"any_approver","approvals_required":2}';
-  else _API_STATUS=200; _API_RESPONSE='{"reset_approvals_on_push":true}'; fi
-}
-api_put() { _API_STATUS=200; _API_RESPONSE='{"id":77,"rule_type":"any_approver","approvals_required":2}'; }
-# Server claims the any_approver rule stayed at 0 — must NOT report success.
-api_get() {
-  if [[ "$1" == *"/approval_rules" ]]; then
-    _API_STATUS=200
-    _API_RESPONSE='[{"id":77,"rule_type":"any_approver","approvals_required":0}]'
+print '\nTEST 33 (#164): verified single writes and no-op'
+fixture_reset
+run_approval_fixture 2
+if [[ $RC -eq 0 && "$OUT" == *'independent read-back'* && "$OUT" != *"$approval_marker"* &&
+      "$writes" == "POST $approval_rules "'{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":2}' &&
+      "$(<"$approval_log")" == "GET $approval_rules?per_page=100&page=1
+GET $approval_settings
+$writes
+GET $approval_rules?per_page=100&page=1
+GET $approval_settings" ]]; then
+  pass 'creates and reads back a canonical rule'
+else
+  fail "rule creation (rc=$RC, output=$OUT, writes=$writes)"
+fi
+fixture_reset
+rules_before=$(fixture_gate 2)
+run_approval_fixture 2 --reset-approvals-on-push on
+if [[ $RC -eq 0 && "$OUT" == *'independent read-back'* &&
+      "$writes" == "PUT $approval_settings "'{"retain_approvals_on_push":false}' &&
+      $(grep -c '^GET ' "$approval_log") == 4 ]]; then
+  pass 'writes only one setting when count already matches, then verifies both'
+else
+  fail "settings write (rc=$RC, output=$OUT, writes=$writes)"
+fi
+fixture_reset
+rules_before=$(fixture_gate 99); rules_after=$(fixture_gate 100)
+rule_headers=$'Link: <https://fixture.invalid/rules?page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"\r\nX-Page: 1\r\nX-Total-Pages: 1\r\n'
+run_approval_fixture 100
+[[ $RC -eq 0 && "$writes" == "PUT $approval_rules/77 "'{"approvals_required":100}' ]] &&
+  pass 'accepts upper bound with a count-only update' || fail "upper bound (rc=$RC, output=$OUT, writes=$writes)"
+fixture_reset
+run_approval_fixture 0
+[[ $RC -eq 0 && -z "$writes" && "$OUT" == *'no write needed'* ]] &&
+  pass 'accepts zero as an already-confirmed count absent a rule' || fail "zero (rc=$RC, output=$OUT, writes=$writes)"
+
+print '\nTEST 34 (#164): canonical decimal and option validation precede API calls'
+for bad in '' '+2' '-1' ' 2' '2 ' '2.0' '1e2' '01' '101' '18446744073709551616' $'2\n'; do
+  fixture_reset
+  run_approval_fixture "$bad"
+  expect_approval_rejection "rejects ${(qq)bad}" 'canonical decimal integer'
+  [[ ! -s "$approval_log" ]] || fail 'invalid number reached the API'
+done
+fixture_reset
+run_approval_fixture 2 --reset-approvals-on-push on --reset-approvals-on-push off
+expect_approval_rejection 'duplicate flag rejected' 'Duplicate approvals-set option'
+
+print '\nTEST 35 (#164): malformed, forbidden and ambiguous preflight fails before writes'
+fixture_reset
+rules_http=403
+run_approval_fixture 2 --reset-approvals-on-push on
+expect_approval_rejection 'rules entitlement failure' 'rules preflight: HTTP 403'
+fixture_reset
+rules_before=$(fixture_gate 2); settings_http=403
+run_approval_fixture 2 --reset-approvals-on-push on
+expect_approval_rejection 'settings entitlement failure' 'settings preflight: HTTP 403'
+for bad in 'null' '{}' '[null]' '[{"id":77,"rule_type":"any_approver"}]' "$(fixture_gate '"2"')" "$(fixture_gate '2,"approvals_required":2')"; do
+  fixture_reset
+  rules_before="$bad"
+  run_approval_fixture 0
+  expect_approval_rejection 'malformed rule collection' 'malformed, scoped, or ambiguous'
+done
+fixture_reset
+rules_before=$(fixture_gate 2)
+rules_before=${rules_before/\"applies_to_all_protected_branches\":false/\"applies_to_all_protected_branches\":true}
+run_approval_fixture 2
+expect_approval_rejection 'scoped any-approver rule rejected' 'malformed, scoped, or ambiguous'
+fixture_reset
+one_rule=$(fixture_gate 2)
+other_rule=${one_rule/77/78}
+rules_before="${one_rule%\]},${other_rule#\[}"
+run_approval_fixture 2
+expect_approval_rejection 'multiple any-approver rules rejected' 'malformed, scoped, or ambiguous'
+fixture_reset
+rule_headers=$'X-Next-Page: 2\r\n'
+run_approval_fixture 2
+expect_approval_rejection 'incomplete rules page' 'paginated or ambiguous'
+for bad in 'not-json' '{}' '{"retain_approvals_on_push":{"value":"false","locked":false}}' '{"retain_approvals_on_push":{"value":false}}'; do
+  fixture_reset
+  settings_before="$bad"
+  run_approval_fixture 0 --reset-approvals-on-push on
+  expect_approval_rejection 'malformed settings preflight' 'malformed, scoped, or ambiguous'
+done
+
+print '\nTEST 36 (#164): reject non-atomic and weakening operations'
+fixture_reset
+run_approval_fixture 2 --reset-approvals-on-push on
+expect_approval_rejection 'count plus settings changes never write' 'cannot apply multiple changes atomically'
+fixture_reset
+settings_before=$(fixture_settings retain_approvals_on_push,allow_author_approval)
+run_approval_fixture 0 --reset-approvals-on-push on --merge-request-author-approval off
+expect_approval_rejection 'multiple settings changes never write' 'cannot apply multiple changes atomically'
+fixture_reset
+rules_before=$(fixture_gate 2)
+run_approval_fixture 1
+expect_approval_rejection 'existing count cannot decrease' 'refuses to reduce'
+fixture_reset
+settings_before=$(fixture_settings '')
+run_approval_fixture 0 --reset-approvals-on-push off
+expect_approval_rejection 'existing settings cannot weaken' 'refuses to weaken'
+fixture_reset
+settings_before=$(python3 -c '
+import json
+snap = json.loads(__import__("sys").argv[1])
+snap["allow_author_approval"] = {"value": False, "locked": True}
+print(json.dumps(snap))' "$(fixture_settings allow_author_approval)")
+run_approval_fixture 0 --merge-request-author-approval on
+expect_approval_rejection 'locked setting cannot change' 'locked setting'
+
+print '\nTEST 37 (#164): unverified writes never claim success or echo responses'
+for scenario in mismatch malformed forbidden setting-mismatch settings-schema pagination; do
+  fixture_reset
+  args=(2)
+  case "$scenario" in
+    mismatch) rules_after=$(fixture_gate 0) ;;
+    malformed) rules_after=$(fixture_gate '"2"') ;;
+    forbidden) write_http=403 ;;
+    settings-schema) settings_after='{"retain_approvals_on_push":{"value":"false","locked":false}}' ;;
+    setting-mismatch)
+      args=(0 --reset-approvals-on-push on)
+      rules_after='[]'; settings_after="$settings_before" ;;
+    pagination) rule_headers_after=$'X-Total: 2\r\nX-Per-Page: 100\r\n' ;;
+  esac
+  run_approval_fixture "${args[@]}"
+  if [[ $RC -ne 0 && "$OUT" == *'A single write was attempted'* && "$OUT" != *'[OK]'* &&
+        "$OUT" != *"$approval_marker"* && $(grep -cE '^(POST|PUT) ' "$approval_log") == 1 ]]; then
+    pass "$scenario remains unverified with one write attempt and redacted diagnostics"
   else
-    _API_STATUS=200; _API_RESPONSE='{"reset_approvals_on_push":true}'
+    fail "$scenario (rc=$RC, output=$OUT, writes=$writes)"
   fi
-}
-RC=0
-OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push on 2>&1)" || RC=$?
-if [[ $RC -ne 0 && "$OUT" == *"Read-back mismatch"* && "$OUT" == *"any_approver approvals_required expected=2 actual=0"* ]]; then
-  pass "gate-count divergence reported and command exits nonzero"
-else
-  fail "gate-count mismatch not fail-closed (rc=$RC, out=$OUT)"
-fi
+done
 
-print "\nTEST 35 (#1934): approvals-set POST failure exits nonzero, no false success"
-api_post() { _API_STATUS=403; _API_RESPONSE='{"message":"403 Forbidden"}'; }
-RC=0
-OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push on 2>&1)" || RC=$?
-if [[ $RC -ne 0 && "$OUT" == *"HTTP 403"* ]]; then
-  pass "403 POST fails closed"
-else
-  fail "403 POST not fail-closed (rc=$RC, out=$OUT)"
-fi
+print '\nTEST 38 (#164): pagination metadata must agree with the rule list'
+fixture_reset
+rules_before=$(fixture_gate 2)
+rule_headers=$'X-Total: 1\r\nX-Per-Page: 100\r\nX-Total-Pages: 1\r\nX-Page: 1\r\n'
+run_approval_fixture 2
+[[ $RC -eq 0 && -z "$writes" && "$OUT" == *'no write needed'* ]] &&
+  pass 'consistent single-page metadata is accepted' || fail "consistent metadata (rc=$RC, output=$OUT)"
+for headers in $'X-Total: 2\r\n' $'X-Per-Page: 1\r\n' $'X-Per-Page: 0\r\n' $'X-Total-Pages: 2\r\n' $'X-Page: 2\r\n'; do
+  fixture_reset
+  rules_before=$(fixture_gate 2)
+  rule_headers="$headers"
+  run_approval_fixture 0
+  expect_approval_rejection "contradictory metadata ${(qq)headers}" 'paginated or ambiguous'
+done
+fixture_reset
+rule_headers=$'X-Total: 1\r\nX-Per-Page: 100\r\nX-Next-Page: \r\nX-Prev-Page: \r\n'
+run_approval_fixture 2
+expect_approval_rejection 'empty page cannot imply an absent rule when X-Total is nonzero' 'paginated or ambiguous'
+fixture_reset
+rules_before='[{"id":1,"rule_type":"regular","approvals_required":1},{"id":2,"rule_type":"regular","approvals_required":1}]'
+rule_headers=$'X-Total: 2\r\nX-Per-Page: 1\r\n'
+run_approval_fixture 2
+expect_approval_rejection 'rule list cannot exceed the advertised page size' 'paginated or ambiguous'
+fixture_reset
+rules_before=$(python3 -c '
+import json
+print(json.dumps([{"id": i + 1, "rule_type": "regular", "approvals_required": 1,
+  "applies_to_all_protected_branches": False, "contains_hidden_groups": False,
+  "users": [], "groups": [], "protected_branches": []} for i in range(100)]))')
+run_approval_fixture 0
+expect_approval_rejection 'full page without a total is not completeness evidence' 'paginated or ambiguous'
 
-print "\nTEST 36 (#1934): approvals-set argument validation"
-RC=0
-OUT="$(cmd_approvals_set oelite/x/y ethan abc 2>&1)" || RC=$?
-[[ $RC -ne 0 && "$OUT" == *"non-negative integer"* ]] && pass "non-integer approvals_required rejected" || fail "non-integer accepted: $OUT"
-RC=0
-OUT="$(cmd_approvals_set oelite/x/y ethan 2 --bogus-flag on 2>&1)" || RC=$?
-[[ $RC -ne 0 && "$OUT" == *"Unknown approvals-set option"* ]] && pass "unknown option rejected" || fail "unknown option accepted: $OUT"
-RC=0
-OUT="$(cmd_approvals_set oelite/x/y ethan 2 --reset-approvals-on-push maybe 2>&1)" || RC=$?
-[[ $RC -ne 0 && "$OUT" == *"'on' or 'off'"* ]] && pass "invalid state rejected" || fail "invalid state accepted: $OUT"
+print '\nTEST 38b (#164): Link metadata must describe a canonical single page'
+link_first_last='Link: <https://fixture.invalid/rules?page=1&per_page=100>; rel="first", <https://fixture.invalid/rules?page=1&per_page=100>; rel="last"'
+fixture_reset
+rule_headers="$link_first_last"$'\r\nX-Per-Page: 100\r\n'
+run_approval_fixture 2
+[[ $RC -eq 0 && $(grep -c '^POST ' "$approval_log") == 1 && "$OUT" == *'independent read-back'* ]] &&
+  pass 'canonical first/last is accepted in preflight and read-back' ||
+  fail "valid Link metadata (rc=$RC, output=$OUT)"
+for link in \
+  "${link_first_last%last\"}Last\"" \
+  'Link: <https://fixture.invalid/rules?page=1&page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1&per_page=100&page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1&per_page=100&page=2>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=2&per_page=100>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1&page=2>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="First", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="first", malformed' \
+  'Link: <https://fixture.invalid/rules?page=1&%70age=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  "$link_first_last"$'\r\n\t, <https://fixture.invalid/rules?page=2>; rel="Prev"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="first"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last", <https://fixture.invalid/rules?page=2>; rel="Next"' \
+  "$link_first_last"', <https://fixture.invalid/rules?page=1>; rel="PrEv"' \
+  "$link_first_last"$'\r\n'"$link_first_last" \
+  'Link: <https://fixture.invalid/rules?page=1&per_page=50>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="self"' \
+  'Link: <https://fixture.invalid/rules?page=1>; rel="first"; foo="bar"' \
+  'Link: <https://fixture.invalid/rules?cursor=abc>; rel="first", <https://fixture.invalid/rules?page=1>; rel="last"'; do
+  fixture_reset
+  headers="$link"$'\r\nX-Per-Page: 100\r\n'
+  rule_headers="$headers"
+  run_approval_fixture 2
+  expect_approval_rejection 'ambiguous Link blocks rule creation' 'rules preflight: paginated or ambiguous'
 
-print "\nTEST 37 (#1934): approvals-set bare invocation creates the rule, sends no settings POST"
-_POST_ENDPOINT=""; _POST_DATA=""; _RULE_POST=""; _PUT_DATA=""
-api_post() {
-  if [[ "$1" == *"/approval_rules" ]]; then
-    _RULE_POST="$3"; _API_STATUS=201
-    _API_RESPONSE='{"id":78,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1}'
+  fixture_reset
+  rule_headers_after="$headers"
+  run_approval_fixture 2
+  if [[ $RC -ne 0 && $(grep -c '^POST ' "$approval_log") == 1 &&
+        "$OUT" == *'rules read-back: paginated or ambiguous'* &&
+        "$OUT" == *'A single write was attempted'* && "$OUT" != *'[OK]'* ]]; then
+    pass 'ambiguous Link leaves the synthetic write unverified'
   else
-    _POST_ENDPOINT="$1"; _POST_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{}'
+    fail "Link read-back did not fail closed (rc=$RC, output=$OUT)"
   fi
+done
+
+print '\nTEST 39 (#164): count-only requests also require the settings surface'
+fixture_reset
+rules_before='[]'
+settings_http=403
+run_approval_fixture 2
+expect_approval_rejection 'count-only creation blocked when settings unavailable' 'settings preflight: HTTP 403'
+fixture_reset
+settings_before='{}'
+run_approval_fixture 2
+expect_approval_rejection 'count-only creation blocked on malformed settings' 'malformed, scoped, or ambiguous'
+
+print '\nTEST 40 (#164): CLI validates before credentials, suppresses tracing and rejects failed transfers'
+shim_dir="$TMPROOT/shims"
+mkdir -p "$shim_dir"
+loader_marker="$TMPROOT/loader-called"
+transport_marker="$TMPROOT/transport-called"
+synthetic_secret='synthetic-credential-value'
+cat > "$shim_dir/security" <<SHIM
+#!/bin/zsh
+print -r -- called >> "$loader_marker"
+print -r -- '$synthetic_secret'
+SHIM
+cat > "$shim_dir/curl" <<'SHIM'
+#!/bin/zsh
+set -eu
+method=GET body=/dev/null headers=/dev/null url=''
+while (( $# > 0 )); do
+  case "$1" in
+    --request) method="$2"; shift 2 ;;
+    -o) body="$2"; shift 2 ;;
+    -D) headers="$2"; shift 2 ;;
+    --header|-w|--data-binary) shift 2 ;;
+    -s) shift ;;
+    https://*) url="$1"; shift ;;
+    *) exit 90 ;;
+  esac
+done
+case "$url" in
+  */user) print -r -- identity >> "$TRANSPORT_MARKER"; print -rn -- 200 ;;
+  */approval_rules\?*)
+    print -r -- "$method rules" >> "$TRANSPORT_MARKER"
+    if grep -qx 'POST rules' "$TRANSPORT_MARKER"; then
+      print -r -- "$RULE_RESPONSE" > "$body"
+    else
+      print -r -- '[]' > "$body"
+    fi
+    print -r -- 'HTTP/2 200' > "$headers"
+    print -rn -- 200
+    if [[ "$TRANSFER_PHASE" == preflight ]] || grep -qx 'POST rules' "$TRANSPORT_MARKER"; then
+      exit 56
+    fi ;;
+  */merge_request_approval_setting)
+    print -r -- "$method settings" >> "$TRANSPORT_MARKER"
+    print -r -- "$SETTINGS_RESPONSE" > "$body"
+    print -rn -- 200 ;;
+  */approval_rules)
+    [[ "$method" == POST ]] || exit 91
+    print -r -- 'POST rules' >> "$TRANSPORT_MARKER"
+    print -rn -- 201 ;;
+  *) exit 92 ;;
+esac
+SHIM
+chmod +x "$shim_dir/security" "$shim_dir/curl"
+run_cli_fixture() {
+  local phase="$1"
+  shift
+  rm -f "$loader_marker" "$transport_marker"
+  RC=0
+  CLI_OUT=$(env -i PATH="$shim_dir:$PATH" HOME="$TMPROOT" ZDOTDIR="$TMPROOT" TMPDIR="$TMPROOT" \
+    OELITE_VALIDATE_PATS=true OELITE_PAT_CACHE_TTL=0 TRANSPORT_MARKER="$transport_marker" \
+    RULE_RESPONSE="$(fixture_gate 2)" SETTINGS_RESPONSE="$(fixture_settings '')" TRANSFER_PHASE="$phase" \
+    zsh -fx "$WRAPPER" approvals-set "$@" 2>&1) || RC=$?
 }
-api_put() { _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"id":78,"rule_type":"any_approver","approvals_required":1}'; }
-api_get() {
-  if [[ "$1" == *"/approval_rules" ]]; then
-    _API_STATUS=200
-    _API_RESPONSE='[{"id":78,"rule_type":"any_approver","approvals_required":1}]'
-  else
-    _API_STATUS=200; _API_RESPONSE='{"approvals_required":0}'
-  fi
-}
-T37=$(mktemp)
-RC=0
-cmd_approvals_set oelite/x/y ethan 1 >"$T37" 2>&1 || RC=$?
-OUT="$(<"$T37")"; rm -f "$T37"
-if [[ $RC -eq 0 && -z "$_POST_ENDPOINT" && -z "$_POST_DATA" && ( "$_RULE_POST" == '{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1}' || "$_PUT_DATA" == '{"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1}' ) ]]; then
-  pass "bare invocation mutates only the any_approver rule; no settings POST issued"
+run_cli_fixture preflight fixture/project ethan 02
+if [[ $RC -ne 0 && ! -e "$loader_marker" && ! -e "$transport_marker" &&
+      "$CLI_OUT" == *'canonical decimal integer'* ]]; then
+  pass 'invalid count rejected at CLI entry without credential loading or network I/O'
 else
-  fail "bare invocation behavior wrong (post_ep=$_POST_ENDPOINT data=$_POST_DATA rule=$_RULE_POST put=$_PUT_DATA rc=$RC out=$OUT)"
+  fail 'invalid count reached CLI bootstrap or lacked the validation diagnostic'
+fi
+run_cli_fixture preflight fixture/project ethan 2 --reset-approvals-on-push
+if [[ $RC -ne 0 && ! -e "$loader_marker" && ! -e "$transport_marker" && "$CLI_OUT" == *"requires 'on' or 'off'"* ]]; then
+  pass 'invalid flag value rejected before CLI bootstrap'
+else
+  fail 'invalid flag reached CLI bootstrap or lacked the validation diagnostic'
+fi
+run_cli_fixture preflight fixture/project ethan 2
+if [[ $RC -ne 0 && -s "$loader_marker" && -f "$transport_marker" ]] &&
+   grep -qx identity "$transport_marker" && grep -qx 'GET rules' "$transport_marker" &&
+   ! grep -qE '^(POST|PUT) ' "$transport_marker" &&
+   [[ "$CLI_OUT" == *'rules preflight: no usable HTTP response'* &&
+      "$CLI_OUT" != *"$synthetic_secret"* && "$CLI_OUT" != *'PRIVATE-TOKEN'* ]]; then
+  pass 'traced credential bootstrap is redacted; HTTP 200 plus failed transfer cannot authorize a write'
+else
+  fail 'CLI trace or failed preflight did not meet the offline expectations (output suppressed)'
+fi
+run_cli_fixture readback fixture/project ethan 2
+if [[ $RC -ne 0 && -f "$transport_marker" ]] &&
+   [[ $(grep -c '^POST rules$' "$transport_marker") == 1 &&
+      "$CLI_OUT" == *'rules read-back: no usable HTTP response'* &&
+      "$CLI_OUT" == *'A single write was attempted'* && "$CLI_OUT" != *'[OK] Requested'* &&
+      "$CLI_OUT" != *"$synthetic_secret"* && "$CLI_OUT" != *'PRIVATE-TOKEN'* ]]; then
+  pass 'failed transfer with valid-looking HTTP 200 read-back remains unverified'
+else
+  fail 'CLI failed read-back did not meet the offline expectations (output suppressed)'
 fi
 
-unset -f api_get api_post api_put get_pat 2>/dev/null || true
+unset -f api_get api_post api_put
 
 # ────────────────────────────────────────────────────────────────────
 # Exercise the production command via in-process transport doubles. The

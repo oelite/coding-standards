@@ -344,6 +344,19 @@ class MrUpdateTargetTests(unittest.TestCase):
         ]
         self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
 
+    def test_link_extension_parameters_are_allowed(self):
+        header = (
+            "x-next-page: 2\nx-page: 1\nx-per-page: 100\nx-total: 2\nx-total-pages: 2\n"
+            "x-prev-page: \n"
+            f'link: <{_LINK_BASE}2>; rel="next"; title="next page", '
+            f'<{_LINK_BASE}2>; rel="last"; foo=bar\n'
+        )
+        pages = [
+            {"body": json.dumps([{"name": "release/*"}]), "header": header},
+            {"body": json.dumps([{"name": "hotfix/*"}]), "header": PAGE2_FULL_HEADER},
+        ]
+        self.assertEqual(self.payload(target="feature/retarget", pages=pages), {"target_branch": "feature/retarget"})
+
     def test_terminal_link_with_matching_total_pages_is_allowed(self):
         header = (
             "x-next-page:\nx-page: 1\nx-per-page: 100\nx-total: 1\nx-total-pages: 1\n"
@@ -398,6 +411,11 @@ class MrUpdateTargetTests(unittest.TestCase):
     def test_link_duplicate_next_relation_is_refused(self):
         pages = [{"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\n"
                   f'link: <{_LINK_BASE}2>; rel="next", <{_LINK_BASE}2>; rel="next"\n'}]
+        self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination Link header was ambiguous")
+
+    def test_link_duplicate_page_parameter_for_matched_relation_is_refused(self):
+        pages = [{"body": "[]", "header": "x-next-page: 2\nx-total-pages: 2\n"
+                  f'link: <{_LINK_BASE}2&page=3>; rel="next"\n'}]
         self.assertRefused(self.run_wrapper(target="feature/x", pages=pages), "pagination Link header was ambiguous")
 
     # -- refused: consolidated X-Prev-Page / X-Per-Page / X-Total checks ----

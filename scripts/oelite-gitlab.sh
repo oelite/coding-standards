@@ -1,13 +1,9 @@
 #!/bin/zsh
+unsetopt xtrace
 emulate -L zsh
 set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
-source "$SCRIPT_DIR/oelite-gitlab-env.sh" || {
-  echo "[ERROR] Failed to source oelite-gitlab-env.sh" >&2
-  exit 1
-}
-
 ALL_AGENTS=(emma marcus daniel sophia jonathan olivia ethan maya victor grace felix isabella)
 
 typeset -A AGENT_IDS AGENT_USERNAMES AGENT_EMAILS AGENT_DISPLAY_NAMES
@@ -15,6 +11,61 @@ AGENT_IDS=(emma 7 marcus 8 daniel 6 sophia 9 jonathan 10 olivia 11 ethan 12 maya
 AGENT_USERNAMES=(emma emma.phanes marcus marcus.phanes daniel daniel.phanes sophia sophia.phanes jonathan jonathan.phanes olivia olivia.phanes ethan ethan.phanes maya maya.phanes victor victor.phanes grace grace.phanes felix felix.phanes isabella isabella.phanes)
 AGENT_EMAILS=(emma emma@phanes.ltd marcus marcus@phanes.ltd daniel daniel@phanes.ltd sophia sophia@phanes.ltd jonathan jonathan@phanes.ltd olivia olivia@phanes.ltd ethan ethan@phanes.ltd maya maya@phanes.ltd victor victor@phanes.ltd grace grace@phanes.ltd felix felix@phanes.ltd isabella isabella@phanes.ltd)
 AGENT_DISPLAY_NAMES=(emma Emma marcus Marcus daniel Daniel sophia Sophia jonathan Jonathan olivia Olivia ethan Ethan maya Maya victor Victor grace Grace felix Felix isabella Isabella)
+
+# Validate caller input before the credential loader runs: a stale or cold
+# Keychain cache makes that loader perform `/user` network checks, so an
+# invalid request must never reach it. The caller owns the parsed arrays.
+approvals_set_parse_args() {
+  local project_path="${1:-}" agent="${2:-}" required="${3:-}"
+  local LC_ALL=C
+  if [[ ! "$project_path" =~ '^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$' ]]; then
+    echo "[ERROR] approvals-set requires a namespaced project path." >&2
+    return 1
+  fi
+  if [[ ! "$required" =~ '^(0|[1-9][0-9]?|100)$' ]]; then
+    echo "[ERROR] approvals_required must be a canonical decimal integer in 0..100." >&2
+    return 1
+  fi
+  if [[ -z "$agent" || -z "${AGENT_IDS[$agent]:-}" ]]; then
+    echo "[ERROR] approvals-set: unknown agent." >&2
+    return 1
+  fi
+  shift 3
+  local flag state field on_value value
+  while (( $# > 0 )); do
+    flag="$1"
+    state="${2:-}"
+    case "$flag" in
+      --reset-approvals-on-push) field=retain_approvals_on_push; on_value=false ;;
+      --disable-overriding-approvers-per-mr) field=allow_overrides_to_approver_list_per_merge_request; on_value=false ;;
+      --merge-request-author-approval) field=allow_author_approval; on_value=true ;;
+      --merge-requests-disable-committers-approval) field=allow_committer_approval; on_value=false ;;
+      *) echo "[ERROR] Unknown approvals-set option; see help." >&2; return 1 ;;
+    esac
+    case "$state" in
+      on) value="$on_value" ;;
+      off) [[ "$on_value" == true ]] && value=false || value=true ;;
+      *) echo "[ERROR] $flag requires 'on' or 'off'." >&2; return 1 ;;
+    esac
+    if (( ${keys[(Ie)$field]} )); then
+      echo "[ERROR] Duplicate approvals-set option: $flag." >&2
+      return 1
+    fi
+    keys+=("$field")
+    desired+=("$value")
+    shift 2
+  done
+  return 0
+}
+
+if [[ "${1:-}" == approvals-set ]]; then
+  ( typeset -a keys=() desired=(); approvals_set_parse_args "${@[2,-1]}" ) || exit 1
+fi
+
+source "$SCRIPT_DIR/oelite-gitlab-env.sh" || {
+  echo "[ERROR] Failed to source oelite-gitlab-env.sh" >&2
+  exit 1
+}
 
 _API_RESPONSE=""
 _API_STATUS=""
@@ -248,23 +299,53 @@ api_header_count() {
 mr_update_link_rel() {
   python3 -c '
 import re, sys
+from urllib.parse import parse_qsl, urlsplit
 
 rel = sys.argv[1]
 raw = sys.stdin.read().strip()
-value = "<[^>]*>\\s*;\\s*rel=\"[^\"]+\""
+segment_pattern = re.compile(r"<([^<>]*)>\s*;\s*(.*)")
+parameter_pattern = re.compile(r"[!#$%&*+.^_`|~0-9A-Za-z-]+\s*=\s*(?:\"[^\"]*\"|[^;\s]+)")
+valid_relations = {"first", "last", "next", "prev"}
 if not raw:
     print("UNPARSE")
     sys.exit(0)
-segments = [s.strip() for s in re.split(",(?=\\s*<)", raw) if s.strip()]
-if not segments or any(not re.fullmatch(value, s) for s in segments):
+segments = [s.strip() for s in re.split(r",(?=\s*<)", raw)]
+if not segments:
     print("UNPARSE")
     sys.exit(0)
 pages = []
-for url, found in re.findall("<([^>]*)>\\s*;\\s*rel=\"([^\"]+)\"", raw):
-    if found != rel:
+for segment in segments:
+    match = segment_pattern.fullmatch(segment)
+    if not match:
+        print("UNPARSE")
+        sys.exit(0)
+    url, parameter_text = match.groups()
+    parameters = [part.strip() for part in parameter_text.split(";")]
+    if not parameters or any(not parameter_pattern.fullmatch(part) for part in parameters):
+        print("UNPARSE")
+        sys.exit(0)
+    relation_values = [part.split("=", 1)[1].strip()[1:-1]
+                       for part in parameters
+                       if part.lower().startswith("rel") and re.match(r"rel\s*=", part, re.I)]
+    if len(relation_values) != 1:
+        print("UNPARSE")
+        sys.exit(0)
+    tokens = relation_values[0].split()
+    if not tokens or any(token.lower() in valid_relations and token not in valid_relations for token in tokens):
+        print("ERR")
+        sys.exit(0)
+    if rel not in tokens:
         continue
-    match = re.search("[?&]page=(\\d+)(?:&|$)", url)
-    pages.append(match.group(1) if match else None)
+    try:
+        query = parse_qsl(urlsplit(url).query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        print("ERR")
+        sys.exit(0)
+    page_values = [value for key, value in query if key.lower() == "page"]
+    if len(page_values) != 1 or not page_values[0].isdigit():
+        pages.append(None)
+    else:
+        pages.append(page_values[0])
 if not pages:
     print("")
 elif len(pages) == 1 and pages[0] is not None:
@@ -4693,203 +4774,287 @@ if approver_groups:
 ' "$project_path"
 }
 
-cmd_approvals_set() {
-  local project_path="${1:-}"
-  local agent="${2:-}"
-  local required="${3:-}"
-  shift 3 2>/dev/null || shift $#
-
-  [[ -z "$project_path" || -z "$agent" || -z "$required" ]] && {
-    echo "[ERROR] approvals-set requires <project-path> <agent> <approvals_required> [options]" >&2
-    return 1
-  }
-  [[ "$required" =~ ^[0-9]+$ ]] || {
-    echo "[ERROR] approvals_required must be a non-negative integer (got: $required)" >&2
-    return 1
-  }
-  (( required <= 100 )) || {
-    echo "[ERROR] approvals_required must be <= 100 (got: $required)" >&2
-    return 1
-  }
-  validate_agent "$agent" || return 1
-
-  # Optional boolean settings — only include the ones explicitly passed so a
-  # bare `approvals-set <project> <agent> <n>` cannot silently flip other
-  # approval rules (fail-closed payload construction).
-  #
-  # Route notes (GitLab 18.5.1-ee on code.phanes.ltd, probed live 2026-11-23):
-  #   - The legacy PUT /projects/:id/approvals route is removed (404).
-  #   - POST /projects/:id/approvals exists but its `approvals_before_merge`
-  #     count field is deprecated since GitLab 12.3 and is SILENTLY IGNORED by
-  #     this instance (POST returned 201 with approvals_before_merge still 0).
-  #     The counted gate therefore lives in approval rules: an any_approver
-  #     rule with approvals_required=N via /projects/:id/approval_rules.
-  #   - POST parameter names differ from GET read-back for author approval:
-  #     merge_requests_author_approval (POST) vs merge_request_author_approval
-  #     (GET). Verified against docs.gitlab.com/api/merge_request_approvals.
-  local -A bool_flags=(
-    [reset_approvals_on_push]="--reset-approvals-on-push"
-    [disable_overriding_approvers_per_merge_request]="--disable-overriding-approvers-per-mr"
-    [merge_requests_author_approval]="--merge-request-author-approval"
-    [merge_requests_disable_committers_approval]="--merge-requests-disable-committers-approval"
-  )
-  local -A bool_values=()
-  local flag state
-  while [[ $# -gt 0 ]]; do
-    flag="${1:-}"
-    state="${2:-}"
-    local matched=""
-    for key in "${(@k)bool_flags}"; do
-      if [[ "$flag" == "${bool_flags[$key]}" ]]; then
-        matched="$key"
-        break
-      fi
-    done
-    if [[ -z "$matched" ]]; then
-      echo "[ERROR] Unknown approvals-set option: $flag" >&2
-      return 1
-    fi
-    case "$state" in
-      on)  bool_values[$matched]=true ;;
-      off) bool_values[$matched]=false ;;
-      *)   echo "[ERROR] $flag requires 'on' or 'off' (got: $state)" >&2; return 1 ;;
-    esac
-    shift 2
-  done
-
-  local payload=""
-  # Deterministic key order (assoc iteration order is hash-based) and the
-  # same order drives the expected read-back pairs below.
-  local -r ordered_keys=(
-    reset_approvals_on_push
-    disable_overriding_approvers_per_merge_request
-    merge_requests_author_approval
-    merge_requests_disable_committers_approval
-  )
-  local -a expected_pairs=()
-  local key sep=""
-  for key in "${ordered_keys[@]}"; do
-    [[ -n "${bool_values[$key]:-}" ]] || continue
-    payload+="${sep}\"$key\":${bool_values[$key]}"
-    sep=","
-    # POST/GET name divergence for author approval (see route notes above).
-    local get_key="$key"
-    [[ "$key" == "merge_requests_author_approval" ]] && get_key="merge_request_author_approval"
-    expected_pairs+=( "$get_key=${bool_values[$key]}" )
-  done
-  if [[ -n "$payload" ]]; then
-    payload="{$payload}"
-  fi
-
-  local pat
-  pat=$(get_pat "$agent")
-
-  local encoded_path
-  encoded_path=$(url_encode_path "$project_path")
-
-  if [[ -n "$payload" ]]; then
-    api_post "/projects/$encoded_path/approvals" "$pat" "$payload"
-    if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
-      echo "[ERROR] Failed to set approval settings on $project_path (HTTP $_API_STATUS via POST /projects/:id/approvals)" >&2
-      api_error_hint "$_API_STATUS" "$project_path"
-      echo "$_API_RESPONSE" >&2
-      return 1
-    fi
-  fi
-
-  # Counted gate: any_approver approval rule with approvals_required=N.
-  # Upsert semantics — update the existing rule when one exists, create
-  # otherwise; approvals_required=0 deletes the rule (removes the gate).
-  local rule_endpoint="/projects/$encoded_path/approval_rules"
-  api_get "$rule_endpoint" "$pat"
-  if [[ "$_API_STATUS" != "200" ]]; then
-    echo "[ERROR] Failed to list approval rules on $project_path (HTTP $_API_STATUS)" >&2
-    echo "$_API_RESPONSE" >&2
-    return 1
-  fi
-  local rule_json="$_API_RESPONSE"
-  local rule_id
-  rule_id=$(printf '%s' "$rule_json" | python3 -c '
+# Parse only the approval evidence needed by approvals-set. Never emit raw
+# response values or parser errors, including when JSON contains duplicate keys.
+approvals_set_parse() {
+  python3 -c '
 import json, sys
-rules = json.load(sys.stdin) or []
-for r in rules:
-    if isinstance(r, dict) and r.get("rule_type") == "any_approver":
-        print(r.get("id", ""))
-        break
-')
-  local -r rule_name="OElite required approvals"
-  local rule_payload="{\"name\":\"$rule_name\",\"rule_type\":\"any_approver\",\"approvals_required\":$required}"
-  if [[ -n "$rule_id" ]]; then
-    api_put "$rule_endpoint/$rule_id" "$pat" "$rule_payload"
-  elif (( required > 0 )); then
-    api_post "$rule_endpoint" "$pat" "$rule_payload"
-  fi
-  if [[ -n "$rule_id" || "$required" -gt 0 ]]; then
-    if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
-      echo "[ERROR] Failed to set any_approver approval rule approvals_required=$required on $project_path (HTTP $_API_STATUS)" >&2
-      echo "$_API_RESPONSE" >&2
-      return 1
-    fi
-  fi
 
-  # Authoritative read-backs (direct calls so _API_STATUS is per-call):
-  #   - approval settings via GET /projects/:id/approvals
-  #   - counted gate via GET /projects/:id/approval_rules (any_approver)
-  local mismatches=0
-  local readback="" rules_back="" gate_actual="0"
-  if [[ -n "$payload" ]]; then
-    api_get "/projects/$encoded_path/approvals" "$pat"
-    if [[ "$_API_STATUS" != "200" ]]; then
-      echo "[ERROR] Settings POST returned success but approvals GET read-back failed (HTTP $_API_STATUS) — verify with 'project-approvals $project_path' before proceeding" >&2
-      return 1
-    fi
-    readback="$_API_RESPONSE"
-  fi
-  api_get "$rule_endpoint" "$pat"
-  if [[ "$_API_STATUS" != "200" ]]; then
-    echo "[ERROR] Approval-rules read-back failed (HTTP $_API_STATUS) — verify with 'project-approvals $project_path' before proceeding" >&2
-    return 1
-  fi
-  rules_back="$_API_RESPONSE"
-  gate_actual=$(printf '%s' "$rules_back" | python3 -c '
-import json, sys
-rules = json.load(sys.stdin) or []
-for r in rules:
-    if isinstance(r, dict) and r.get("rule_type") == "any_approver":
-        print(r.get("approvals_required", 0))
-        break
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError()
+        result[key] = value
+    return result
+
+
+def invalid_constant(_):
+    raise ValueError()
+
+
+def require(condition):
+    if not condition:
+        raise ValueError()
+
+
+body = json.load(sys.stdin, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+if sys.argv[1] == "rules":
+    require(type(body) is list and len(body) <= 100)
+    ids = set()
+    gate = None
+    for rule in body:
+        require(type(rule) is dict)
+        rule_id = rule.get("id")
+        count = rule.get("approvals_required")
+        kind = rule.get("rule_type")
+        require(type(rule_id) is int and 0 < rule_id <= 2**63 - 1 and rule_id not in ids)
+        require(type(count) is int and 0 <= count <= 100)
+        require(kind in ("any_approver", "regular", "report_approver", "code_owner"))
+        ids.add(rule_id)
+        if kind == "any_approver":
+            require(gate is None)
+            # Updating a scoped rule or omitting existing approvers could
+            # weaken it. Only handle the default, unscoped rule here.
+            require(rule.get("applies_to_all_protected_branches") is False)
+            require(rule.get("contains_hidden_groups") is False)
+            require(all(rule.get(key) == [] for key in ("protected_branches", "users", "groups")))
+            gate = (rule_id, count)
+    print(len(body), *(gate or (0, 0)))
 else:
-    print("0")
-')
-  if [[ "$gate_actual" != "$required" ]]; then
-    echo "[ERROR] Read-back mismatch: any_approver approvals_required expected=$required actual=${gate_actual:-MISSING}" >&2
-    mismatches=$(( mismatches + 1 ))
+    require(type(body) is dict)
+    for key in ("retain_approvals_on_push", "allow_author_approval", "allow_committer_approval",
+                "allow_overrides_to_approver_list_per_merge_request"):
+        setting = body.get(key)
+        require(type(setting) is dict and type(setting.get("value")) is bool)
+        require(type(setting.get("locked")) is bool)
+    print(" ".join("{}:{}".format(body[key]["value"], body[key]["locked"]).lower() for key in sys.argv[2:]))
+' "$@" 2>/dev/null
+}
+
+approvals_set_http_error() {
+  local stage="$1"
+  case "$_API_STATUS" in
+    401) echo "[ERROR] approvals-set $stage: HTTP 401; verify GitLab credentials with setup." >&2 ;;
+    403|404) echo "[ERROR] approvals-set $stage: HTTP $_API_STATUS; check project access, GitLab tier and instance policy." >&2 ;;
+    [1-5][0-9][0-9]) echo "[ERROR] approvals-set $stage: HTTP $_API_STATUS." >&2 ;;
+    *) echo "[ERROR] approvals-set $stage: no usable HTTP response; check connectivity." >&2 ;;
+  esac
+  return 1
+}
+
+# Only accept GitLab offset-pagination links that describe one complete page.
+# Link targets are parsed as evidence, never followed. Reject folded values
+# rather than validating just the first line of an ambiguous header.
+approvals_set_single_page_link() {
+  python3 -c '
+import re, sys
+from urllib.parse import parse_qsl, urlsplit
+
+BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+SEGMENT = re.compile(r"<([^<>\s\x00-\x1f\x7f]+)>[ \t]*;[ \t]*(?i:rel)[ \t]*=[ \t]*\"(first|last)\"",
+                     re.ASCII)
+
+
+def invalid():
+    sys.exit(1)
+
+
+links = []
+previous_link = False
+for line in sys.stdin.read().split("\n"):
+    if previous_link and line.startswith((" ", "\t")):
+        invalid()
+    name, separator, value = line.rstrip("\r").partition(":")
+    previous_link = bool(separator and name.strip().lower() == "link")
+    if previous_link:
+        if name.lower() != "link" or links:
+            invalid()
+        links.append(value.strip(" \t"))
+if not links:
+    sys.exit(0)
+parts = re.split(r",[ \t]*(?=<)", links[0])
+seen = set()
+for part in parts:
+    match = SEGMENT.fullmatch(part.strip())
+    if not match:
+        invalid()
+    target, relations = match.groups()
+    if ";" in target or "#" in target or BAD_ESCAPE.search(target):
+        invalid()
+    url = urlsplit(target)
+    if url.scheme not in ("", "http", "https") or (url.scheme and not url.hostname):
+        invalid()
+    controls = {}
+    for key, value in parse_qsl(url.query, keep_blank_values=True, strict_parsing=True, errors="strict"):
+        key = key.lower()
+        if key in controls or key not in ("page", "per_page", "pagination"):
+            invalid()
+        controls[key] = value
+    if (controls.get("page") != "1" or controls.get("per_page", sys.argv[1]) != sys.argv[1]
+            or controls.get("pagination", "offset") != "offset"):
+        invalid()
+    for relation in relations.lower().split():
+        if relation not in ("first", "last") or relation in seen:
+            invalid()
+        seen.add(relation)
+sys.exit(0 if seen == {"first", "last"} else 1)
+' "$1" 2>/dev/null
+}
+
+approvals_set_get() {
+  local stage="$1" endpoint="$2" pat="$3" kind="$4"
+  shift 4
+  local _API_STATUS="" _API_RESPONSE="" _API_HEADERS=""
+
+  if ! api_get "$endpoint" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+    approvals_set_http_error "$stage"
+    return 1
   fi
-  expected_pairs+=( "any_approver_approvals_required=$required" )
-
-  local pair field expected actual
-  for pair in "${expected_pairs[@]}"; do
-    field="${pair%%=*}"
-    expected="${pair#*=}"
-    if [[ "$field" == "any_approver_approvals_required" ]]; then
-      continue   # already compared above against the rules read-back
-    fi
-    actual=$(json_scalar "$field" "MISSING" <<< "$readback")
-    if [[ "$actual" != "$expected" ]]; then
-      echo "[ERROR] Read-back mismatch: $field expected=$expected actual=${actual:-MISSING}" >&2
-      mismatches=$(( mismatches + 1 ))
-    fi
-  done
-
-  if (( mismatches > 0 )); then
-    echo "[ERROR] $project_path approval settings did not confirm — investigate before proceeding" >&2
+  if [[ -z "$_API_RESPONSE" ]]; then
+    echo "[ERROR] approvals-set $stage: empty or failed response; no usable evidence." >&2
     return 1
   fi
 
-  echo "[OK] Approval settings set and read-back confirmed on $project_path:"
-  for pair in "${expected_pairs[@]}"; do
-    echo "       $pair"
+  local parsed
+  if ! parsed=$(approvals_set_parse "$kind" "$@" <<< "$_API_RESPONSE"); then
+    echo "[ERROR] approvals-set $stage: malformed, scoped, or ambiguous approval evidence; check GitLab response schema and policy." >&2
+    return 1
+  fi
+
+  if [[ "$kind" == rules ]]; then
+    local items="${parsed%% *}"
+    parsed="${parsed#* }"
+    local total per_page page total_pages link_valid=1
+    total=$(api_header x-total)
+    per_page=$(api_header x-per-page)
+    page=$(api_header x-page)
+    total_pages=$(api_header x-total-pages)
+    if ! approvals_set_single_page_link "${per_page:-100}" <<< "$_API_HEADERS"; then
+      link_valid=0
+    fi
+    if [[ -n "$(api_header x-next-page)" || -n "$(api_header x-prev-page)" ||
+          "$(api_header_count x-next-page)" -gt 1 || "$(api_header_count x-prev-page)" -gt 1 ||
+          "$(api_header_count x-total)" -gt 1 || "$(api_header_count x-per-page)" -gt 1 ||
+          "$(api_header_count x-total-pages)" -gt 1 || "$(api_header_count x-page)" -gt 1 ||
+          ( "$(api_header_count x-page)" == 1 && "$page" != 1 ) ||
+          ( "$(api_header_count x-total-pages)" == 1 && "$total_pages" != 1 && ( "$total_pages" != 0 || "$items" != 0 ) ) ||
+          "$link_valid" != 1 ||
+          ( "$(api_header_count x-total)" == 1 && "$total" != "$items" ) ||
+          ( "$(api_header_count x-per-page)" == 1 && ! "$per_page" =~ '^(100|[1-9][0-9]?)$' ) ||
+          ( -n "$per_page" && "$items" -gt "$per_page" ) ||
+          ( -n "$per_page" && "$items" -eq "$per_page" && -z "$total" && "$total_pages" != 1 ) ||
+          ( "$items" -ge 100 && -z "$total" ) ]]; then
+      echo "[ERROR] approvals-set $stage: paginated or ambiguous approval rules; no complete evidence." >&2
+      return 1
+    fi
+  fi
+  print -r -- "$parsed"
+}
+
+cmd_approvals_set() {
+  emulate -L zsh
+  unsetopt xtrace
+  local project_path="${1:-}" agent="${2:-}" required="${3:-}"
+  local -a keys=() desired=()
+  approvals_set_parse_args "$@" || return 1
+
+  local pat base rules_endpoint rules_list settings_endpoint
+  if ! pat=$(get_pat "$agent" 2>/dev/null) || [[ -z "$pat" ]]; then
+    echo "[ERROR] approvals-set: no GitLab credential available; verify with setup." >&2
+    return 1
+  fi
+  base="/projects/$(url_encode_path "$project_path")"
+  rules_endpoint="$base/approval_rules"
+  rules_list="$rules_endpoint?per_page=100&page=1"
+  settings_endpoint="$base/merge_request_approval_setting"
+
+  local gate settings="" rule_id count i change_key="" change_value=""
+  local -a observed=()
+  gate=$(approvals_set_get 'rules preflight' "$rules_list" "$pat" rules) || return 1
+  rule_id="${gate%% *}"
+  count="${gate#* }"
+  settings=$(approvals_set_get 'settings preflight' "$settings_endpoint" "$pat" settings "${keys[@]}") || return 1
+  observed=(${=settings})
+
+  if (( required < count )); then
+    echo "[ERROR] approvals-set refuses to reduce an existing approval count; no write attempted." >&2
+    return 1
+  fi
+  local changes=0
+  [[ "$required" == "$count" ]] || changes=1
+  for (( i=1; i<=${#keys}; i++ )); do
+    [[ "${observed[i]%%:*}" == "${desired[i]}" ]] && continue
+    if [[ "${desired[i]}" != false || "${observed[i]#*:}" != false ]]; then
+      echo "[ERROR] approvals-set refuses to weaken or change locked setting ${keys[i]}; no write attempted." >&2
+      return 1
+    fi
+    change_key="${keys[i]}"
+    change_value="${desired[i]}"
+    changes=$(( changes + 1 ))
   done
+  if (( changes > 1 )); then
+    echo "[ERROR] approvals-set cannot apply multiple changes atomically; no write attempted. Request one change at a time under separate authorization." >&2
+    return 1
+  fi
+  if (( changes == 0 )); then
+    echo "[OK] Requested approval values already confirmed; no write needed."
+    return 0
+  fi
+
+  local write_stage payload method endpoint expected_status
+  if [[ -n "$change_key" ]]; then
+    write_stage='settings write'
+    method=api_put
+    endpoint="$settings_endpoint"
+    payload="{\"$change_key\":$change_value}"
+    expected_status=200
+  elif [[ "$rule_id" == 0 ]]; then
+    write_stage='rule creation'
+    method=api_post
+    endpoint="$rules_endpoint"
+    payload="{\"name\":\"OElite required approvals\",\"rule_type\":\"any_approver\",\"approvals_required\":$required}"
+    expected_status=201
+  else
+    write_stage='rule update'
+    method=api_put
+    endpoint="$rules_endpoint/$rule_id"
+    payload="{\"approvals_required\":$required}"
+    expected_status=200
+  fi
+  local _API_STATUS="" _API_RESPONSE="" _API_HEADERS=""
+  local unconfirmed='[ERROR] A single write was attempted; the requested values were not verified. Inspect authoritative GitLab state before retrying.'
+  if ! "$method" "$endpoint" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != "$expected_status" ]]; then
+    approvals_set_http_error "$write_stage" || true
+    echo "$unconfirmed" >&2
+    return 1
+  fi
+
+  # A write response is never verification. Recheck even requested values
+  # that were already correct at preflight, since they can drift meanwhile.
+  if ! gate=$(approvals_set_get 'rules read-back' "$rules_list" "$pat" rules); then
+    echo "$unconfirmed" >&2
+    return 1
+  fi
+  if [[ "${gate#* }" != "$required" || ( "$rule_id" != 0 && "${gate%% *}" != "$rule_id" ) ]]; then
+    echo "[ERROR] approvals-set rule read-back mismatch." >&2
+    echo "$unconfirmed" >&2
+    return 1
+  fi
+  if ! settings=$(approvals_set_get 'settings read-back' "$settings_endpoint" "$pat" settings "${keys[@]}"); then
+    echo "$unconfirmed" >&2
+    return 1
+  fi
+  observed=(${=settings})
+  for (( i=1; i<=${#keys}; i++ )); do
+    if [[ "${observed[i]%%:*}" != "${desired[i]}" ]]; then
+      echo "[ERROR] approvals-set setting read-back mismatch: ${keys[i]}." >&2
+      echo "$unconfirmed" >&2
+      return 1
+    fi
+  done
+  echo "[OK] Requested approval values confirmed by independent read-back."
 }
 
 cmd_checkpoint() {
@@ -5438,20 +5603,21 @@ COMMANDS:
       any_approver approval rule via POST/PUT /projects/:id/approval_rules
       (approvals_before_merge in the legacy /approvals endpoint is deprecated
       since GitLab 12.3 and is silently ignored by current EE releases).
-      Boolean approval settings are sent to POST /projects/:id/approvals.
-      Positional: approvals_required (integer 0..100).
+      Boolean approval settings are sent to PUT
+      /projects/:id/merge_request_approval_setting (the modern EE surface).
+      Positional: approvals_required (canonical decimal integer 0..100).
       Options (boolean flags; only the ones passed are sent):
         --reset-approvals-on-push on|off
         --disable-overriding-approvers-per-mr on|off
         --merge-request-author-approval on|off
         --merge-requests-disable-committers-approval on|off
-      Read-back is authoritative and independent: approval settings come from
-      GET /projects/:id/approvals; the counted gate comes from the project's
-      any_approver rule read via GET /projects/:id/approval_rules.
-      Example: oelite-gitlab.sh approvals-set oelite/uranus/origin-auth ethan 2 \\
-        --reset-approvals-on-push on \\
-        --disable-overriding-approvers-per-mr on \\
-        --merge-request-author-approval off
+      Preflight reads the authoritative state before any write: approval rules
+      via GET /projects/:id/approval_rules and settings via
+      GET /projects/:id/merge_request_approval_setting. A single write is
+      permitted per invocation; requests needing multiple changes are rejected.
+      Existing protections cannot be weakened. A write is confirmed only by
+      independent read-back. For a settings change, pass the existing count.
+      Count-only example: oelite-gitlab.sh approvals-set oelite/example ethan 2
 
   project-permissions <project-path> <agent>
       Print the calling PAT's project access level.
