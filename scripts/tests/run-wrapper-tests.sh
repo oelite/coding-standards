@@ -652,17 +652,17 @@ else
   fail "read mode wrong (rc=$RC, put=$MM_PUT, out=$OUT)"
 fi
 
-print "\nTEST 27 (#151): merge-method update requires agent and exactly 'ff'"
+print "\nTEST 27 (#151/#170): merge-method update requires agent and a valid method"
 RC=0; OUT="$(cmd_project_merge_method oelite/x/y 2>&1)"; RC=$?
 # (read mode above already returns 0; now the mutation gates)
 RC=0; OUT="$(cmd_project_merge_method oelite/x/y ethan 2>&1)" || RC=$?
-if [[ ${RC:-0} -eq 1 && "$OUT" == *"Usage: project-merge-method"* && "$OUT" != *"exactly 'ff'"* ]]; then
+if [[ ${RC:-0} -eq 1 && "$OUT" == *"Usage: project-merge-method"* ]]; then
   pass "empty method refused" || true
 else
   fail "empty method accepted: $OUT"
 fi
-RC=0; OUT="$(cmd_project_merge_method oelite/x/y ethan merge 2>&1)" || RC=$?
-[[ $RC -eq 1 && "$OUT" == *"must be exactly 'ff'"* ]] && pass "non-ff method refused" || fail "non-ff method accepted: $OUT"
+RC=0; OUT="$(cmd_project_merge_method oelite/x/y ethan rebase 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"must be 'ff'"* ]] && pass "invalid method refused" || fail "invalid method accepted: $OUT"
 RC=0; OUT="$(cmd_project_merge_method oelite/x/y nosuchagent ff 2>&1)" || RC=$?
 [[ $RC -eq 1 && "$OUT" == *"Unknown agent"* ]] && pass "unknown agent refused" || fail "unknown agent accepted: $OUT"
 
@@ -689,6 +689,25 @@ if [[ "$OUT" == *"HTTP 500"* ]] || print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE
   fail "token leaked in merge-method output"
 else
   pass "merge-method output contains no token material"
+fi
+
+print "\nTEST 28b (#170): merge-method merge update PUTs merge payload and reads back"
+_PUT_ENDPOINT=""; _PUT_DATA=""
+api_put() { _PUT_ENDPOINT="$1"; _PUT_DATA="$3"; _API_STATUS=200; _API_RESPONSE='{"id":1,"path_with_namespace":"oelite/x/y","merge_method":"merge"}'; }
+api_get() { _API_STATUS=200; _API_RESPONSE='{"id":1,"path_with_namespace":"oelite/x/y","merge_method":"merge"}'; }
+T28B=$(mktemp)
+RC=0
+cmd_project_merge_method oelite/x/y emma merge >"$T28B" 2>&1 || RC=$?
+OUT="$(<"$T28B")"; rm -f "$T28B"
+if [[ ${RC:-0} -eq 0 && "$_PUT_ENDPOINT" == "/projects/oelite%2Fx%2Fy" && "$_PUT_DATA" == '{"merge_method":"merge"}' ]]; then
+  pass "merge update PUTs {merge_method:merge} to encoded project endpoint"
+else
+  fail "merge update PUT wrong (ep=$_PUT_ENDPOINT data=$_PUT_DATA rc=$RC)"
+fi
+if [[ "$OUT" == *"Merge method: merge"* ]]; then
+  pass "authoritative read-back prints merge method"
+else
+  fail "merge read-back missing: $OUT"
 fi
 
 print "\nTEST 29 (#151): merge-method update fails closed on non-2xx"

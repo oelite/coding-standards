@@ -3987,16 +3987,25 @@ cmd_project_merge_method() {
 
   # Update mode: agent is mandatory and validated against the registry.
   validate_agent "$agent" || return 1
-  # Policy gate: only the ratified FF-only method may be set (Obelisk #341).
-  if [[ "$method" != "ff" ]]; then
-    echo "[ERROR] Merge method must be exactly 'ff' (FF-only policy, Obelisk #341); got: ${method:-<empty>}" >&2
-    return 1
-  fi
+  # Policy: 'ff' remains the default/legacy value; 'merge' (merge-commit) is
+  # accepted for projects whose PMO decision supersedes FF-only serialization
+  # (Obelisk #342 decision note 123883; coding-standards issue #170).
+  # FF-only blocked two obelisk merges (!271 note 123833, !272) by voiding
+  # SHA-bound approvals on every develop advance; merge-commit preserves
+  # reviewed content and approvals while the exact-head mr-merge gate remains
+  # fully enforced.
+  local gitlab_method
+  case "$method" in
+    ff)    gitlab_method="ff" ;;
+    merge) gitlab_method="merge" ;;
+    *) echo "[ERROR] Merge method must be 'ff' (fast-forward) or 'merge' (merge-commit, PMO-superseded per Obelisk #342 / coding-standards #170); got: ${method:-<empty>}" >&2
+       return 1 ;;
+  esac
 
   local encoded_path pat
   encoded_path=$(url_encode_path "$project_path") || return 1
   pat=$(get_pat "$agent")
-  api_put "/projects/$encoded_path" "$pat" '{"merge_method":"ff"}'
+  api_put "/projects/$encoded_path" "$pat" "{\"merge_method\":\"$gitlab_method\"}"
   if [[ "$_API_STATUS" != "200" ]]; then
     echo "[ERROR] Failed to set merge method for $project_path (HTTP $_API_STATUS)" >&2
     api_error_hint "$_API_STATUS" "$project_path"
