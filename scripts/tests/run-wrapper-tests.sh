@@ -4,8 +4,10 @@
 # Covers:
 #   #49 — worktree-cleanup SIGPIPE (exit 141) when an agent has >1 matching
 #         worktree, caused by `$(... | head -1)` under `set -o pipefail`.
-#         Also guards: an open-MR worktree must never be removed, and all
-#         matching worktrees are processed (not just the first).
+#         Also guards: an open-MR worktree must never be removed.
+#   #162 — cleanup scope: an agent-only selector matching multiple worktrees
+#         is refused (exact worktree ID required; --all is the only bulk
+#         mode); targeted invocations that remove nothing fail closed.
 #   #48 — oe-scope --desc must survive shell/sed special characters verbatim.
 #
 # Run from anywhere:
@@ -109,43 +111,76 @@ STUB_MR_STATE="opened"
 get_mr_state_for_branch() { print -r -- "$STUB_MR_STATE"; }
 
 # ────────────────────────────────────────────────────────────────────
-print "\nTEST 1 (#49): cleanup with 2 matching worktrees, MRs still open"
+print "\nTEST 1 (#162/#49): agent-only cleanup with multiple matching worktrees is refused"
 # TRAP-1 fixture: a stale orphan path inside a multi-record worktree list.
 git -C "$TMPROOT" worktree add -q -b feature/wt-orphan "$TMPROOT/.worktrees/daniel-70"
 rm -rf -- "$TMPROOT/.worktrees/daniel-70"
 mkdir -p "$TMPROOT/.worktrees/daniel-70"
 print -r -- '/.worktrees/' > "$TMPROOT/.gitignore"
 STUB_MR_STATE="opened"
-OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup daniel 2>&1)"
-RC=$?
-if [[ $RC -eq 0 ]]; then
-  pass "exit 0 under pipefail with 2 matching worktrees (was SIGPIPE/141)"
+RC=0
+OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup daniel 2>&1)" || RC=$?
+if [[ $RC -ne 0 ]]; then
+  pass "ambiguous agent-only cleanup refused with non-zero status (same >1-match shape as the #49 SIGPIPE fixture)"
 else
-  fail "expected exit 0, got $RC"
+  fail "expected refusal (non-zero), got 0"
 fi
-print -r -- "$OUT"
-print "$OUT" | grep -q "daniel-70; registered metadata pruned" \
-  && pass "orphan record is reported and skipped" \
-  || fail "orphan record not reported"
-print "$OUT" | grep -q "MR=opened; open" \
-  && pass "open-MR worktree skipped with visible guard message" \
-  || fail "open-MR guard message missing"
-assert_dir_exists "$TMPROOT/.worktrees/daniel-35" "worktree daniel-35 preserved"
-assert_dir_exists "$TMPROOT/.worktrees/daniel-43" "worktree daniel-43 preserved"
-assert_dir_exists "$TMPROOT/.worktrees/sophia-37" "other agent's worktree untouched"
+print "$OUT" | grep -q "Refusing ambiguous agent-only cleanup: 'daniel' matches" \
+  && pass "refusal names the ambiguous selector and match count" \
+  || fail "refusal diagnostic missing"
+print "$OUT" | grep -q "worktree-cleanup <worktree-id>" \
+  && pass "refusal prints the exact accepted per-worktree-ID form" \
+  || fail "accepted form not printed"
+print "$OUT" | grep -q "daniel-70" \
+  && pass "refusal lists the matching worktree IDs" \
+  || fail "matching IDs not listed"
+assert_dir_exists "$TMPROOT/.worktrees/daniel-35" "worktree daniel-35 not swept on refusal"
+assert_dir_exists "$TMPROOT/.worktrees/daniel-43" "worktree daniel-43 not swept on refusal"
+assert_dir_exists "$TMPROOT/.worktrees/sophia-37" "other agent's worktree untouched on refusal"
 
-print "\nTEST 2 (#49): cleanup with 2 matching worktrees, MRs merged"
-STUB_MR_STATE="merged"
-OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup daniel 2>&1)"
-RC=$?
+print "\nTEST 1b (#162/#49): exact-ID invocations keep multi-record processing alive"
+STUB_MR_STATE="opened"
+RC=0
+OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup daniel-70 2>&1)" || RC=$?
 if [[ $RC -eq 0 ]]; then
-  pass "exit 0 processing multiple merged-MR worktrees"
+  pass "exact-ID invocation over a multi-record inventory exits 0 under pipefail"
 else
-  fail "expected exit 0, got $RC"
+  fail "expected exit 0 for exact-ID orphan report (got $RC)"
 fi
+print "$OUT" | grep -q "daniel-70; registered metadata pruned" \
+  && pass "orphan record is reported" \
+  || fail "orphan record not reported"
+RC=0
+OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup daniel-35 2>&1)" || RC=$?
+print "$OUT" | grep -q "MR=opened; open" \
+  && pass "open-MR targeted worktree skipped with visible guard message" \
+  || fail "open-MR guard message missing"
+if [[ $RC -ne 0 ]]; then
+  pass "targeted cleanup that removed nothing fails closed (open MR)"
+else
+  fail "expected fail-closed non-zero for targeted open-MR skip"
+fi
+assert_dir_exists "$TMPROOT/.worktrees/daniel-35" "worktree daniel-35 preserved"
+
+print "\nTEST 2 (#49/#162): exact-ID cleanup removes each merged-MR worktree; siblings preserved"
+STUB_MR_STATE="merged"
+(cd "$TMPROOT" && cmd_worktree_cleanup daniel-35) >/dev/null
+(cd "$TMPROOT" && cmd_worktree_cleanup daniel-43) >/dev/null
 assert_dir_gone "$TMPROOT/.worktrees/daniel-35" "worktree daniel-35 removed (MR=merged)"
 assert_dir_gone "$TMPROOT/.worktrees/daniel-43" "worktree daniel-43 removed (MR=merged)"
 assert_dir_exists "$TMPROOT/.worktrees/sophia-37" "other agent's worktree untouched"
+assert_dir_exists "$TMPROOT/.worktrees/daniel-70" "orphan-record directory untouched by targeted cleanups"
+
+print "\nTEST 2b (#162): bulk --all remains the only explicit sweep mode"
+STUB_MR_STATE="merged"
+RC=0
+OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup --all 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]]; then
+  pass "bulk sweep exits 0"
+else
+  fail "expected exit 0 for --all sweep (got $RC)"
+fi
+assert_dir_gone "$TMPROOT/.worktrees/sophia-37" "bulk sweep removes eligible clean checkout"
 
 print "\nTEST 3 (#166): closed MR allows checkout-only hygiene, not branch deletion"
 git -C "$TMPROOT" worktree add -q -b feature/wt-daniel-50 "$TMPROOT/.worktrees/daniel-50"
