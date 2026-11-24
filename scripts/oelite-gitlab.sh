@@ -692,6 +692,45 @@ parse_worktree_id() {
   echo "$agent $issue"
 }
 
+worktree_owner_from_identity() {
+  # Resolve the agent owning a worktree, preferring the authoritative
+  # worktree-scoped git identity (`git config --worktree user.email`) and
+  # falling back to the `.git-worktree-owner` metadata file.
+  # Argument: $1 = worktree path, $2 = fallback agent name (used if neither
+  # source yields a valid known agent).
+  local wt_path="$1" fallback="$2" email local_part from_file
+
+  # Worktree identity (authoritative when extensions.worktreeConfig is set).
+  email=$(git -C "$wt_path" config --worktree --get user.email 2>/dev/null) || email=""
+  if [[ -n "$email" && "$email" == *@phanes.ltd ]]; then
+    local_part="${email%@phanes.ltd}"
+    if [[ -n "${AGENT_IDS[$local_part]:-}" ]]; then
+      print -r -- "$local_part"
+      return 0
+    fi
+  fi
+
+  # Fall back to the metadata file if it exists and is a plain file (not a
+  # symlink) and its content matches a known agent.
+  if [[ -f "$wt_path/.git-worktree-owner" && ! -L "$wt_path/.git-worktree-owner" ]]; then
+    from_file=$(<"$wt_path/.git-worktree-owner")
+    if [[ -n "${AGENT_IDS[$from_file]:-}" ]]; then
+      print -r -- "$from_file"
+      return 0
+    fi
+  fi
+
+  # Last resort: the fallback agent name passed by the caller.
+  if [[ -n "$fallback" && -n "${AGENT_IDS[$fallback]:-}" ]]; then
+    print -r -- "$fallback"
+    return 0
+  fi
+
+  # If nothing resolved to a known agent, return the fallback unchanged so
+  # the caller can decide how to display it.
+  print -r -- "$fallback"
+}
+
 # Scans for orphan worktree directories on disk (not tracked by git).
 # An orphan is a .worktrees/<agent>* directory that exists on disk but is NOT
 # in git's worktree list — e.g. from a failed worktree-create, manual deletion,
@@ -1430,7 +1469,18 @@ cmd_worktree_create() {
     return 1
   fi
 
-  if ! (setopt noclobber; printf '%s\n' "$owner" > "$wt_path/.git-worktree-owner"); then
+  # `.git-worktree-owner` is normally wrapper-generated, untracked metadata.
+  # Some repos still track it (committed before it was gitignored); the path
+  # then exists in the fresh checkout, so a noclobber write is a guaranteed
+  # collision. Never fail the command for repository content: leave the tracked
+  # file untouched, warn, and rely on the worktree-scoped git identity that was
+  # just verified above as the authoritative owner source.
+  local owner_metadata_tracked=false
+  if git -C "$wt_path" ls-files --error-unmatch -- .git-worktree-owner >/dev/null 2>&1; then
+    owner_metadata_tracked=true
+    echo "[WARN] .git-worktree-owner is tracked in $branch; leaving the tracked file untouched." >&2
+    echo "       Worktree owner DNA is recorded in git config: user.email=$owner_email" >&2
+  elif ! (setopt noclobber; printf '%s\n' "$owner" > "$wt_path/.git-worktree-owner"); then
     report_incomplete_worktree_setup "$wt_path" "could not write .git-worktree-owner" "$branch"
     return 1
   fi
@@ -1485,10 +1535,18 @@ CREATED_AT=$created_at"
 
   # Final read-back: reread persisted metadata and require an exact match with
   # the requested task; existence or a stale file is not success.
-  local identity_name identity_email
-  if [[ -L "$wt_path/.git-worktree-owner" || ! -f "$wt_path/.git-worktree-owner" ||
-        -L "$wt_path/.oe-scope" || ! -f "$wt_path/.oe-scope" ]] ||
-     ! cmp -s "$wt_path/.git-worktree-owner" <(print -r -- "$owner") ||
+  # A tracked `.git-worktree-owner` is repository content the wrapper must not
+  # overwrite, so it is excluded from the equality check; the worktree-scoped
+  # owner identity below is verified in both cases.
+  local identity_name identity_email owner_metadata_verified=true
+  if [[ "$owner_metadata_tracked" != true ]]; then
+    if [[ -L "$wt_path/.git-worktree-owner" || ! -f "$wt_path/.git-worktree-owner" ]] ||
+       ! cmp -s "$wt_path/.git-worktree-owner" <(print -r -- "$owner"); then
+      owner_metadata_verified=false
+    fi
+  fi
+  if [[ "$owner_metadata_verified" != true ]] ||
+     [[ -L "$wt_path/.oe-scope" || ! -f "$wt_path/.oe-scope" ]] ||
      ! cmp -s "$wt_path/.oe-scope" <(print -r -- "$scope_content") ||
      ! identity_name=$(git -C "$wt_path" config -z --get user.name) || [[ "$identity_name" != "$owner_name"$'\0' ]] ||
      ! identity_email=$(git -C "$wt_path" config -z --get user.email) || [[ "$identity_email" != "$owner_email"$'\0' ]] ||
@@ -4671,11 +4729,10 @@ cmd_status() {
           agent_name="${wt_path#$root/.worktrees/}"
           found=true
 
-          # Read owner DNA metadata
-          local owner="$agent_name"
-          if [[ -f "$wt_path/.git-worktree-owner" ]]; then
-            owner=$(<"$wt_path/.git-worktree-owner")
-          fi
+          # Resolve owner DNA: worktree-scoped git identity wins, metadata file
+          # is the fallback (a tracked stale file must not misreport the owner).
+          local owner
+          owner=$(worktree_owner_from_identity "$wt_path" "$agent_name")
 
           ahead="" behind="" last_date="" last_ts="" status_label=""
 
@@ -4735,11 +4792,7 @@ cmd_worktree_owner() {
   wt_path=$(worktree_path "$agent" "$issue")
   local owner_file="$wt_path/.git-worktree-owner"
   local current_owner
-  if [[ -f "$owner_file" ]]; then
-    current_owner=$(<"$owner_file")
-  else
-    current_owner="$agent"
-  fi
+  current_owner=$(worktree_owner_from_identity "$wt_path" "$agent")
 
   if [[ -z "$new_owner" ]]; then
     # Display current owner
@@ -4759,7 +4812,15 @@ cmd_worktree_owner() {
     local new_owner_email
     new_owner_email=$(get_agent_email "$new_owner")
 
-    echo "$new_owner" > "$owner_file"
+    # A tracked `.git-worktree-owner` is repository content: writing it would
+    # dirty the checkout and block worktree cleanup. The worktree-scoped git
+    # identity below is authoritative, so skip the file and warn.
+    if git -C "$wt_path" ls-files --error-unmatch -- .git-worktree-owner >/dev/null 2>&1; then
+      echo "[WARN] .git-worktree-owner is tracked in this repo; not rewriting it." >&2
+      echo "       Owner identity is recorded in git config: user.email=$new_owner_email" >&2
+    else
+      echo "$new_owner" > "$owner_file"
+    fi
     git -C "$wt_path" config --worktree user.name "$new_owner_name"
     git -C "$wt_path" config --worktree user.email "$new_owner_email"
 

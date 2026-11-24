@@ -1441,6 +1441,110 @@ else
   fail "approvals-set transport failure: rc=$RC out=$OUT"
 fi
 
+# ────────────────────────────────────────────────────────────────────
+# TEST 42 (#169): a TRACKED .git-worktree-owner must not fail
+#                 worktree-create, and must never be overwritten.
+print "\nTEST 42 (#169): tracked .git-worktree-owner does not fail worktree-create"
+OWNER_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/oelite-wrapper-owner.XXXXXX")"
+OWNER_ROOT="${OWNER_ROOT:A}"
+OWNER_ORIGIN="${OWNER_ROOT}-origin.git"
+trap 'rm -rf "$TMPROOT" "$OWNER_ROOT" "$OWNER_ORIGIN"' EXIT
+git init -q --bare "$OWNER_ORIGIN"
+git -C "$OWNER_ROOT" init -q -b develop
+git -C "$OWNER_ROOT" config user.email test@phanes.ltd
+git -C "$OWNER_ROOT" config user.name Test
+print -r -- '.oe-scope' > "$OWNER_ROOT/.gitignore"
+print -r -- 'olivia' > "$OWNER_ROOT/.git-worktree-owner"
+git -C "$OWNER_ROOT" add .gitignore .git-worktree-owner
+git -C "$OWNER_ROOT" commit -q -m 'track stale owner metadata'
+git -C "$OWNER_ROOT" remote add origin "$OWNER_ORIGIN"
+git -C "$OWNER_ROOT" push -q origin develop
+
+OWNER_WT="$OWNER_ROOT/.worktrees/ethan-4242"
+RC=0
+OWNER_OUT="$(cd "$OWNER_ROOT" && cmd_worktree_create ethan feature/tracked-owner --issue 4242 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]]; then
+  pass 'worktree-create exits 0 with a tracked .git-worktree-owner'
+else
+  fail "worktree-create failed on tracked metadata (rc=$RC): $OWNER_OUT"
+fi
+if print -r -- "$OWNER_OUT" | grep -q '\[OK\] Worktree created'; then
+  pass 'command reports success instead of [INCOMPLETE]'
+else
+  fail "expected '[OK] Worktree created'; got: $OWNER_OUT"
+fi
+if print -r -- "$OWNER_OUT" | grep -q '\.git-worktree-owner.*is tracked'; then
+  pass 'warning names the tracked metadata path'
+else
+  fail "expected tracked-metadata warning; got: $OWNER_OUT"
+fi
+if [[ -f "$OWNER_WT/.git-worktree-owner" ]] &&
+   [[ "$(cat "$OWNER_WT/.git-worktree-owner")" == 'olivia' ]]; then
+  pass 'tracked .git-worktree-owner left unmodified'
+else
+  fail "tracked metadata missing or rewritten in $OWNER_WT"
+fi
+if [[ "$(git -C "$OWNER_WT" config --worktree --get user.email)" == 'ethan@phanes.ltd' ]]; then
+  pass 'worktree-scoped owner identity recorded as ethan@phanes.ltd'
+else
+  fail "owner identity not recorded: $(git -C "$OWNER_WT" config --worktree --get user.email)"
+fi
+if [[ -f "$OWNER_WT/.oe-scope" ]] && grep -qx 'ISSUE=4242' "$OWNER_WT/.oe-scope"; then
+  pass 'scope anchor written for the requested issue'
+else
+  fail "scope anchor missing or wrong at $OWNER_WT/.oe-scope"
+fi
+if [[ -z "$(git -C "$OWNER_ROOT" status --porcelain --untracked-files=no)" ]]; then
+  pass 'worktree-create modified no tracked file'
+else
+  fail "tracked changes introduced: $(git -C "$OWNER_ROOT" status --porcelain --untracked-files=no)"
+fi
+
+# Owner resolution must prefer the authoritative git identity over the stale
+# tracked metadata value ('olivia').
+RC=0
+OWNER_SHOW="$(cd "$OWNER_ROOT" && cmd_worktree_owner ethan-4242 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]] && print -r -- "$OWNER_SHOW" | grep -q 'ethan@phanes.ltd'; then
+  pass 'worktree-owner reports the git identity, not the stale tracked value'
+else
+  fail "owner resolution used stale tracked metadata (rc=$RC): $OWNER_SHOW"
+fi
+RC=0
+OWNER_STATUS="$(cd "$OWNER_ROOT" && cmd_status 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]] && ! print -r -- "$OWNER_STATUS" | grep -q 'olivia'; then
+  pass 'status does not report the stale tracked owner'
+else
+  fail "status reported the stale owner (rc=$RC): $OWNER_STATUS"
+fi
+
+# Control: once the metadata path is untracked, the wrapper writes and
+# verifies it exactly as before (no regression in the normal path).
+# The first worktree-create installed the worktree guard hook into this fixture
+# repo, so this fixture-only commit uses --no-verify (the hook would otherwise
+# block a commit made from the fixture's main checkout).
+git -C "$OWNER_ROOT" rm -q .git-worktree-owner
+git -C "$OWNER_ROOT" commit -q --no-verify -m 'untrack owner metadata'
+git -C "$OWNER_ROOT" push -q --no-verify origin develop
+OWNER_WT2="$OWNER_ROOT/.worktrees/ethan-4243"
+RC=0
+OWNER_OUT2="$(cd "$OWNER_ROOT" && cmd_worktree_create ethan feature/untracked-owner --issue 4243 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]]; then
+  pass 'untracked control: worktree-create exits 0'
+else
+  fail "untracked control failed (rc=$RC): $OWNER_OUT2"
+fi
+if print -r -- "$OWNER_OUT2" | grep -q '\.git-worktree-owner.*is tracked'; then
+  fail 'untracked control emitted a tracked-metadata warning'
+else
+  pass 'untracked control: no tracked-metadata warning'
+fi
+if [[ -f "$OWNER_WT2/.git-worktree-owner" ]] &&
+   [[ "$(cat "$OWNER_WT2/.git-worktree-owner")" == 'ethan' ]]; then
+  pass 'untracked control: metadata file written with the requested owner'
+else
+  fail "untracked control: metadata not written at $OWNER_WT2/.git-worktree-owner"
+fi
+
 print ""
 print "════════════════════════════════════"
 print "Results: $PASS passed, $FAIL failed"
