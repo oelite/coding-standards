@@ -41,10 +41,15 @@ assert_allows() {
 }
 
 assert_blocks 'docker run docker.io/library/mongo:8.0' "$TMPROOT/.worktrees/fixture" 'qualified registry image is blocked'
+assert_blocks 'docker run docker.io/library/mongo:latest' "$TMPROOT/.worktrees/fixture" 'non-numeric tag on qualified shared image is blocked'
+assert_blocks 'docker run mongo:latest' "$TMPROOT/.worktrees/fixture" 'non-numeric tag on bare shared image is blocked'
 assert_blocks 'docker compose -f app-only.yml -f per-repo-mongo.yml up -d' "$TMPROOT/.worktrees/fixture" 'second compose -f file declaring shared service is blocked'
 assert_blocks 'cd sub && docker compose -f ../per-repo-mongo.yml up -d' "$TMPROOT/.worktrees/fixture" 'relative -f after cd with && resolves against command CWD'
 assert_blocks $'cd sub\ndocker compose -f ../per-repo-mongo.yml up -d' "$TMPROOT/.worktrees/fixture" 'relative -f after newline-separated cd resolves against command CWD'
 assert_allows 'docker run nginx:alpine' "$TMPROOT/.worktrees/fixture" 'app image remains allowed'
+# The tag boundary excludes "/" so a volume path (mount point after the colon)
+# is not mistaken for a shared image tag.
+assert_allows 'docker run -v ./mongo:/data nginx:alpine' "$TMPROOT/.worktrees/fixture" 'volume path ./mongo:/data does not trigger the image boundary'
 assert_allows "docker compose -f $SHARED_STACK_COMPOSE up -d" "$TMPROOT/.worktrees/fixture" 'shared-stack compose remains allowed'
 
 # The sanctioned human-maintenance override must remain effective.

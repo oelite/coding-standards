@@ -2,6 +2,10 @@
 # Extra offline Gate E gap regressions (issue #30): quoted -f values, --file=,
 # docker-compose v1, alternate default compose filenames, chained cd.
 # Disposable mktemp fixture only; no Docker commands are executed.
+#
+# KNOWN LIMITATION (documented, not fixed in this pass): the guard word-splits
+# command tokens, so a quoted -f path containing spaces (e.g. -f "db layer.yml")
+# is not resolved to a single file. See compose_files_from_cmd in oelite-guard.sh.
 set -uo pipefail
 
 GUARD="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/hooks/oelite-guard.sh}"
