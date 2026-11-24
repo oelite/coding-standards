@@ -149,7 +149,16 @@ Start empty, load from API, render explicit loading/empty/error states. If an AP
 
 ### GitLab Launcher
 
-The role and task pack examples use `oelite-gitlab` on `PATH`. Symlink the executable [self-locating launcher](../../scripts/oelite-gitlab) into a directory on `PATH` under that name. If the symlink is not set up or the launcher is not executable, replace `oelite-gitlab` with `zsh "$OELITE_WORKSPACE/coding-standards/scripts/oelite-gitlab"`, where `OELITE_WORKSPACE` is the absolute path to your workspace root. Both forms locate the wrapper independently of your current directory; the wrapper still runs in your current repository or worktree. To check that the command resolves without making changes, run `oelite-gitlab status` from your worktree.
+**No install required:** Set `OELITE_WORKSPACE` to the absolute path of the workspace directory that contains the main `coding-standards` checkout, not to the checkout or worktree itself. From your worktree, run this read-only check (replace `/absolute/path/to/oelite` with your workspace path):
+
+```bash
+OELITE_WORKSPACE=/absolute/path/to/oelite
+zsh "$OELITE_WORKSPACE/coding-standards/scripts/oelite-gitlab" status
+```
+
+Use the same `zsh` prefix in place of `oelite-gitlab` in the examples below and in the role and task pack docs. The [self-locating launcher](../../scripts/oelite-gitlab) finds the wrapper independently of your current directory; the wrapper still runs in your current repository or worktree.
+
+**Optional PATH setup:** The launcher is not executable in a fresh checkout. To use the bare `oelite-gitlab` command, first make the target executable locally with `chmod +x "$OELITE_WORKSPACE/coding-standards/scripts/oelite-gitlab"`, then symlink that file as `oelite-gitlab` in a directory on `PATH`. A symlink alone is not enough.
 
 ### Worktree-First Development
 ```bash
