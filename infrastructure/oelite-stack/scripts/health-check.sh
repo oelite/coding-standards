@@ -3,6 +3,8 @@
 # Verifies all services are reachable and responding via docker exec.
 # Credentials are sourced from .env (gitignored) for services that
 # require authentication (Redis, ClickHouse, MongoDB root).
+# Do not trace credential loading or comparisons, even under bash -x/-v.
+set +xv
 set -eu
 
 STACK_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -63,6 +65,14 @@ trap finalize EXIT
 echo "============================================================"
 echo "  OElite shared infrastructure health check"
 echo "============================================================"
+
+# Resolve the digest tool once before running the probes.
+SHA256_TOOL=
+if command -v shasum >/dev/null 2>&1; then
+  SHA256_TOOL=shasum
+elif command -v sha256sum >/dev/null 2>&1; then
+  SHA256_TOOL=sha256sum
+fi
 
 # MongoDB — uses localhost exception (no auth needed for ping)
 check "MongoDB configsvr-1 (27019)" "docker exec oelite-mongo-configsvr-1 mongosh --quiet --port 27019 --eval 'db.adminCommand({ping:1})' >/dev/null 2>&1"
@@ -135,8 +145,10 @@ check "Kafka (9092)" "docker exec oelite-kafka kafka-topics --bootstrap-server l
 # Kafka UI (optional)
 check "Kafka UI (8080)" "curl -sf http://localhost:8080 >/dev/null 2>&1" || true
 
-# RabbitMQ — AMQP ping (no auth on internal diagnostics)
-check "RabbitMQ AMQP (5672)" "docker exec oelite-rabbitmq rabbitmq-diagnostics -q ping >/dev/null 2>&1"
+# RabbitMQ — node liveness only: `rabbitmq-diagnostics` authenticates with the
+# Erlang cookie, not the application credential, so this says nothing about
+# whether the .env password matches the live broker (see check_env_drift, #153).
+check "RabbitMQ node (Erlang diagnostics)" "docker exec oelite-rabbitmq rabbitmq-diagnostics -q ping >/dev/null 2>&1"
 
 # RabbitMQ Management UI (already built-in, port 15672)
 check "RabbitMQ Management UI (15672)" "curl -sf http://localhost:15672 >/dev/null 2>&1" || true
@@ -190,22 +202,21 @@ echo "MongoDB cluster status:"
 docker exec oelite-mongos mongosh --quiet --port 27017 --eval 'JSON.stringify({version: db.version(), shards: db.adminCommand({listShards:1}).shards.map(s=>s._id)}, null, 2)' 2>/dev/null || warn "Could not query sharding status"
 
 echo ""
-echo "Credential drift check (.env vs running containers — sha256 fingerprints only):"
+echo "Credential drift check (.env vs container boot metadata):"
 echo "  .env source: $ENV_FILE"
 
-# Compares sha256 fingerprints of the resolved .env secret values against the
-# credentials the running containers were actually started with. The running
-# value is read from `.Config.Env` — the resolved boot-time environment Docker
-# records for each container (compose `env_file: .env` + `environment:`). This
-# is the authoritative "running container" value.
-#
-# Issue #152 (ethan): the previous implementation read credentials from
-# `.Config.Cmd` only. That cannot see env-provided secrets — RabbitMQ and
-# Chainguard MinIO take their credentials via env, so the check degraded to
-# "cannot verify"/false [DRIFT]. Reading `.Config.Env` fixes all three.
-#
-# NEVER prints secret values — only sha256 fingerprints are printed/compared.
-fingerprint() { printf '%s' "$1" | shasum -a 256 | awk '{print $1}'; }
+# Compare boot-time metadata only. Keep both credentials and digests internal.
+fingerprint() {
+  local digest
+  case "$SHA256_TOOL" in
+    shasum) digest="$(printf '%s' "$1" | shasum -a 256 2>/dev/null)" || return 1 ;;
+    sha256sum) digest="$(printf '%s' "$1" | sha256sum 2>/dev/null)" || return 1 ;;
+    *) printf '%s\n' 'cannot verify (no sha256 tool available)' >&2; return 1 ;;
+  esac
+  digest="${digest%%[[:space:]]*}"
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$digest"
+}
 
 # Print a container's boot-time env value for KEY (may be empty). Value is not echoed.
 container_env_value() {
@@ -218,7 +229,7 @@ container_env_value() {
 # return 0 = match, 1 = not verifiable (skipped), 2 = mismatch (drift).
 verify_credential() {
   local label="$1" container="$2" key="$3"
-  local env_val run_val
+  local env_val run_val env_digest run_digest
   env_val="${!key:-}"
   if [ -z "$env_val" ]; then
     warn "$label: $key not found in .env — skipping drift check"
@@ -229,17 +240,26 @@ verify_credential() {
     warn "$label: cannot verify — $key not present in $container boot env (container not running, or started from a different stack dir)"
     return 1
   fi
-  if [ "$(fingerprint "$env_val")" != "$(fingerprint "$run_val")" ]; then
+  if ! env_digest="$(fingerprint "$env_val")" || ! run_digest="$(fingerprint "$run_val")"; then
+    warn "$label: cannot verify (SHA-256 fingerprint failed)"
+    return 1
+  fi
+  if [ "$env_digest" != "$run_digest" ]; then
     fail "[DRIFT] $label: .env $key does not match the credential the running container booted with (sha256 differs)"
     echo "        Remediation: re-run ./oelite-stack.sh up to recreate with the current .env, or resync .env to the live value. See README 'Secrets Management'."
     return 2
   fi
-  ok "$label credential fingerprint matches running container (sha256 $(fingerprint "$env_val" | cut -c1-12)…)"
+  ok "$label credential fingerprint matches running container boot metadata"
   return 0
 }
 
 check_env_drift() {
   local drift=0 rc
+
+  if [ -z "$SHA256_TOOL" ]; then
+    warn "Credential drift: cannot verify (no sha256 tool available). Install sha256sum (GNU coreutils) or shasum (Perl Digest::SHA)."
+    return 1
+  fi
 
   # Redis: credential is enforced via --requirepass on the server CLI AND present
   # in the container env. Verify both against .env.
@@ -248,17 +268,19 @@ check_env_drift() {
   local redis_env_val="${REDIS_PASSWORD:-}"
   local redis_cmd_val
   redis_cmd_val="$(docker inspect oelite-redis --format '{{join .Config.Cmd " "}}' 2>/dev/null | sed -nE 's/.*--requirepass[[:space:]]+([^[:space:]]+).*/\1/p' || true)"
-  if [ -n "$redis_env_val" ] && [ -n "$redis_cmd_val" ] \
-     && [ "$(fingerprint "$redis_env_val")" != "$(fingerprint "$redis_cmd_val")" ]; then
-    fail "[DRIFT] Redis: requirepass on the running server CLI differs from .env REDIS_PASSWORD (sha256 differs)"
-    echo "        Remediation: re-run ./oelite-stack.sh up to recreate Redis with the current .env."
-    drift=1
+  if [ -n "$redis_env_val" ] && [ -n "$redis_cmd_val" ]; then
+    local redis_env_digest redis_cmd_digest
+    if ! redis_env_digest="$(fingerprint "$redis_env_val")" || ! redis_cmd_digest="$(fingerprint "$redis_cmd_val")"; then
+      warn "Redis requirepass: cannot verify (SHA-256 fingerprint failed)"
+    elif [ "$redis_env_digest" != "$redis_cmd_digest" ]; then
+      fail "[DRIFT] Redis: requirepass on the running server CLI differs from .env REDIS_PASSWORD (sha256 differs)"
+      echo "        Remediation: re-run ./oelite-stack.sh up to recreate Redis with the current .env."
+      drift=1
+    fi
   fi
 
-  # RabbitMQ: superuser credential is provided via env (RABBITMQ_DEFAULT_PASS),
-  # only consumed on first init of the broker volume.
-  verify_credential "RabbitMQ" "oelite-rabbitmq" "RABBITMQ_DEFAULT_PASS"; rc=$?
-  if [ "$rc" -eq 2 ]; then drift=1; fi
+  # Boot metadata cannot attest credentials stored on a preserved broker volume.
+  warn "RabbitMQ: cannot verify live broker credential (authenticated probe deferred, #153)."
 
   # MinIO: Chainguard image takes credentials via env (MINIO_ROOT_USER/PASSWORD),
   # not command-line args. The command shape is `server /data --console-address :9001`

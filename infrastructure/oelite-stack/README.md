@@ -287,23 +287,30 @@ docker compose -f docker-compose.shared.yml --profile ui up -d oelite-opensearch
 
 ### Health-check credential attestation
 
-`./oelite-stack.sh health` compares SHA-256 fingerprints only (never secret
-values). The checker reads `.env` from the stack directory; when invoked from
-a Git worktree where `.env` is absent because it is gitignored, it resolves the
-main checkout's stack `.env` through Git's common directory. It then compares
-that source against each running container's Docker boot-time `Config.Env`.
-This is the authoritative source for `env_file: .env` credentials, including
-RabbitMQ and Chainguard MinIO; those credentials are not command-line arguments.
+`./oelite-stack.sh health` compares SHA-256 fingerprints internally without
+printing credentials or digests. The checker reads `.env` from the stack
+directory; from a Git worktree without its own `.env`, it resolves the main
+checkout's stack `.env` through Git's common directory. Redis and MinIO are
+checked against Docker's boot-time `Config.Env`, not the live credential store.
 Redis is additionally checked against its `--requirepass` command argument.
+For Chainguard MinIO the checker never falls back to `.Config.Cmd` tokens (#156).
 
-A healthy attestation reports a short SHA-256 fingerprint for Redis,
-RabbitMQ, and MinIO. A mismatch is reported as `[DRIFT]`; an unavailable
-container is reported as unverifiable rather than guessed. For MinIO the checker
-never falls back to parsing `.Config.Cmd` tokens: the Chainguard image takes
-credentials only from `Config.Env`, and a command token that merely resembles a
-credential must not be treated as the source (regression-tested in
-`scripts/tests/test-health-drift.sh`, #156). Do not use
-`generate-secrets.sh --print` in evidence or shared output.
+A mismatch is reported as `[DRIFT]`. Missing metadata or a failed digest is
+reported as unverifiable. If neither `shasum` nor `sha256sum` is on `PATH`,
+credential drift checks are skipped with a warning; the rest of the health check
+still runs. To restore attestation, install `sha256sum` from GNU coreutils or
+`shasum` from Perl Digest::SHA. Do not use `generate-secrets.sh --print` in
+evidence or shared output.
+
+RabbitMQ application login remains **unverifiable** (#153 AC-3, owner: Ethan).
+`rabbitmq-diagnostics ping` checks node liveness using an Erlang cookie, and
+`Config.Env` cannot attest credentials stored in a preserved broker volume.
+The authenticated probe is deferred until it can be verified to keep credentials
+out of command arguments and logs and to distinguish rejected credentials from
+insufficient management permissions, unavailable endpoints, and ambiguous responses.
+
+The `scripts-regression` CI job runs the offline drift suite. From the repository
+root: `bash infrastructure/oelite-stack/scripts/tests/test-health-drift.sh`.
 
 ### `ORIGIN_AUTH_KEY_ENCRYPTION` local test decision
 
