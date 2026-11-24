@@ -139,7 +139,7 @@ Identities in any state other than `active` receive no operational access.
 
 ### 4.2 Common resource structure
 
-Products SHOULD expose equivalent operations for: Catalogue, Plans, Quotes, Registrations, Organisations, Delegations, Provisioning, Subscriptions, Entitlements, Credentials, Compliance, Events, Audit. These are common concepts — not mandatory controller names.
+Products SHOULD expose equivalent operations for: Catalogue, Plans, Quotes, Registrations, Organisations, Delegations, Provisioning, Subscriptions, Entitlements, Credentials, Compliance, Events, Audit. These are common concepts — not mandatory controller names. For cross-product integrations, public names MUST describe the product service, not its replaceable backing technology (§4.5).
 
 Illustrative surface (adapt routes to the product's domain):
 
@@ -195,6 +195,45 @@ When human intervention is required, the error MUST identify the action explicit
 Every request carries/generates Request ID, Correlation ID, Trace ID (distributed tracing), and an `Idempotency-Key` for consequential mutating operations. Keys are scoped to the authenticated client; same key + equivalent payload replays the original result; same key + different payload → `409 IDEMPOTENCY_KEY_CONFLICT` + audit alarm (Stripe-style semantics, aligned with XIP-1 §2). Records have a defined retention period.
 
 **Idempotent replay MUST NOT re-deliver secret material**: the replay cache stores credential-creation/rotation responses with the secret stripped (credential reference only). A replayed credential-creation request returns the existing `crd_…` metadata with no secret; the client must rotate to obtain a new secret.
+
+### 4.5 Technology-abstraction naming for cross-product services (platform-general)
+
+**Rule (normative, platform-general).** When an OElite product integrates another OElite product's services, every consumer-facing name — API routes, SDK packages/types, configuration keys, environment variables, Kubernetes secrets/configmaps, dashboard labels, and documentation — MUST be named for the **provider product's own service**, never for the replaceable backing technology (e.g. ClickHouse, Kafka, RabbitMQ, OpenSearch, MongoDB). The provider MAY name its backing stack in internal-orientation documents only; that mapping MUST NOT appear in any consumer-facing API, config, env or SDK surface.
+
+This preserves stable contracts across backing-stack swaps: consumers configure and compile against the product service name, and a provider-side swap changes only the provider's internal mapping table — never consumer code or configuration.
+
+**Canonical service names.** The consuming platform uses the provider's own product service names. For Orion, the canonical names (origin-auth contract §8.7, coding-standards #147) are:
+
+| Canonical service name | Responsibility |
+|---|---|
+| **Orion Analytics** | analytics query/store |
+| **Orion Streams** | event streaming (publish/subscribe/replay) |
+| **Orion Queues** | queueing |
+| **Orion Logging** | log ingestion/transport |
+| **Orion Monitoring** | metrics/tracing/health observability |
+
+**SDK convention.** SDK packages follow `<Provider>.Sdk.<Service>` — for Orion: `Orion.Sdk.Analytics`, `Orion.Sdk.Streams`, `Orion.Sdk.Logging`, `Orion.Sdk.Queues`, `Orion.Sdk.Monitoring`, plus a shared `Orion.Sdk.Core` (auth, envelope, retry, error codes). No type, namespace, package, configuration key or environment variable MAY embed a backing-technology name.
+
+**Config / env pattern.**
+
+| Surface | Pattern | Example (Orion Monitoring) |
+|---|---|---|
+| Consumer config keys (double-underscore) | `Orion__<Service>__*` | `Orion__Monitoring__Endpoint` |
+| Environment variables (single underscore) | `ORION_<SERVICE>_*` | `ORION_MONITORING_API_KEY` |
+| Kubernetes secrets / configmaps | `orion-<service>-*` | `orion-monitoring-credentials` |
+
+**Permitted exceptions (open standards only).** A published open wire standard MAY appear in configuration (e.g. OTLP for telemetry export); the *receiving backend* (the underlying technology name) may not — the key names the Orion service, the value carries the wire protocol.
+
+**Non-conformance example (prohibited):**
+
+```text
+WRONG: ClickHouse__Analytics__ConnectionString
+WRONG: ORION_KAFKA_BROKER
+WRONG: Orion.Sdk.Kafka
+RIGHT: Orion__Analytics__Endpoint, ORION_STREAMS_API_KEY, Orion.Sdk.Streams
+```
+
+The internal-orientation mapping of Orion services to the current backing stack lives in the origin-auth contract §8.7 (MR !1368) and is deliberately excluded from consumer-facing surfaces by this rule.
 
 ---
 
@@ -359,7 +398,7 @@ MCP servers or other agent adapters are optional interfaces that MUST enforce th
 |---|---|
 | **Origin Auth** | Machine client registration, OAuth client auth, service accounts, public-key registration, token issuance/validation, scopes/roles, delegation, org access policies, IAM tenant & application provisioning, credential rotation/revocation, security audit. Must support bootstrapping a brand-new tenant (onboarding cannot require already having a tenant on the very platform being provisioned). Reference implementation status: XIP-1 Provisioning API v1 (origin-auth #1693). |
 | **Apex Billing** | Billing-account provisioning, plan/quote, payment setup, merchant application, KYB, beneficial-ownership/identity verification, sanctions screening where required, settlement-account registration & bank ownership verification, payout eligibility, financial audit. Software subscription, merchant approval, payment-processing eligibility and payout eligibility remain **separate** decisions. |
-| **Orion** | Workspace/project/environment provisioning, workflow namespaces, worker identities with their own scoped identities (workers never auto-inherit org/project permissions), execution permissions, monitoring/logging/metrics/tracing config, quotas, credential rotation, environment isolation. |
+| **Orion** | Workspace/project/environment provisioning, workflow namespaces, worker identities with their own scoped identities (workers never auto-inherit org/project permissions), execution permissions, monitoring/logging/metrics/tracing config, quotas, credential rotation, environment isolation. Consumers integrate with Orion services **by product service name, never by backing technology** — analytics, streams, queues, logging, monitoring per §4.5 (canonical names: Orion Analytics, Orion Streams, Orion Queues, Orion Logging, Orion Monitoring). |
 | **Kortex** | Proxy/edge config, traffic policy, WAF, rate limiting, bot mitigation, DDoS, infrastructure provisioning — same authn/delegation/audit/API-security principles; not responsible for other products' commercial subscription or domain compliance. |
 
 ---
@@ -406,6 +445,7 @@ New products plan all applicable priorities at architecture design even when imp
 - RFC 9700 (OAuth Security BCP), RFC 6749, RFC 8693 (Token Exchange), RFC 7523 (Private Key JWT), RFC 8705 (mTLS), RFC 9449 (DPoP), RFC 8628 (Device Grant), RFC 8414 (AS Metadata)
 - OpenAPI Specification · RFC 9110 (HTTP Semantics) · OWASP API Security Top 10
 - OElite internal: `SECURITY-PATTERNS.md`, `06-API-RESPONSE-PATTERNS.md`, `04-DATABASE-ENTITIES.md`, `14-TESTING-STANDARDS.md`, `18-DYNAMIC-PEER-CREDENTIALS.md`, `agents/skills/cross-service-integration-pattern/SKILL.md`, `agents/skills/security-design/SKILL.md`, `agents/core/principles.md`
+- Origin Auth ↔ Orion observability migration contract §8.7 (MR !1368) — internal-orientation mapping of Orion services to the current backing stack (never leaked into consumer surfaces); technology-abstraction naming directive source (coding-standards #147)
 - Regulatory: UK GDPR, Money Laundering Regulations 2017, FCA Handbook. **Technical conformance to this standard does not establish legal or regulatory compliance.**
 
 ---
@@ -416,3 +456,4 @@ New products plan all applicable priorities at architecture design even when imp
 |---|---|---|
 | 2026-11-05 | Marcus | Initial standard from coding-standards issue #112: refined the draft golden standard — resolved RFC 9457 vs OElite response-envelope conflict (§4.3), defined boundary with XIP-1 (§1.3), added normative OElite implementation mapping (§8), identifier conventions (§2.1), OElite testing/acceptance alignment (§14–15). |
 | 2026-11-13 | Isabella | Added §0 cross-reference (coding-standards #143): the Sandbox/Live two-mode model is now platform-general for ALL Open/public API applications (`docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md`); M2M remains the reference implementation via the M2M instance spec + doc 20. Additive only — no ratified content changed. |
+| 2026-11-24 | Isabella | Added §4.5 platform-general technology-abstraction naming rule, Orion SDK/config/env conventions, and §13 Orion product-name guidance (coding-standards #147); references origin-auth contract §8.7 (MR !1368). |
