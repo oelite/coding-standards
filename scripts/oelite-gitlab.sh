@@ -419,11 +419,78 @@ repo_root() {
   echo "$root"
 }
 
+is_protected_workflow_branch() {
+  case "$1" in develop|uat|main|master) return 0 ;; esac
+  return 1
+}
+
+verify_worktree_push_config() {
+  local wt_path="$1" branch="$2" rc=0
+  if is_protected_workflow_branch "$branch"; then
+    echo "[ERROR] Push blocked: protected branches are MR-only." >&2
+    return 1
+  fi
+  # These options can redirect a bare push away from the verified upstream.
+  # Do not print their values: push URLs may carry credentials.
+  git -C "$wt_path" config --get-regexp \
+    '^(remote\..*\.(push|pushurl|mirror)|remote\.pushdefault|branch\..*\.pushremote|url\..*\.pushinsteadof)$' >/dev/null || rc=$?
+  if [[ "$rc" != 1 ]]; then
+    echo "[ERROR] Push blocked: cannot verify safe push configuration; ask a maintainer to reconcile remote push overrides." >&2
+    return 1
+  fi
+}
+
+install_worktree_hooks() {
+  local wt_path="$1" mode="${2:-install}" hooks_dir common_dir
+  hooks_dir=$(git -C "$wt_path" rev-parse --path-format=absolute --git-path hooks) || return 1
+  common_dir=$(git -C "$wt_path" rev-parse --path-format=absolute --git-common-dir) || return 1
+  # Do not write into a checkout, a global hooks directory, or an arbitrary
+  # core.hooksPath. Custom dispatchers require separate maintainer integration.
+  if [[ "$hooks_dir" != "$common_dir/hooks" || -L "$hooks_dir" ]]; then
+    echo "[ERROR] Refusing to install hooks outside the standard Git common hooks directory; ask a maintainer to reconcile core.hooksPath." >&2
+    return 1
+  fi
+
+  local hook src dst staging
+  for hook in pre-commit pre-push; do
+    src="$SCRIPT_DIR/hooks/$hook"
+    dst="$hooks_dir/$hook"
+    if [[ ! -f "$src" || ! -r "$src" ]]; then
+      echo "[ERROR] Required hook source is unreadable: $src" >&2
+      return 1
+    fi
+    if [[ -e "$dst" || -L "$dst" ]]; then
+      if [[ -L "$dst" || ! -f "$dst" || ! -x "$dst" ]] || ! cmp -s "$src" "$dst"; then
+        echo "[ERROR] Refusing to replace or modify existing $hook hook at $dst; ask a maintainer to reconcile it." >&2
+        return 1
+      fi
+    fi
+  done
+
+  [[ "$mode" == check ]] && return 0
+  mkdir -p "$hooks_dir" || return 1
+  for hook in pre-commit pre-push; do
+    dst="$hooks_dir/$hook"
+    [[ -f "$dst" && ! -L "$dst" && -x "$dst" ]] && cmp -s "$SCRIPT_DIR/hooks/$hook" "$dst" && continue
+    staging=$(mktemp "$hooks_dir/.oelite-$hook.XXXXXX") || return 1
+    # Publish the complete executable without replacing even a concurrently
+    # created destination. os.link refuses all existing destination types.
+    if ! cp "$SCRIPT_DIR/hooks/$hook" "$staging" || ! chmod 755 "$staging" ||
+       ! python3 -c 'import os, sys; os.link(sys.argv[1], sys.argv[2])' "$staging" "$dst"; then
+      rm -f -- "$staging"
+      echo "[ERROR] Could not safely install $hook at $dst" >&2
+      return 1
+    fi
+    rm -f -- "$staging" || return 1
+    [[ -x "$dst" ]] || return 1
+  done
+  echo "  Hooks:  pre-commit and pre-push verified at $hooks_dir"
+}
+
 verify_worktree_upstream() {
   local wt_path="$1"
   local branch="${2:-$(git -C "$wt_path" symbolic-ref --quiet --short HEAD 2>/dev/null || true)}"
   local merge_ref remote
-
   if [[ -z "$branch" ]]; then
     echo "[ERROR] Cannot verify upstream: $wt_path is not on a local branch" >&2
     return 1
@@ -431,12 +498,13 @@ verify_worktree_upstream() {
 
   merge_ref=$(git -C "$wt_path" config --get "branch.$branch.merge" 2>/dev/null || true)
   remote=$(git -C "$wt_path" config --get "branch.$branch.remote" 2>/dev/null || true)
-  if [[ "$merge_ref" == refs/heads/develop || "$merge_ref" == refs/heads/main || "$merge_ref" == refs/heads/master ]]; then
+  if [[ "$merge_ref" == refs/heads/develop || "$merge_ref" == refs/heads/uat || "$merge_ref" == refs/heads/main || "$merge_ref" == refs/heads/master ]]; then
     echo "[ERROR] Refusing protected upstream for $branch: $remote/$merge_ref" >&2
     git -C "$wt_path" config --unset "branch.$branch.remote" 2>/dev/null || true
     git -C "$wt_path" config --unset "branch.$branch.merge" 2>/dev/null || true
   fi
 
+  verify_worktree_push_config "$wt_path" "$branch" || return 1
   if git -C "$wt_path" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
     git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null
   else
@@ -456,9 +524,10 @@ cmd_push_check() {
   branch=$(git -C "$wt_path" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
   merge_ref=$(git -C "$wt_path" config --get "branch.$branch.merge" 2>/dev/null || true)
   remote=$(git -C "$wt_path" config --get "branch.$branch.remote" 2>/dev/null || true)
-  if [[ -z "$branch" || "$branch" == develop || "$branch" == main || "$branch" == master || "$remote" != origin || "$merge_ref" != "refs/heads/$branch" ]]; then
-    echo "[ERROR] Push blocked: $branch must track origin/$branch (remote='$remote', merge='$merge_ref')" >&2
-    echo "       Set the feature upstream explicitly after its remote branch exists; never push to develop/main/master." >&2
+  verify_worktree_push_config "$wt_path" "$branch" || return 1
+  if [[ -z "$branch" || "$remote" != origin || "$merge_ref" != "refs/heads/$branch" ]]; then
+    echo "[ERROR] Push blocked: $branch must track origin/$branch." >&2
+    echo "       Set the feature upstream explicitly after its remote branch exists; never push to a protected branch." >&2
     return 1
   fi
   if ! git -C "$wt_path" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
@@ -983,6 +1052,11 @@ cmd_worktree_create() {
   fi
 
   validate_agent "$agent" || return 1
+  if is_protected_workflow_branch "$branch" || [[ "$branch" == -* || "$branch" == refs/* ]] ||
+     ! git check-ref-format "refs/heads/$branch" >/dev/null; then
+    echo '[ERROR] worktree-create requires a valid, non-protected branch name.' >&2
+    return 1
+  fi
 
   # Backward-compat: if $3 is set and does NOT start with '--', treat it as
   # the legacy positional base_branch. This preserves the documented call form
@@ -1140,7 +1214,9 @@ cmd_worktree_create() {
   fi
 
   local root
-  root=$(repo_root)
+  root=$(repo_root) || return 1
+  verify_worktree_push_config "$root" "$branch" || return 1
+  install_worktree_hooks "$root" check || return 1
   local wt_suffix="$agent"
   if [[ -n "$issue" ]]; then
     wt_suffix="${agent}-${issue}"
@@ -1157,10 +1233,12 @@ cmd_worktree_create() {
   # before attempting git worktree add. An orphan is a .worktrees/<agent>* dir on disk
   # that is not tracked by git — git would refuse with "fatal: '<path>' already exists".
   # Suggest cleanup so the user is not stuck.
-  local orphans=""
-  detect_orphan_worktrees "$agent" > /tmp/oelite-orphans-$$.txt 2>/dev/null || true
-  orphans=$(</tmp/oelite-orphans-$$.txt)
-  rm -f /tmp/oelite-orphans-$$.txt
+  local orphans="" orphan_rc=0
+  orphans=$(detect_orphan_worktrees "$agent") || orphan_rc=$?
+  if (( orphan_rc != 0 )) && [[ -z "$orphans" ]]; then
+    echo '[ERROR] Could not check for orphan worktrees.' >&2
+    return 1
+  fi
   if [[ -n "$orphans" ]]; then
     echo "[ERROR] Orphaned worktree directory detected for agent '$agent':" >&2
     while IFS= read -r line; do
@@ -1193,8 +1271,9 @@ cmd_worktree_create() {
     fi
   fi
 
+  base_branch=${base_branch#origin/}
   echo "Fetching latest from origin..."
-  git fetch origin --quiet
+  git fetch origin --quiet || return 1
 
   if ! git show-ref --verify --quiet "refs/heads/$branch"; then
     if ! git show-ref --verify --quiet "refs/remotes/origin/$base_branch"; then
@@ -1202,17 +1281,15 @@ cmd_worktree_create() {
       return 1
     fi
     echo "Creating branch $branch from origin/$base_branch..."
-    git branch "$branch" "origin/$base_branch"
+    # Never inherit upstream from the base, even with branch.autoSetupMerge=always.
+    git branch --no-track "$branch" "refs/remotes/origin/$base_branch" || return 1
   fi
 
   echo "Creating worktree at $wt_path..."
-  git worktree add "$wt_path" "$branch"
+  git worktree add "$wt_path" "$branch" || return 1
 
-  # ── Fail-closed upstream safety (#1809) ──
-  # `git branch <feature> origin/develop` makes git auto-track origin/develop,
-  # so a bare `git push` would target the protected branch. Normalize to
-  # origin/<feature> when it exists, else remove the upstream entirely.
-  verify_worktree_upstream "$wt_path" "$branch"
+  # An existing same-name remote feature branch may be used as upstream.
+  verify_worktree_upstream "$wt_path" "$branch" || return 1
 
   git config extensions.worktreeConfig true
 
@@ -1251,30 +1328,13 @@ OE_SCOPE
     echo '.oe-scope' >> "$wt_path/.gitignore"
   fi
 
-  # ── Install pre-commit hook (worktree enforcement) ──
-  # In a worktree, $wt_path/.git is a file (gitdir pointer), not a directory.
-  # The real gitdir comes from `git rev-parse --git-dir`, which is the only
-  # path where `hooks/` is actually a directory.
-  local hook_src="$SCRIPT_DIR/hooks/pre-commit"
-  local hook_gitdir hook_dst
-  hook_gitdir=$(git -C "$wt_path" rev-parse --git-dir 2>/dev/null || true)
-  if [[ -z "$hook_gitdir" ]]; then
-    hook_dst="$wt_path/.git/hooks/pre-commit"
-  else
-    # Resolve relative paths (e.g. ".git") against the worktree root.
-    case "$hook_gitdir" in
-      /*) hook_dst="$hook_gitdir/hooks/pre-commit" ;;
-      *)  hook_dst="$wt_path/$hook_gitdir/hooks/pre-commit" ;;
-    esac
-  fi
-  if [[ -f "$hook_src" ]]; then
-    mkdir -p "$(dirname "$hook_dst")"
-    cp "$hook_src" "$hook_dst"
-    chmod +x "$hook_dst"
-    echo "  Hook:   pre-commit hook installed at $hook_dst"
-  else
-    echo "  [WARN] Pre-commit hook source not found at: $hook_src" >&2
-  fi
+  # ── Install worktree hooks (worktree enforcement, #131) ──
+  # Resolves the EFFECTIVE hooks directory (`git rev-parse --git-path hooks`
+  # honors core.hooksPath for linked worktrees). Installs the pre-commit
+  # enforcement hook and the pre-push destination guard, preserving any
+  # unrelated hooks: a conflicting existing hook fails closed (no clobber,
+  # no silently skipping the guard).
+  install_worktree_hooks "$wt_path" || return 1
 
   if [[ "$owner" != "$agent" ]]; then
     echo "[OK] Worktree created for executor $agent (owner: $owner)"

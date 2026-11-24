@@ -355,6 +355,95 @@ unset -f api_put api_post get_pat 2>/dev/null || true
 unset OELITE_HUMAN 2>/dev/null || true
 
 # ────────────────────────────────────────────────────────────────────
+print '\nTEST 41 (#131): nontracking branches and effective hook installation'
+fixture="$TMPROOT/push-safety"
+repo="$fixture/checkout"
+mkdir -p "$fixture"
+git init -q -b develop "$fixture/origin"
+git -C "$fixture/origin" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm base --allow-empty
+git clone -q --local "$fixture/origin" "$repo"
+git -C "$repo" config branch.autoSetupMerge always
+hooks="$repo/.git/hooks"
+mkdir -p "$hooks"
+printf '#!/bin/sh\nexit 0\n' > "$hooks/post-checkout"
+branch_name=feature/131-test
+wt="$repo/.worktrees/ethan-131"
+create_fixture() { (cd "$repo" && cmd_worktree_create ethan "$1" --issue "$2"); }
+
+printf '#!/bin/sh\nexit 0\n' > "$hooks/pre-push"
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+if [[ $RC == 1 && "$OUT" == *'Refusing to replace or modify existing pre-push'* && ! -e "$wt" &&
+      "$(<"$hooks/pre-push")" == $'#!/bin/sh\nexit 0' && ! -e "$hooks/pre-commit" ]]; then
+  pass 'conflict preserves the existing hook and prevents creation'
+else
+  fail "worktree hook conflict: rc=$RC, output=$OUT"
+fi
+rm -- "$hooks/pre-push"
+git -C "$repo" config core.hooksPath "$fixture/custom"
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+[[ $RC == 1 && "$OUT" == *'reconcile core.hooksPath'* && ! -e "$wt" && ! -e "$fixture/custom" ]] &&
+  pass 'custom hooksPath is left alone' || fail 'custom hooksPath was not refused'
+git -C "$repo" config --unset core.hooksPath
+for protected in develop uat main master; do
+  RC=0; OUT=$(create_fixture "$protected" 131 2>&1) || RC=$?
+  [[ $RC == 1 && "$OUT" == *'non-protected branch name'* && ! -e "$wt" ]] &&
+    pass "worktree-create refuses $protected" || fail "worktree-create accepted $protected"
+done
+git -C "$repo" config remote.origin.push 'HEAD:refs/heads/develop'
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+[[ $RC == 1 && "$OUT" == *'remote push overrides'* && ! -e "$wt" ]] &&
+  pass 'unsafe remote push override prevents creation' || fail 'unsafe push override accepted'
+git -C "$repo" config --unset remote.origin.push
+
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+if [[ $RC == 0 && -d "$wt" && "$OUT" != *'Refusing protected upstream'* ]] &&
+   ! git -C "$wt" config --get "branch.$branch_name.merge" >/dev/null; then
+  pass 'new branch does not inherit protected upstream even with autoSetupMerge=always'
+else
+  fail "nontracking branch creation: rc=$RC, output=$OUT"
+fi
+if [[ "$(git -C "$wt" rev-parse --path-format=absolute --git-path hooks)" == "$hooks" &&
+      -x "$hooks/pre-push" && -x "$hooks/pre-commit" &&
+      "$(<"$hooks/post-checkout")" == $'#!/bin/sh\nexit 0' ]] &&
+   cmp -s "$hooks/pre-push" "${WRAPPER:h}/hooks/pre-push" &&
+   cmp -s "$hooks/pre-commit" "${WRAPPER:h}/hooks/pre-commit"; then
+  pass 'both executable hooks are installed at Git’s effective path; unrelated hook preserved'
+else
+  fail 'effective hook installation failed'
+fi
+
+# Use actual objects without making a push, even to the local origin.
+base_oid=$(git -C "$wt" rev-parse HEAD)
+next_oid=$(git -C "$wt" -c user.name=Fixture -c user.email=fixture@example.invalid \
+  commit-tree "${base_oid}^{tree}" -p "$base_oid" -m forward)
+zero_oid=$(printf '%0*d' "${#base_oid}" 0)
+feature_tuple="HEAD $next_oid refs/heads/feature/131-test"
+check_hook() {
+  local label="$1" expect="$2" input="$3" rc=0 out
+  out=$(cd "$wt" && printf '%s' "$input" | OELITE_HUMAN=1 "$hooks/pre-push" 2>&1) || rc=$?
+  if [[ -z "$expect" && $rc == 0 || -n "$expect" && $rc == 1 && "$out" == *"$expect"* ]]; then
+    pass "$label"
+  else
+    fail "$label (rc=$rc, output=$out)"
+  fi
+}
+check_hook 'empty input' '' ''
+check_hook 'new feature branch' '' "$feature_tuple $zero_oid"$'\n'
+check_hook 'fast-forward feature update' '' "$feature_tuple $base_oid"$'\n'
+check_hook 'feature deletion' '' "(delete) $zero_oid refs/heads/feature/131-test $base_oid"$'\n'
+for protected in develop uat main master; do
+  check_hook "protected destination $protected in a later tuple" 'is protected' \
+    "$feature_tuple $base_oid"$'\n'"HEAD $next_oid refs/heads/$protected $zero_oid"$'\n'
+  check_hook "protected deletion $protected" 'is protected' \
+    "(delete) $zero_oid refs/heads/$protected $base_oid"$'\n'
+done
+check_hook 'non-fast-forward feature update' 'non-fast-forward' \
+  "HEAD $base_oid refs/heads/feature/131-test $next_oid"$'\n'
+check_hook 'malformed later tuple' 'malformed' "$feature_tuple $base_oid"$'\ninvalid\n'
+check_hook 'unrecognized destination' 'unsupported' "HEAD $next_oid refs/notes/unknown $zero_oid"$'\n'
+check_hook 'missing terminator' 'unterminated' "$feature_tuple $base_oid"
+
+# ────────────────────────────────────────────────────────────────────
 # #151 regression tests — job-artifact input validation and
 # project-merge-method gate, all offline (no API, no PATs).
 # ────────────────────────────────────────────────────────────────────

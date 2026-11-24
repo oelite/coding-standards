@@ -246,7 +246,9 @@ This prevents accidental direct commits even if an agent bypasses the pre-commit
 | Pipelines must succeed | Yes | Yes | Yes |
 | Approvals required | Per change type (§7.3) | ≥1 | ≥1 |
 
-**Verification** (after configuration): read back the settings via `scripts/oelite-gitlab.sh project-approvals <project>`, and confirm a direct push to each protected branch is rejected (`git push origin <branch>` from a scratch commit must fail server-side).
+**Local enforcement:** `worktree-create` creates new branches with `--no-track` and installs executable `pre-commit` and `pre-push` hooks in Git's shared hooks directory. If a required hook conflicts with an existing hook, or Git uses a custom hooks directory, the command refuses and leaves the existing setup intact. The pre-push hook blocks every update or deletion targeting `develop`, `uat`, `main`, or `master`, and rejects branch updates whose fast-forward ancestry cannot be verified from local objects. It does not contact the remote. Fetch the remote tip before retrying an update whose ancestry is unknown.
+
+**Server enforcement:** Client-side hooks do not replace GitLab branch protection. A project maintainer must use **Settings > Repository > Branch rules**, open each protected branch's rule, set **Allowed to push and merge** to **No one**, and turn **Allow force push** off. Include `master` if the repository still uses it, and check for overlapping rules that grant push access. If the wrapper cannot configure these permissions, route the change to the maintainer through that UI; do not substitute a raw API call. Verify branch permissions with `scripts/oelite-gitlab.sh protected-branch-show <project> <agent> <branch>` and in the GitLab UI. Use offline hook fixtures for local verification; do not probe a live protected branch with a push.
 
 ### 2.1.2 Branch Promotion & Deployment Gates (Hard Gate)
 
