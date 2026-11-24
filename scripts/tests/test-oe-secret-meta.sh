@@ -124,6 +124,7 @@ assert_stdout_contains "billing-credentials" "list prints secret name"  "$META" 
 assert_exit 0 "keys returns key names"       "$META" keys test-ns billing-credentials
 assert_stdout_contains "password"            "keys prints key name"     "$META" keys test-ns billing-credentials
 assert_exit 0 "inspect returns metadata"     "$META" inspect test-ns billing-credentials
+assert_exit 0 "secret DNS subdomain name with dots is accepted" "$META" keys test-ns tls.server.cert
 assert_stdout_contains "KeyCount:"           "inspect prints key count" "$META" inspect test-ns billing-credentials
 assert_stdout_contains "24 encoded bytes"    "inspect prints key size"  "$META" inspect test-ns billing-credentials
 
