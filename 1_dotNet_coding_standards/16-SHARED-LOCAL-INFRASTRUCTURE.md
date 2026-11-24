@@ -146,6 +146,7 @@ No application code changes are required — connection string is the only edit.
 - **Production infrastructure** (Kubernetes, CI/CD, cloud deployments). In particular, runner-side ephemeral GitLab `services:` are outside this developer-machine singleton standard and are governed by `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §1 and §2.4; they are retained only for a CI integration job that consumes them. See `agents/packs/infrastructure.md` for CI/CD pipeline requirements, and `5_git_workflow_standards/GIT-WORKFLOW-STANDARDS.md` §2.1.2 ("Branch Promotion & Deployment Gates") for the promotion-gate standard governing develop → uat → main deployments.
 - **Application-level sharding decisions** (which collections to shard, which shard keys) — owned by each app
 - **Cross-region replication** — not needed in local dev
+- **Replacing a shared-stack service credential live** — credential replacement follows the data-preserving overlap/rollback runbook in `infrastructure/oelite-stack/docs/CREDENTIAL-OVERLAP-RUNBOOK.md` (issue #123): a distinct replacement identity per credential class, owner-confirmed consumer inventory, maintenance-window gate, approved secret-manager backup/restore rollback, and redacted fingerprint evidence, gated offline by `infrastructure/oelite-stack/scripts/credential-overlap.sh`. No rotation, restart, or environment mutation happens without a separate owner-approved window; a same-user password rewrite is never recorded as rotation.
 
 ## Verification
 
@@ -176,3 +177,4 @@ After implementation, the **shared infrastructure** is owned by **Ethan** (DevOp
 | 2026-10-15 | Ethan | Add shared Mailpit v1.30.2, canonical SMTP/API endpoints, and singleton enforcement. Issue #45. |
 | 2026-11-20 | Ethan | Add the ClickHouse minimum-4 GiB-RAM HARD RULE (Code 241 rationale) to the canonical infra standard; cite the UAT/Production runtime evidence and the staged-manifest drift reconciliation. Issue #145. |
 | 2026-11-24 | Ethan | Clarify that runner-side ephemeral CI `services:` are outside the developer-machine singleton, and retain them only for consuming CI integration jobs. Apex #794 / MR !405; issue #41. |
+| 2026-11-24 | Ethan | Add data-preserving per-service credential overlap/rollback runbook + offline gate/fingerprint helper (`credential-overlap.sh`, `CREDENTIAL-OVERLAP-RUNBOOK.md`) for Mongo/Redis/ClickHouse/RabbitMQ/MinIO/MongoStudioUI. Issue #123. |
