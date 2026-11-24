@@ -83,7 +83,35 @@ actual="$(grep '^OPENSEARCH_PASSWORD=' "$WORKDIR/confirmed/.env" | cut -d= -f2-)
 [ "$actual" = "$FAKE_BAD" ] && { PASS=$((PASS + 1)); echo '  PASS: confirmation does not invent replacement'; } || { FAIL=$((FAIL + 1)); echo '  FAIL: confirmation changed supplied value'; }
 assert_not_contains 'confirmed run output never emits fake bad value' "$out" "$FAKE_BAD"
 
-# --rotate fails closed before any .env edits and prints runbook procedure.
+# Existing empty value refuses even with --confirm-opensearch-rotation; there
+# is no nonempty legacy value to preserve, so no other key may be rewritten
+# around an unusable empty OpenSearch credential.
+make_sandbox empty
+printf 'OPENSEARCH_PASSWORD=\nREDIS_PASSWORD=synthetic-redis\nMONGO_ROOT_PASSWORD=synthetic-mongo\n' > "$WORKDIR/empty/.env"
+before="$(shasum -a 256 "$WORKDIR/empty/.env" | cut -d' ' -f1)"
+set +e
+out="$(run_script "$WORKDIR/empty" --confirm-opensearch-rotation 2>&1)"
+status=$?
+set -e
+after="$(shasum -a 256 "$WORKDIR/empty/.env" | cut -d' ' -f1)"
+[ "$status" -ne 0 ] && { PASS=$((PASS + 1)); echo '  PASS: empty value refused even with confirmation'; } || { FAIL=$((FAIL + 1)); echo '  FAIL: empty value accepted with confirmation'; }
+[ "$before" = "$after" ] && { PASS=$((PASS + 1)); echo '  PASS: empty-value confirmation leaves .env byte-identical'; } || { FAIL=$((FAIL + 1)); echo '  FAIL: empty-value confirmation rewrote .env'; }
+assert_contains 'empty-value refusal names recovery procedure' "$out" 'admin credential drift'
+assert_contains 'empty-value refusal forbids unusable admin' "$out" 'unusable'
+assert_not_contains 'empty-value refusal never echoes other secrets' "$out" 'synthetic-redis'
+assert_not_contains 'empty-value refusal never echoes other secrets' "$out" 'synthetic-mongo'
+
+# A nonempty legacy value recovered from the seeded admin is preserved
+# verbatim with explicit confirmation (documented recovery behavior).
+make_sandbox legacy
+FAKE_LEGACY='LegacyRecover3d!Value'
+printf 'OPENSEARCH_PASSWORD=%s\nREDIS_PASSWORD=synthetic-redis\n' "$FAKE_LEGACY" > "$WORKDIR/legacy/.env"
+out="$(run_script "$WORKDIR/legacy" --confirm-opensearch-rotation)"
+actual="$(grep '^OPENSEARCH_PASSWORD=' "$WORKDIR/legacy/.env" | cut -d= -f2-)"
+[ "$actual" = "$FAKE_LEGACY" ] && { PASS=$((PASS + 1)); echo '  PASS: recovered legacy value preserved with confirmation'; } || { FAIL=$((FAIL + 1)); echo '  FAIL: recovered legacy value altered'; }
+assert_not_contains 'legacy confirmation output never emits fake value' "$out" "$FAKE_LEGACY"
+
+# --rotate fails closed before any .env edit and prints runbook procedure.
 make_sandbox rotate
 printf 'OPENSEARCH_PASSWORD=%s\nREDIS_PASSWORD=synthetic-redis\n' "$FAKE_COMPLIANT" > "$WORKDIR/rotate/.env"
 before="$(shasum -a 256 "$WORKDIR/rotate/.env" | cut -d' ' -f1)"

@@ -12,13 +12,14 @@
 #
 # Usage:
 #   ./scripts/generate-secrets.sh          # create .env if missing
-#   ./scripts/generate-secrets.sh --rotate # regenerate other secrets; see OpenSearch warning
-#   ./scripts/generate-secrets.sh --confirm-opensearch-rotation # opt in to changing OpenSearch password
+#   ./scripts/generate-secrets.sh --rotate # prints live-rotation runbook; makes no changes
+#   ./scripts/generate-secrets.sh --confirm-opensearch-rotation # accept recovered nonempty legacy value
 #   ./scripts/generate-secrets.sh --print  # just print the current values (sensitive)
 #
-# Idempotent: running without --rotate preserves existing values. OpenSearch's
-# initial admin password only seeds an empty data volume; changing .env alone
-# does not rotate the live password.
+# Idempotent: plain runs preserve existing values. --rotate only prints the
+# OpenSearch live-rotation runbook and exits before changing .env; it does not
+# regenerate any secrets. OpenSearch's initial admin password only seeds an
+# empty data volume, so changing .env alone does not rotate the live password.
 
 set -euo pipefail
 
@@ -177,15 +178,15 @@ RUNBOOK
 # Resolve the OPENSEARCH_PASSWORD value for this run.
 #
 # Precondition (enforced in main before any .env write): the .env value is
-# either compliant or an explicit --confirm-opensearch-rotation opt-in was
-# given, or there is no .env yet (first init).
+# nonempty and either compliant or accepted via --confirm-opensearch-rotation,
+# or there is no .env yet (first init).
 resolve_opensearch_password() {
   local current
   current="$(read_value OPENSEARCH_PASSWORD)"
   if [ "$CONFIRM_OS_ROTATION" -eq 1 ]; then
-    # This explicit override is for repairing an invalid/empty .env value only.
-    # The caller must already have recovered the correct live credential using
-    # the documented drift procedure; never invent a replacement here.
+    # This explicit override preserves a recovered NONEMPTY legacy value as
+    # supplied. It never invents a replacement; empty values are already
+    # refused in the preflight above.
     echo "$current"
     return
   fi
@@ -197,6 +198,10 @@ resolve_opensearch_password() {
   # Existing compliant value on a plain run: preserve unchanged.
   echo "$current"
 }
+
+# Empty existing OpenSearch values never reach the write loop: the preflight
+# refuses them even with --confirm-opensearch-rotation, so no write path can
+# persist an empty credential or rewrite other keys around an unusable admin.
 
 rotate_if_requested() {
   local key="$1"
@@ -236,19 +241,32 @@ if [ -f "$ENV_FILE" ]; then
   if [ "$ROTATE" -eq 1 ]; then
     print_opensearch_drift_warning >&2
     cat >&2 <<'WARN'
---rotate will not write a replacement OPENSEARCH_PASSWORD: OpenSearch consumes
-OPENSEARCH_INITIAL_ADMIN_PASSWORD only when its data volume is empty. Follow
-the live-rotation runbook below and update .env to exactly the credential set
-through the Security API. Other secrets have NOT been rotated.
+--rotate makes no changes to .env: OpenSearch consumes
+OPENSEARCH_INITIAL_ADMIN_PASSWORD only when its data volume is empty, so
+regenerating .env values cannot rotate the live admin. Follow the
+live-rotation runbook below and update .env to exactly the credential set
+through the Security API. No other secrets were rotated either.
 WARN
     print_opensearch_rotation_runbook >&2
     exit 1
   fi
-  if { [ -z "$CURRENT_OS_PASSWORD" ] || ! is_opensearch_password_compliant "$CURRENT_OS_PASSWORD"; } \
+  if [ -z "$CURRENT_OS_PASSWORD" ]; then
+    print_opensearch_drift_warning >&2
+    cat >&2 <<'WARN'
+Existing .env has an EMPTY OPENSEARCH_PASSWORD. There is no nonempty legacy
+value to preserve, so --confirm-opensearch-rotation would leave OpenSearch
+unusable (empty initial admin password fails the demo installer) while other
+credentials may be rewritten. Recover the live seeded admin first using
+README "Secrets Management → OpenSearch admin credential drift" (Option A
+resync or Option B full reset), then rerun. Refusing before modifying .env.
+WARN
+    exit 1
+  fi
+  if ! is_opensearch_password_compliant "$CURRENT_OS_PASSWORD" \
     && [ "$CONFIRM_OS_ROTATION" -ne 1 ]; then
     print_opensearch_drift_warning >&2
     cat >&2 <<'WARN'
-Existing .env has an empty or non-compliant OPENSEARCH_PASSWORD. The live
+Existing .env has a non-compliant OPENSEARCH_PASSWORD. The live
 admin password may already be seeded into the first-init-only data volume.
 Automatic regeneration risks credential drift (health probe 401; Dashboards
 503). Recover using README "Secrets Management → OpenSearch admin credential
