@@ -23,6 +23,13 @@ trap 'rm -rf -- "$repo"' EXIT
 # Neutralize machine git config so fixture cleanliness is reproducible.
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_SYSTEM=/dev/null
+# Also drop any ambient repo/index/identity redirects a runner environment
+# might carry: with `git -C` fixtures, a stray GIT_INDEX_FILE or GIT_DIR
+# makes status read a different index than the one the fixture built —
+# exit 0, no stderr, indistinguishable from a lost unmerged path.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+      GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_CONFIG_COUNT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
 mkdir -p "$repo/cli"
 cp "$wrapper" "$repo/cli/oelite-gitlab.sh"
@@ -233,7 +240,10 @@ git -C "$wt2" -c user.name=F -c user.email=f@e.invalid merge side-a || true   # 
 print staged > "$wt2/staged.txt"
 git -C "$wt2" add staged.txt
 print untracked > "$wt2/untracked.txt"
-if git -C "$wt2" status --porcelain=v1 | grep -q '^UU '; then
+# Plumbing read (ls-files -u) enumerates index stages directly: no refresh,
+# no index rewrite, no porcelain text to misparse. Same detector class as
+# the post-cleanup assertion below.
+if [[ -n "$(git -C "$wt2" ls-files -u -- conflict.txt)" ]]; then
   pass 'fixture holds an unmerged path'
 else
   fail 'fixture lacks the unmerged path'
@@ -243,7 +253,11 @@ if [[ $RC -ne 0 ]]; then pass 'dirty targeted cleanup fails closed'; else fail '
 if [[ "$OUT" == *'[BLOCKED]'* ]]; then pass 'dirty refusal reports safe metadata only'; else fail "dirty refusal diagnostic missing: $OUT"; fi
 if [[ "$OUT" != *'--force'* ]]; then pass 'no automatic --force fallback offered'; else fail 'force fallback offered'; fi
 [[ -d "$crepo/.worktrees/daniel-1922" ]] && pass 'dirty worktree survives' || fail 'dirty worktree was deleted'
-if git -C "$wt2" status --porcelain=v1 | grep -q '^UU conflict.txt'; then
+# The invariant is the unmerged index state surviving the refused cleanup:
+# stages 1/2/3 for conflict.txt (plumbing read — no refresh, no index
+# rewrite, no pipe) AND the conflicted working-tree content intact.
+if [[ -n "$(git -C "$wt2" ls-files -u -- conflict.txt)" ]] &&
+   grep -q '^<<<<<<<' "$wt2/conflict.txt"; then
   pass 'unmerged path content preserved byte-for-byte'
 else
   fail 'unmerged path lost'

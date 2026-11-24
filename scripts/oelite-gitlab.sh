@@ -1698,7 +1698,14 @@ cmd_worktree_list() {
 remove_clean_worktree() {
   local root="$1" wt_path="$2" changes
   [[ -n "$root" && -d "$wt_path" && "${wt_path:A}" == "$wt_path" ]] || return 1
-  changes=$(git -C "$wt_path" status --porcelain=v1 --untracked-files=all --ignored) || return 1
+  # Read-only dirtiness probe. GIT_OPTIONAL_LOCKS=0 stops `git status` from
+  # taking the index lock to refresh cached stat info: a fail-closed
+  # inspection must not mutate the worktree it judges. An index rewrite in
+  # this probe is the only candidate writer in the window of the
+  # pipeline-19408 flake (job 163889), where an unmerged index lost its
+  # conflict stages between two status probes; eliminating the write closes
+  # that class. See tests/regression/test_issue162_approve_cleanup.zsh.
+  changes=$(GIT_OPTIONAL_LOCKS=0 git -C "$wt_path" status --porcelain=v1 --untracked-files=all --ignored) || return 1
   # Wrapper-generated, ignored metadata is expected in real agent worktrees.
   changes=$(printf '%s\n' "$changes" | sed '/^!! \.oe-scope$/d; /^!! \.git-worktree-owner$/d') || return 1
   [[ -z "$changes" ]] || {
