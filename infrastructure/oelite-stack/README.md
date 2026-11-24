@@ -1,6 +1,6 @@
 # OElite Shared Local Infrastructure Stack
 
-One-time machine setup. A **singleton** Docker Compose stack providing MongoDB (sharded replica set), Redis, ClickHouse, Kafka, RabbitMQ, MinIO, and OpenSearch, shared across **all** OElite repos and worktrees on this machine.
+One-time machine setup. A **singleton** Docker Compose stack providing MongoDB (sharded replica set), Redis, ClickHouse, Kafka, RabbitMQ, MinIO, OpenSearch, and Mailpit, shared across **all** OElite repos and worktrees on this machine.
 
 Per-project isolation is achieved via **namespaces** (databases, buckets, vhosts), **not** separate container instances.
 
@@ -188,11 +188,11 @@ credential-rotation procedure; this check never deletes volumes or access data.
 
 ## Debug / Monitoring UIs
 
-The shared stack includes web-based UIs for inspecting and monitoring all services. UIs start
-**by default** (via `--profile ui`). Disable them on resource-constrained machines:
+The stack wrapper enables `--profile ui` **by default**. Use `--no-ui` to omit the
+four additional UI containers, reducing the sum of memory limits by 1.75 GiB.
+The built-in RabbitMQ, MinIO, and Mailpit UIs remain available.
 
 ```bash
-# Start without UI containers (saves ~1 GB RAM)
 ./oelite-stack.sh up --no-ui
 ```
 
@@ -342,7 +342,7 @@ key to `.env.example` (committed) with an empty value.
 │  │  topic prefix per proj  │    └──────────────────────┘    │
 │  └─────────────────────────┘                                 │
 │  ┌─────────────────────────┐    ┌──────────────────────────────┐    ┌─────────────────────┐    │
-│  │ MinIO (S3)              │    │ RabbitMQ 4.3               │    │ OpenSearch 2.x        │    │
+│  │ MinIO (S3)              │    │ RabbitMQ 4.3               │    │ OpenSearch 3.7        │    │
 │  │  API: 9000, Console:9001│    │  AMQP: 5672                │    │  API: 9200           │    │
 │  │  bucket per project     │    │  Mgmt UI: 15672            │    └─────────────────────┘    │
 │  └─────────────────────────┘    │  vhost per project        │                        │
@@ -351,26 +351,33 @@ key to `.env.example` (committed) with an empty value.
 
 ## Resource Budget
 
-| Service | Memory | CPU |
-|---|---|---|
-| mongo-configsvr×3 | 512 MB each | 0.5 each |
-| mongo-shard-1 (primary) | 512 MB | 1.0 |
-| mongo-shard-1 (secondary/arb) | 512 MB | 0.5 |
-| mongo-mongos | 512 MB | 0.5 |
-| redis | 512 MB | 0.5 |
-| clickhouse | 4096 MB | 1.5 |
-| kafka | 1024 MB | 1.0 |
-| rabbitmq | 512 MB | 0.5 |
-| minio | 512 MB | 0.5 |
-| opensearch | 1024 MB | 1.0 |
-| **UI Services** | | |
-| redisinsight | 256 MB | 0.25 |
-| kafka-ui | 512 MB | 0.25 |
-| mongostudio | 512 MB | 0.25 |
-| opensearch-dashboards | 512 MB | 0.25 |
-| mailpit | 128 MB | 0.1 |
-| **Total (all)** | **~10.9 GB** | **~8.9 cores** |
-| **Total (--no-ui)** | **~9.1 GB** | **~7.6 cores** |
+These totals sum the default `mem_limit` values in [Docker Compose](docker-compose.shared.yml)
+for long-running services. They are container limits, not measured usage or host RAM requirements.
+Compose does not set per-service CPU limits.
+
+| Service | Memory limit |
+|---|---|
+| mongo-configsvr×3 | 512 MiB each |
+| mongo-shard-1 (primary) | 2 GiB |
+| mongo-shard-1 (secondary/arb) | 1,536 MiB |
+| mongo-mongos | 512 MiB |
+| redis | 512 MiB |
+| clickhouse | 4 GiB by default (`CLICKHOUSE_MEM_LIMIT`) |
+| kafka | 1,024 MiB |
+| rabbitmq | 512 MiB |
+| minio | 512 MiB |
+| opensearch | 1,024 MiB |
+| mailpit | 128 MiB |
+| **UI services** (`--profile ui`, skipped by `--no-ui`) | |
+| redisinsight | 256 MiB |
+| kafka-ui | 512 MiB |
+| mongostudio | 512 MiB |
+| opensearch-dashboards | 512 MiB |
+| **Total (default, with UIs)** | **~14.9 GiB** |
+| **Total (`--no-ui`)** | **~13.1 GiB** |
+
+Totals verified by rendering the compose file (`docker compose config --format json`):
+core profile 13,440 MiB, `--profile ui` 15,232 MiB (`init` one-shot containers carry no memory limit).
 
 > **ClickHouse sizing** (issues/28): ClickHouse runs with a 4 GiB container limit,
 > a 3 GiB `max_server_memory_usage` cap, explicitly bounded caches, and jemalloc decay
@@ -410,7 +417,7 @@ key to `.env.example` (committed) with an empty value.
 > § "ClickHouse Memory Minimum — HARD RULE". Standard hardening tracked by
 > oelite/coding-standards#145 / #146.
 
-Tested on: 23 GB RAM, 8+ core machines. On 8 GB machines: use `--no-ui` flag to skip debug UIs.
+Tested on: 23 GB RAM, 8+ core machines. Use `--no-ui` on memory-constrained machines to omit the additional UI containers.
 
 ## Commands
 
