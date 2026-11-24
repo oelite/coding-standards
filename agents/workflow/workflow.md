@@ -88,7 +88,7 @@ Every completed task MUST include the sections below. **Reviewers MUST reject an
 
 ### Cleanup Evidence
 - **Worktree cleanup performed**: YES / NO (mandatory if MR was merged/closed)
-- If YES, show the actual `worktree-cleanup` command output: branch deleted, worktree removed/pruned
+- If YES, show the actual `worktree-cleanup` command output: worktree removed/pruned and whether the local branch was retained
 - If NO, state why (e.g., worktree not yet merged, `--force` was used, or cleanup deferred with approval)
 - **Reviewers MUST reject** any handoff that claims worktree cleanup without evidence or shows a stale worktree whose linked MR is already merged/closed.
 
@@ -312,7 +312,7 @@ scripts/oelite-gitlab.sh worktree-create daniel feature/US-001-auth
 | `worktree-create <agent> <branch> [base]` | Create worktree with agent identity |
 | `worktree-sync` | Safe sync — refreshes origin/develop; fast-forwards local develop only when unchecked-out and non-divergent (never checks out develop) |
 | `worktree-list` | List active worktrees |
-| `worktree-cleanup <agent> [--delete-branch]` | **HARD GATE** — verify linked MR, prune orphans, remove merged/closed worktree, optionally delete local branch |
+| `worktree-cleanup <agent-or-worktree-id>` | **HYGIENE GATE** — remove eligible clean checkouts, prune orphan metadata, retain branches; see §1.8 for SHA-bound local deletion |
 | `worktree-cleanup --all` | Sweep all worktrees in the current repo; remove those whose linked MR is merged/closed (Emma periodic sweep) |
 | `worktree-check-stale [--agent A] [--cleanup]` | Report worktrees whose linked MR is merged/closed or prunable orphan; `--cleanup` to prune |
 | `mr-create <project> <agent> <src> <tgt> <title> [desc]` | Create MR |
@@ -352,7 +352,7 @@ scripts/oelite-gitlab.sh mr-create <project> <agent> <branch> develop "<title>"
 # Wait for feedback; fix → push → re-review
 
 # ── Phase 5: After MR Approved + CI Green ──
-scripts/oelite-gitlab.sh worktree-cleanup <agent> --delete-branch
+scripts/oelite-gitlab.sh worktree-cleanup <worktree-id>
 scripts/oelite-gitlab.sh worktree-sync
 ```
 
@@ -362,7 +362,7 @@ scripts/oelite-gitlab.sh worktree-sync
 3. **Create MR** targeting `develop`
 4. **No Local Merges** — all code enters `develop` through reviewed MRs
 5. **Sync After Merge** before next task
-6. **Worktree Cleanup (same session)** — after `mr-status` confirms `merged` (or `closed`), run `worktree-cleanup <agent> --delete-branch` in the same session. The `worktree-create` preflight now hard-blocks on stale merged/closed worktrees, so skipping cleanup will block the next task.
+6. **Worktree Cleanup (same session)** — after `mr-status` confirms `merged` (or `closed`), run `worktree-cleanup <worktree-id>` in the same session. The `worktree-create` preflight now hard-blocks on stale merged/closed worktrees, so skipping cleanup will block the next task.
 
 ### GitLab Project Paths
 

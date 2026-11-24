@@ -492,7 +492,7 @@ curl -f http://localhost:<port>/health
 
 ### Post-Approval Actions (Reviewer or Emma)
 - [ ] **Merge verified**: `mr-status <project> <mr-iid>` confirms `merged` state
-- [ ] **Worktree cleaned up**: `worktree-cleanup <agent> --delete-branch` ran successfully in the same session as merge verification (per `GIT-WORKFLOW-STANDARDS.md` §1.8 — hard gate). Verify with `worktree-list` showing no entries for the implementing agent.
+- [ ] **Worktree cleaned up**: `worktree-cleanup <worktree-id>` (optionally `--delete-branch --mr <iid> --expect-sha <reviewed-sha>`) ran successfully in the same session as merge verification (per `GIT-WORKFLOW-STANDARDS.md` §1.8 — hygiene gate). Verify with `worktree-list` showing no entries for the implementing agent.
 - [ ] **Issue labeled `Done`** (after Isabella business validation)
 - [ ] **Issue closed in GitLab**: `issue-status <project> <issue-iid> emma closed` — in same session as merge verification
 

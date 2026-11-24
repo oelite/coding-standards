@@ -188,6 +188,12 @@ The OElite standards are automatically applied via `AGENTS.md` at the project ro
 | Nov 2025 | Application Lifecycle standard |
 | Nov 2025 | Functional Requirements-Driven Development formalized |
 
+## Reviewed Merge and Local Cleanup
+
+`mr-merge <project> <iid> [agent] --expect-sha <reviewed-sha>` sends one preservation-only merge PUT with the caller-reviewed full SHA. It does not retry, auto-merge, delete branches, or remove worktrees. The CLI rejects `--delete-source-branch` before any MR API call; ordinary startup can make `/user` validation requests on a cold or incomplete PAT cache.
+
+From another checkout, use `worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <reviewed-sha>` to remove a clean checkout and its local branch. The wrapper rechecks the named same-project MR for a merge at that SHA, verifies the local tip, and checks the complete PAT-visible project open-MR listing for source and target dependencies. An incomplete listing blocks deletion; this check is neither cross-project nor atomic. Closed or missing MRs are not merge evidence. Plain cleanup and `--all` retain branches. No cleanup mode force-removes a dirty checkout or deletes a remote branch. See [workflow standards §1.8](5_git_workflow_standards/GIT-WORKFLOW-STANDARDS.md#18-worktree-cleanup-enforcement).
+
 ## Test-Only Egress Deny Harness (issue #222 — BR-14-008 outage parity)
 
 Non-mocked CAPTCHA/Turnstile outage E2E harness. `scripts/egress-deny.sh` blocks

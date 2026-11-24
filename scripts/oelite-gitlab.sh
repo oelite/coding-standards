@@ -191,7 +191,7 @@ api_call() {
 
   local -a curl_args
   curl_args=(
-    -s -w "%{http_code}"
+    -q -s -w "%{http_code}"
     -D "$headerfile"
     -o "$tmpfile"
     --header "PRIVATE-TOKEN: $pat"
@@ -204,7 +204,15 @@ api_call() {
     curl_args+=(--data-binary @- --header "Content-Length: ${#data}")
   fi
 
-  _API_STATUS=$(printf '%s' "$data" | curl "${curl_args[@]}")
+  local transport_rc=0
+  _API_STATUS=$(printf '%s' "$data" | curl "${curl_args[@]}") || transport_rc=$?
+  if (( transport_rc != 0 )); then
+    # A transfer can fail after receiving HTTP 200. Discard its evidence.
+    _API_STATUS=000
+    _API_RESPONSE=""
+    rm -f "$tmpfile" "$headerfile"
+    return "$transport_rc"
+  fi
   _API_RESPONSE=$(<"$tmpfile")
   _API_HEADERS=$(<"$headerfile")
   rm -f "$tmpfile" "$headerfile"
@@ -1000,7 +1008,7 @@ cmd_worktree_create() {
             echo "       $preflight_wt_path (branch: $preflight_wt_branch, MR=$wt_state)" >&2
             echo "       Per GIT-WORKFLOW-STANDARDS.md §1.8 (hard gate)." >&2
             echo "" >&2
-            echo "       Run:  oelite-gitlab.sh worktree-cleanup $agent --delete-branch" >&2
+            echo "       Run:  oelite-gitlab.sh worktree-cleanup $agent" >&2
             echo "       Or:   oelite-gitlab.sh worktree-cleanup --all" >&2
             echo "" >&2
             echo "       To proceed anyway (spike/parallel work), re-run with --force," >&2
@@ -1012,7 +1020,7 @@ cmd_worktree_create() {
             echo "       $preflight_wt_path (branch: $preflight_wt_branch, MR=$wt_state)" >&2
             echo "       Per GIT-WORKFLOW-STANDARDS.md §1.8, clean up after each task." >&2
             echo "" >&2
-            echo "       Run:  oelite-gitlab.sh worktree-cleanup $agent --delete-branch" >&2
+            echo "       Run:  oelite-gitlab.sh worktree-cleanup $agent" >&2
             ;;
         esac
       }
@@ -1082,7 +1090,7 @@ cmd_worktree_create() {
     echo "       This is typically caused by a failed or interrupted worktree-create." >&2
     echo "" >&2
     echo "       To clean up and proceed, run:" >&2
-    echo "         oelite-gitlab.sh worktree-cleanup $agent --delete-branch" >&2
+    echo "         oelite-gitlab.sh worktree-cleanup $agent" >&2
     echo "" >&2
     echo "       Or remove manually:" >&2
     while IFS= read -r line; do
@@ -1322,17 +1330,27 @@ cmd_worktree_list() {
   fi
 }
 
+remove_clean_worktree() {
+  local root="$1" wt_path="$2" changes
+  [[ -n "$root" && -d "$wt_path" && "${wt_path:A}" == "$wt_path" ]] || return 1
+  changes=$(git -C "$wt_path" status --porcelain=v1 --untracked-files=all --ignored) || return 1
+  # Wrapper-generated, ignored metadata is expected in real agent worktrees.
+  changes=$(printf '%s\n' "$changes" | sed '/^!! \.oe-scope$/d; /^!! \.git-worktree-owner$/d') || return 1
+  [[ -z "$changes" ]] || {
+    echo "[BLOCKED] Worktree has local changes or ignored files: $wt_path" >&2
+    return 1
+  }
+  git -C "$root" worktree remove -- "$wt_path"
+}
+
 cmd_worktree_remove() {
   local wt_id="$1"
   shift
 
-  local delete_branch=false
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --delete-branch) delete_branch=true; shift ;;
-      *)               echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
-    esac
-  done
+  if [[ $# -ne 0 ]]; then
+    echo '[ERROR] worktree-remove only removes the checkout; use worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <sha>.' >&2
+    return 1
+  fi
 
   local parsed
   parsed=$(parse_worktree_id "$wt_id")
@@ -1344,19 +1362,8 @@ cmd_worktree_remove() {
 
   local wt_path
   wt_path=$(worktree_path "$agent" "$issue")
-  local branch
-  branch=$(git -C "$wt_path" branch --show-current)
-
   echo "Removing worktree for $wt_id..."
-  git worktree remove "$wt_path"
-
-  if $delete_branch && [[ -n "$branch" ]]; then
-    if git branch -D "$branch" 2>/dev/null; then
-      echo "  Deleted branch: $branch"
-    else
-      echo "  [WARN] Could not delete branch: $branch" >&2
-    fi
-  fi
+  remove_clean_worktree "$(main_repo_root)" "$wt_path" || return 1
 
   echo "[OK] Worktree removed for $wt_id"
 }
@@ -1398,7 +1405,7 @@ main_repo_root() {
 get_mr_state_for_branch() {
   local project_path="$1"
   local source_branch="$2"
-  local _api_response _api_count
+  local _api_response _api_count state encoded_branch
 
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
@@ -1406,19 +1413,24 @@ get_mr_state_for_branch() {
   local pat
   pat=$(get_pat emma)
 
+  encoded_branch=$(url_encode_query "$source_branch") || return 1
   for state in opened merged closed; do
-    api_get "/projects/$encoded_path/merge_requests?state=${state}&source_branch=${source_branch}&per_page=10" "$pat" 2>/dev/null
+    api_get "/projects/$encoded_path/merge_requests?scope=all&state=${state}&source_branch=${encoded_branch}&per_page=10" "$pat" 2>/dev/null || return 1
     _api_response="$_API_RESPONSE"
     if [[ "$_API_STATUS" == "200" ]]; then
       _api_count=$(printf '%s' "$_api_response" | python3 -c '
 import sys, json
 try:
-  d = json.loads(sys.stdin.read() or "[]")
-  print(len(d) if isinstance(d, list) else 0)
-except Exception:
-  print(0)
-' 2>/dev/null) || _api_count=0
-      : "${_api_count:=0}"
+  data = json.loads(sys.stdin.read())
+except (ValueError, TypeError):
+  sys.exit(2)
+if not isinstance(data, list):
+  sys.exit(2)
+print(len(data))
+' 2>/dev/null) || {
+        echo "[ERROR] GitLab dependency response was malformed for project=$project_path branch=$source_branch state=$state" >&2
+        return 1
+      }
       if [[ "$_api_count" -gt 0 ]]; then
         echo "$state"
         return 0
@@ -1436,409 +1448,276 @@ except Exception:
   return 0
 }
 
-# INFRA-288: guard helper for any code path that would delete a REMOTE
-# branch. Queries the GitLab API and fails (exit 1) if an OPEN merge
-# request references the branch as its source — preventing the
-# merge-gate-integrity defect where remote source branches vanish while
-# downstream MRs are still open (stacked-MR scenario).
-# NOTE (Grace review, MR !91 warning #3): this guard currently has NO call
-# sites — there are genuinely no remote-branch-deletion paths in the wrapper
-# today (verified by Grace). It is DEFENSIVE for future paths: any code that
-# adds a remote deletion (`git push origin --delete <branch>`, `git push
-# origin :<refspec>`, or a GitLab API branch-delete call) MUST invoke this
-# helper first and abort on its failure. Fails CLOSED on API errors.
-# Usage: assert_no_open_mr_references_branch <project-path> <branch>
+# Scan every page of the project's PAT-visible open MR inventory. Require
+# explicit, consistent offset metadata; never follow URLs from headers.
 assert_no_open_mr_references_branch() {
-  local project_path="$1"
-  local branch="$2"
+  local endpoint="$1" project_id="$2" branch="$3" pat="$4"
+  local page=1 total='' pages='' reported_total reported_pages count next ids seen=' '
+  local header iid link_value
+  for (( page=1; page<=100; page++ )); do
+    api_get "$endpoint?state=opened&scope=all&order_by=created_at&sort=asc&per_page=100&page=$page" "$pat" || return 1
+    [[ "$_API_STATUS" == 200 ]] || return 1
+    for header in x-page x-per-page x-total x-total-pages x-next-page; do
+      [[ $(api_header_count "$header") == 1 ]] || return 1
+    done
+    [[ $(api_header x-page) == "$page" && $(api_header x-per-page) == 100 ]] || return 1
+    reported_total=$(api_header x-total)
+    reported_pages=$(api_header x-total-pages)
+    next=$(api_header x-next-page)
+    [[ "$reported_total" =~ '^(0|[1-9][0-9]{0,4})$' && "$reported_pages" =~ '^(0|[1-9][0-9]{0,2})$' ]] || return 1
+    if (( page == 1 )); then
+      total=$reported_total pages=$reported_pages
+      (( pages == (total + 99) / 100 || (total == 0 && pages == 1) )) || return 1
+      (( pages <= 100 )) || return 1
+    fi
+    [[ "$reported_total" == "$total" && "$reported_pages" == "$pages" ]] || return 1
+    count=$(( total - (page - 1) * 100 ))
+    (( count <= 100 )) || count=100
+    ids=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
 
-  [[ -z "$project_path" || -z "$branch" ]] && {
-    echo "[ERROR] assert_no_open_mr_references_branch requires <project-path> <branch>" >&2
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError()
+    return obj
+
+project, count, branch = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+try:
+    rows = json.load(sys.stdin, object_pairs_hook=unique)
+    if type(rows) is not list or len(rows) != count:
+        sys.exit(1)
+    for mr in rows:
+        if type(mr) is not dict or mr.get("state") != "opened":
+            sys.exit(1)
+        iid, source, target = (mr.get(k) for k in ("iid", "source_project_id", "target_project_id"))
+        src, dst = mr.get("source_branch"), mr.get("target_branch")
+        if not all(type(n) is int and n > 0 for n in (iid, source, target)) or target != project:
+            sys.exit(1)
+        if not all(isinstance(s, str) and s and not any(ord(c) <= 32 or ord(c) == 127 for c in s) for s in (src, dst)):
+            sys.exit(1)
+        if dst == branch or (source == project and src == branch):
+            print("[BLOCKED] Open MR !{} references the branch".format(iid), file=sys.stderr)
+            sys.exit(1)
+        print(iid)
+except (ValueError, RecursionError):
+    sys.exit(1)
+' "$project_id" "$count" "$branch") || return 1
+    for iid in ${(f)ids}; do
+      [[ "$seen" != *" $iid "* ]] || return 1
+      seen+="$iid "
+    done
+    [[ $(api_header_count link) -le 1 ]] || return 1
+    if [[ $(api_header_count link) == 1 ]]; then
+      link_value=$(api_header link)
+      [[ $(printf '%s' "$link_value" | mr_update_link_rel next) == "$next" ]] || return 1
+      [[ $(printf '%s' "$link_value" | mr_update_link_rel last) == "$pages" ]] || return 1
+    fi
+    if (( page >= pages )); then
+      [[ -z "$next" ]] || return 1
+      return 0
+    fi
+    [[ "$next" == "$((page + 1))" ]] || return 1
+  done
+  return 1
+}
+
+cleanup_reviewed_local_branch() {
+  local root="$1" wt_id="$2" iid="$3" sha="$4"
+  local wt_path="$root/.worktrees/$wt_id" origin project branch ref pat endpoint project_id confirmed_sha worktrees
+  origin=$(git -C "$root" remote get-url origin) || return 1
+  case "$origin" in
+    "$OELITE_GITLAB_HOST/"*) project=${origin#"$OELITE_GITLAB_HOST/"} ;;
+    git@${OELITE_GITLAB_HOST#https://}:*) project=${origin#*:} ;;
+    ssh://git@${OELITE_GITLAB_HOST#https://}/*) project=${origin#ssh://git@${OELITE_GITLAB_HOST#https://}/} ;;
+    *) echo '[BLOCKED] Cannot bind origin to the configured GitLab host.' >&2; return 1 ;;
+  esac
+  project=${project%.git}
+  [[ "$project" =~ '^oelite(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$' ]] || return 1
+  [[ -d "$wt_path" && "${wt_path:A}" == "$wt_path" && "$wt_path" != "$(git rev-parse --show-toplevel)" ]] || {
+    echo '[BLOCKED] Select an existing worktree and run from another checkout.' >&2
     return 1
   }
-
-  local mr_state
-  if ! mr_state=$(get_mr_state_for_branch "$project_path" "$branch"); then
-    # Fail closed: if the API query failed (GitLab unreachable / non-200),
-    # refuse the deletion rather than assuming "no MR".
-    echo "[BLOCKED] Refusing remote branch deletion: cannot verify MR state for '$branch' in $project_path — GitLab API query failed (INFRA-288 fail-closed posture)." >&2
+  worktrees=$(git -C "$root" worktree list --porcelain) || return 1
+  grep -Fxq "worktree $wt_path" <<< "$worktrees" || return 1
+  ref=$(git -C "$wt_path" symbolic-ref --quiet HEAD) || return 1
+  [[ "$ref" == refs/heads/* && "$(git -C "$root" show-ref --hash --verify "$ref")" == "$sha" ]] || {
+    echo '[BLOCKED] Local branch must point to the reviewed SHA.' >&2
+    return 1
+  }
+  branch=${ref#refs/heads/}
+  case "$branch" in main|master|develop|uat) return 1 ;; esac
+  pat=$(get_pat emma) || return 1
+  endpoint="/projects/$(url_encode_path "$project")/merge_requests"
+  if ! api_get "$endpoint/$iid" "$pat" || [[ "$_API_STATUS" != 200 ]] ||
+      ! confirmed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || [[ "$confirmed_sha" != "$sha" ]] ||
+      ! project_id=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+mr = json.load(sys.stdin)
+iid, branch = int(sys.argv[1]), sys.argv[2]
+project = mr.get("project_id")
+if (type(project) is not int or project <= 0 or type(mr.get("iid")) is not int or mr["iid"] != iid
+    or mr.get("state") != "merged" or mr.get("source_branch") != branch
+    or any(type(mr.get(k)) is not int or mr[k] != project for k in ("source_project_id", "target_project_id"))):
+    sys.exit(1)
+print(project)
+' "$iid" "$branch" 2>/dev/null); then
+    echo '[BLOCKED] No confirmed same-project merge for this MR, branch and reviewed SHA.' >&2
     return 1
   fi
-  if [[ "$mr_state" == "opened" ]]; then
-    echo "[BLOCKED] Refusing remote branch deletion: '$branch' has an OPEN merge request in $project_path (INFRA-288 merge-gate integrity)." >&2
+  assert_no_open_mr_references_branch "$endpoint" "$project_id" "$branch" "$pat" || {
+    echo '[BLOCKED] Open MR dependency or incomplete project inventory.' >&2
+    return 1
+  }
+  [[ "$(git -C "$wt_path" symbolic-ref --quiet HEAD)" == "$ref" &&
+     "$(git -C "$root" show-ref --hash --verify "$ref")" == "$sha" ]] || return 1
+  remove_clean_worktree "$root" "$wt_path" || return 1
+  worktrees=$(git -C "$root" worktree list --porcelain) || return 1
+  if grep -Fxq "branch $ref" <<< "$worktrees" || ! git -C "$root" update-ref --no-deref -d "$ref" "$sha"; then
+    echo '[BLOCKED] Worktree removed; local branch retained (checked out or tip changed).' >&2
     return 1
   fi
-  return 0
-}
-
-# ISSUE #463 (oelite/helios/kortex): find an OPEN MR whose source branch is
-# the given branch, and return its IID (empty if none). Used by the
-# stacked-MR gate in cleanup_local_worktree_for_branch so that merging MR-1
-# in a stacked lane never removes the shared local worktree/branch that
-# MR-2 still depends on (the daniel-459 incident during !433).
-# Prints the IID on success (may be empty); returns 1 only on invalid args.
-find_open_mr_for_branch() {
-  local project_path="$1"
-  local source_branch="$2"
-
-  [[ -z "$project_path" || -z "$source_branch" ]] && return 1
-
-  local encoded_path
-  encoded_path=$(url_encode_path "$project_path")
-
-  local pat
-  pat=$(get_pat "emma")
-
-  api_get "/projects/$encoded_path/merge_requests?state=opened&source_branch=$source_branch&per_page=1" "$pat" 2>/dev/null
-
-  if [[ "$_API_STATUS" != "200" ]]; then
-    # Fail-closed posture (INFRA-288): if we cannot verify, print nothing and
-    # let the caller decide. cleanup_local_worktree_for_branch treats an
-    # empty result as "no open MR found" — but the caller wraps this in
-    # `|| open_mr_iid=""` so an API error is indistinguishable from "none".
-    # For safety, the caller passes OELITE_CLEANUP_API_OK to signal whether
-    # the API call succeeded; when not OK, cleanup skips (fail-closed).
-    return 0
-  fi
-
-  printf '%s' "$_API_RESPONSE" | python3 -c '
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    print(data[0]["iid"] if isinstance(data, list) and data else "")
-except Exception:
-    print("")
-'
-  return 0
-}
-
-cleanup_local_worktree_for_branch() {
-  local root="$1" branch="$2" delete_source_branch="$3"
-  [[ -z "$branch" ]] && return 0
-  # ISSUE #463 (oelite/helios/kortex): default to true when the caller does not
-  # pass the flag (legacy call sites).
-  [[ -z "$delete_source_branch" ]] && delete_source_branch=true
-
-  # INFRA-288 DEFENSIVE GUARD:
-  # This function ONLY performs LOCAL cleanup (worktree remove, branch -D).
-  # It NEVER issues `git push origin --delete <branch>` or equivalent.
-  # If any future code path attempts remote branch deletion, it MUST first
-  # call assert_no_open_mr_references_branch <project> <branch> to verify
-  # no open MRs depend on that branch. That helper queries the GitLab API
-  # and fails if an open MR references the branch as its source.
-
-  # ── ISSUE #463: three-layer local-cleanup gate ──────────────────────────
-  # INCIDENT 1 (daniel-459, during !433): `mr-merge ... --keep-source-branch`
-  # preserved the REMOTE branch but local cleanup still removed
-  # .worktrees/daniel-459 + local feature/rules-phase1, breaking Daniel's
-  # continued Wave-2 MR-2 work.
-  # INCIDENT 2 (ethan-465, during !442): the merged MR's worktree was
-  # auto-removed despite shepherd intent to preserve it (source branch was
-  # already gone remotely — no signal from --keep-source-branch).
-  #
-  # Layer 1 — explicit intent: --keep-source-branch signals preservation.
-  # Layer 2 — explicit intent without remote preservation: --preserve-worktree.
-  # Layer 3 — smart gate: another OPEN MR in the same project uses the same
-  #           source branch (stacked-MR lane) → skip, with a clear log line.
-
-  if [[ "$delete_source_branch" == false ]]; then
-    # Layer 1: caller passed --keep-source-branch to mr-merge
-    echo "[SKIP] local worktree preserved (--keep-source-branch; branch intentionally kept for continued work) — $branch"
-    return 0
-  fi
-
-  if [[ "${OELITE_PRESERVE_WORKTREE:-false}" == true ]]; then
-    # Layer 2: caller passed --preserve-worktree (mr-merge sets this env var)
-    echo "[SKIP] local worktree preserved (--preserve-worktree; local continued work wanted even without remote branch) — $branch"
-    return 0
-  fi
-
-  # Layer 3: stacked-MR smart gate. get_gitlab_project_path is resolved by the
-  # caller; when a project path is available we check whether ANOTHER open MR
-  # uses the same source branch. Fail-closed: on API error we skip cleanup.
-  if [[ -n "${OELITE_CLEANUP_PROJECT_PATH:-}" ]]; then
-    local open_mr_iid=""
-    if ! open_mr_iid=$(find_open_mr_for_branch "$OELITE_CLEANUP_PROJECT_PATH" "$branch"); then
-      echo "[SKIP] local worktree preserved (could not verify open MRs for $branch — GitLab API failed, fail-closed)"
-      return 0
-    fi
-    if [[ -n "$open_mr_iid" ]]; then
-      echo "[SKIP] local worktree preserved (another OPEN MR !$open_mr_iid uses this branch: $branch) — stacked-MR lane"
-      return 0
-    fi
-  fi
-  # ── END ISSUE #463 gates ────────────────────────────────────────────────
-
-  local wt_path
-  # FIX #49 (audit): avoid `| head -1` under pipefail; awk prints only the
-  # first match itself so no downstream reader can be SIGPIPE'd.
-  wt_path=$(git -C "$root" worktree list --porcelain 2>/dev/null | awk -v b="$branch" '
-    BEGIN { printed = 0 }
-    /^worktree / { w=$2; br="" }
-    /^branch /   { split($0, a, "refs/heads/"); br = (a[2] != "" ? a[2] : "") }
-    /^$/         { if (br == b && !printed) { print w; printed = 1 } }
-    END          { if (br == b && !printed) print w }
-  ')
-
-  [[ -z "$wt_path" ]] && return 0
-
-  git -C "$root" worktree prune 2>/dev/null || true
-
-  local active_wt
-  active_wt=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)
-
-  if [[ "$wt_path" == "$active_wt" ]]; then
-    echo "  Skipping worktree remove — currently active: ${wt_path#$root/}"
-  elif [[ -d "$wt_path" ]]; then
-    git -C "$root" worktree remove "$wt_path" --force 2>&1 | sed 's/^/    /' || true
-    echo "  Removed worktree: ${wt_path#$root/}"
-  else
-    echo "  Worktree dir already gone: ${wt_path#$root/}"
-  fi
-
-  if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
-    if git -C "$root" branch -D "$branch" 2>/dev/null; then
-      echo "  Deleted local branch: $branch"
-    fi
-  fi
+  echo "[OK] Removed $wt_id and deleted local branch $branch at $sha. No remote branch deletion."
 }
 
 cmd_worktree_cleanup() {
-  local target_agent=""
-  local delete_branch=false
-  local sweep_all=false
-  local check_stale=false
-  local do_cleanup=false
-
+  local target_agent="" delete_branch=false mr_iid="" reviewed_sha=""
+  local sweep_all=false check_stale=false do_cleanup=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --delete-branch) delete_branch=true; shift ;;
-      --all)           sweep_all=true;   shift ;;
+      --all)           sweep_all=true; shift ;;
       --check-stale)   check_stale=true; shift ;;
-      --cleanup)       do_cleanup=true;   shift ;;
-      --agent)         target_agent="$2"; shift 2 ;;
+      --cleanup)       do_cleanup=true; shift ;;
+      --agent)         [[ $# -ge 2 ]] || { echo '[ERROR] --agent requires a value' >&2; return 1; }
+                       target_agent="$2"; shift 2 ;;
+      --mr)            [[ -z "$mr_iid" && "${2:-}" =~ '^[1-9][0-9]*$' ]] || { echo '[ERROR] --mr requires one positive MR IID' >&2; return 1; }
+                       mr_iid="$2"; shift 2 ;;
+      --sha|--expect-sha)
+                       [[ -z "$reviewed_sha" && "${2:-}" =~ '^[0-9a-fA-F]{40}$' ]] || { echo '[ERROR] --expect-sha requires one full 40-hex SHA' >&2; return 1; }
+                       reviewed_sha="${2:l}"; shift 2 ;;
       -*)
         echo "[ERROR] Unknown option: $1" >&2
-        echo "Usage: worktree-cleanup <agent> [--delete-branch]" >&2
-        echo "       worktree-cleanup --all" >&2
-        echo "       worktree-cleanup --check-stale [--agent A]" >&2
+        echo "Usage: worktree-cleanup <agent-or-worktree-id>" >&2
+        echo "       worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <sha>" >&2
+        echo "       worktree-cleanup --check-stale [--agent <agent>] [--cleanup]" >&2
         return 1 ;;
       *)
-        [[ -z "$target_agent" ]] && target_agent="$1"
-        shift ;;
+        [[ -z "$target_agent" ]] || { echo '[ERROR] Supply only one worktree selector' >&2; return 1; }
+        target_agent="$1"; shift ;;
     esac
   done
 
-  local root current_wt_path
-  root=$(main_repo_root)
+  local root current_wt_path gitlab_project parsed agent issue
+  root=$(main_repo_root) || return 1
   current_wt_path=$(git rev-parse --show-toplevel 2>/dev/null || true)
-  local gitlab_project
   gitlab_project=$(get_gitlab_project_path "$root")
 
   if $check_stale; then
-    local found_stale=false
+    local line wt_path="" branch="" prunable_reason="" found_stale=false
     echo "=== Worktree Stale Check ==="
     echo "Project: $gitlab_project"
     echo ""
-
-    while read -r line; do
+    while IFS= read -r line; do
       case "$line" in
         worktree\ *) wt_path="${line#worktree }" ;;
-        branch\ *)   branch="${line#branch refs/heads/}" ;;
+        branch\ refs/heads/*) branch="${line#branch refs/heads/}" ;;
         prunable\ *) prunable_reason="${line#prunable }" ;;
-        "")
-          if [[ -n "$wt_path" && "$wt_path" == "$root/.worktrees/"* ]]; then
-            local agent_name="${wt_path#$root/.worktrees/}"
-            local is_stale=false
-            local reason=""
-
-            if [[ -n "${prunable_reason:-}" ]]; then
-              is_stale=true
-              reason="${prunable_reason} (orphan)"
-            fi
-
-            if $is_stale; then
-              found_stale=true
-              if [[ -z "$target_agent" || "$agent_name" == "$target_agent" ]]; then
-                echo "[STALE] $agent_name | reason: $reason"
-              fi
+        '')
+          if [[ -n "$wt_path" && "$wt_path" == "$root/.worktrees/"* && -n "$prunable_reason" ]]; then
+            found_stale=true
+            if [[ -z "$target_agent" || "$wt_path" == "$root/.worktrees/$target_agent"* ]]; then
+              echo "[STALE] ${wt_path#$root/.worktrees/} | ${prunable_reason} (orphan); local branch retained"
             fi
           fi
-          wt_path=""; branch=""; prunable_reason="" ;;
+          wt_path='' branch='' prunable_reason='' ;;
       esac
-    done < <(git -C "$root" worktree list --porcelain 2>/dev/null)
-
+    done <<< "$(git -C "$root" worktree list --porcelain)"
     if ! $found_stale; then
       echo "No stale worktrees found."
     fi
     if $do_cleanup; then
       echo ""
-      echo "=== Pruning stale worktrees ==="
-      git -C "$root" worktree prune 2>&1
+      echo "=== Pruning registered orphan metadata (branches retained) ==="
+      git -C "$root" worktree prune || return 1
       echo "[OK] Prune complete."
     else
       echo ""
-      echo "To auto-prune, run:"
+      echo "To prune registered orphan metadata, run:"
       echo "  worktree-cleanup --check-stale --cleanup"
     fi
     return 0
   fi
 
-  if $sweep_all; then
-    echo "=== Sweeping all worktrees ==="
-    echo "Project: $gitlab_project"
-    echo ""
-    echo "[prune] Running git worktree prune..."
-    git -C "$root" worktree prune 2>&1
-
-    local removed_count=0
-    local skipped_count=0
-    while read -r line; do
-      case "$line" in
-        worktree\ *) wt_path="${line#worktree }" ;;
-        branch\ *)   branch="${line#branch refs/heads/}" ;;
-        prunable\ *) prunable_reason="${line#prunable }" ;;
-        "")
-          if [[ -n "$wt_path" && "$wt_path" == "$root/.worktrees/"* ]]; then
-            local agent_name="${wt_path#$root/.worktrees/}"
-
-            if [[ "$wt_path" == "$current_wt_path" ]]; then
-              echo "  [SKIP] $agent_name ($branch) — currently in use"
-              skipped_count=$((skipped_count + 1))
-              wt_path=""; branch=""; prunable_reason=""
-              continue
-            fi
-
-            if [[ -n "${prunable_reason:-}" ]]; then
-              echo "==> $agent_name (orphan: $prunable_reason) — pruning..."
-              if [[ -d "$wt_path" ]]; then
-                git -C "$root" worktree remove "$wt_path" --force 2>&1 || echo "  [WARN] Could not remove: $wt_path"
-              fi
-              if [[ -n "$branch" ]] && (git -C "$root" branch --list "$branch" | grep -q . || true); then
-                git -C "$root" branch -D "$branch" 2>/dev/null && echo "  Deleted branch: $branch"
-              fi
-              removed_count=$((removed_count + 1))
-            else
-              local mr_state
-              mr_state=$(get_mr_state_for_branch "$gitlab_project" "$branch" 2>/dev/null) || mr_state="api_error"
-              if [[ "$mr_state" == "merged" || "$mr_state" == "closed" || "$mr_state" == "not_found" ]]; then
-                echo "==> $agent_name ($branch) MR=$mr_state — removing..."
-                if [[ -d "$wt_path" ]]; then
-                  git -C "$root" worktree remove "$wt_path" --force 2>&1 || echo "  [WARN] Could not remove: $wt_path"
-                fi
-                if (git -C "$root" branch --list "$branch" | grep -q . || true); then
-                  git -C "$root" branch -D "$branch" 2>/dev/null && echo "  Deleted branch: $branch"
-                fi
-                removed_count=$((removed_count + 1))
-              else
-                echo "  [SKIP] $agent_name ($branch) MR=$mr_state — still open"
-                skipped_count=$((skipped_count + 1))
-              fi
-            fi
-          fi
-          wt_path=""; branch=""; prunable_reason="" ;;
-      esac
-    done < <(git -C "$root" worktree list --porcelain 2>/dev/null)
-
-    echo ""
-    echo "=== Sweep Summary ==="
-    echo "  Removed: $removed_count"
-    echo "  Skipped: $skipped_count"
-    echo "  Remaining worktrees:"
-    git -C "$root" worktree list --porcelain | grep "$root/.worktrees/" || echo "    (none)"
-    return 0
+  if $delete_branch; then
+    if $sweep_all || $do_cleanup || [[ -z "$target_agent" || -z "$mr_iid" || -z "$reviewed_sha" ]]; then
+      echo '[ERROR] Branch deletion requires one exact worktree ID, --mr <iid> and --expect-sha <reviewed-sha>.' >&2
+      return 1
+    fi
+    parsed=$(parse_worktree_id "$target_agent") || return 1
+    validate_agent "${parsed% *}" || return 1
+    cleanup_reviewed_local_branch "$root" "$target_agent" "$mr_iid" "$reviewed_sha"
+    return $?
   fi
-
-  if [[ -z "$target_agent" ]]; then
-    echo "[ERROR] Missing agent name. Usage: worktree-cleanup <agent> [--delete-branch]" >&2
+  if [[ -n "$mr_iid$reviewed_sha" ]]; then
+    echo '[ERROR] --mr and --expect-sha are only valid with --delete-branch.' >&2
     return 1
   fi
-
-  validate_agent "$target_agent" || return 1
-
-  # FIX #49: iterate ALL matching worktrees (no `| head -1` under pipefail —
-  # head closed the pipe early and SIGPIPE'd the writer as exit 141 when the
-  # agent had >1 matching worktree). Each match gets an MR-state guard so an
-  # open-MR worktree is never removed silently.
-  local wt_matches=()
-  while IFS= read -r line; do
-    case "$line" in
-      worktree\ *) wt_p="${line#worktree }" ;;
-      branch\ *)   br="${line#branch refs/heads/}" ;;
-      "")
-        if [[ "$wt_p" == "$root/.worktrees/$target_agent" || \
-              "$wt_p" == "$root/.worktrees/$target_agent-"* ]]; then
-          wt_matches+=("$wt_p|$br")
-        fi
-        wt_p=""; br="" ;;
-    esac
-  done < <(git -C "$root" worktree list --porcelain 2>/dev/null)
-
-  if [[ ${#wt_matches[@]} -eq 0 ]]; then
-    echo "[INFO] No worktree found for agent: $target_agent"
-    return 0
+  if $do_cleanup; then
+    echo '[ERROR] --cleanup is only valid with --check-stale (prunes registered orphan metadata).' >&2
+    return 1
+  fi
+  if ! $sweep_all; then
+    [[ -n "$target_agent" ]] || { echo '[ERROR] Supply a worktree ID, agent or --all' >&2; return 1; }
+    parsed=$(parse_worktree_id "$target_agent") || return 1
+    agent="${parsed% *}"
+    issue="${parsed#* }"
+    validate_agent "$agent" || return 1
   fi
 
-  local cleaned_count=0
-  for wt_match in "${wt_matches[@]}"; do
-    local wt_path="${wt_match%%|*}"
-    local branch="${wt_match#*|}"
-
-    if [[ "$wt_path" == "$current_wt_path" ]]; then
-      echo "[SKIP] $wt_path — currently-active worktree (run from main repo or another worktree)"
-      continue
-    fi
-
-    # MR-state guard (per GIT-WORKFLOW-STANDARDS.md §1.8): never silently remove
-    # a worktree whose linked MR is still open. INFRA-288: an API failure
-    # (mr_state=api_error) also skips removal — fail closed.
-    local mr_state=""
-    if [[ -n "$branch" ]]; then
-      mr_state=$(get_mr_state_for_branch "$gitlab_project" "$branch" 2>/dev/null) || mr_state="api_error"
-    fi
-    if [[ -n "$branch" && "$mr_state" != "merged" && "$mr_state" != "closed" && "$mr_state" != "not_found" ]]; then
-      echo "[SKIP] $target_agent ($branch) MR=$mr_state — still open; not removing"
-      continue
-    fi
-
-    echo "=== Cleaning up worktree: $wt_path ==="
-    echo "  Branch: ${branch:-<none>}"
-    echo "  MR state: ${mr_state:-orphan (no branch)}"
-    echo "[prune] Running git worktree prune..."
-    git -C "$root" worktree prune 2>&1
-
-    if [[ ! -d "$wt_path" ]]; then
-      echo "  Worktree directory already gone (prunable orphan)"
-      if [[ -n "$branch" ]] && (git -C "$root" branch --list "$branch" | grep -q . || true); then
-        echo "  Deleting local branch: $branch"
-        git -C "$root" branch -D "$branch" 2>/dev/null && echo "  [OK] Branch deleted"
-      fi
-      cleaned_count=$((cleaned_count + 1))
-      continue
-    fi
-
-    echo "[remove] git worktree remove $wt_path"
-    if git -C "$root" worktree remove "$wt_path" 2>&1; then
-      echo "  [OK] Worktree removed"
-    else
-      echo "  [WARN] Standard remove failed, trying --force..."
-      git -C "$root" worktree remove "$wt_path" --force 2>&1 || echo "  [WARN] Could not remove worktree"
-    fi
-
-    if $delete_branch && [[ -n "$branch" ]]; then
-      echo "[branch] Deleting local branch: $branch"
-      if git -C "$root" branch -D "$branch" 2>/dev/null; then
-        echo "  [OK] Branch deleted"
-      else
-        echo "  [WARN] Could not delete branch (may not exist)" >&2
-      fi
-    fi
-
-    cleaned_count=$((cleaned_count + 1))
-  done
-
-  echo ""
-  echo "[OK] Worktree cleanup complete for $target_agent ($cleaned_count worktree(s) cleaned)"
+  local inventory line wt_path="" branch="" prunable_reason="" mr_state cleaned=0 matched=0 orphans=0
+  inventory=$(git -C "$root" worktree list --porcelain) || return 1
+  if $sweep_all; then
+    git -C "$root" worktree prune || return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      worktree\ *) wt_path="${line#worktree }"; branch=''; prunable_reason='' ;;
+      branch\ refs/heads/*) branch="${line#branch refs/heads/}" ;;
+      prunable\ *) prunable_reason="${line#prunable }" ;;
+      '')
+        [[ "$wt_path" == "$root/.worktrees/"* ]] || continue
+        if ! $sweep_all; then
+          [[ "$wt_path" == "$root/.worktrees/$target_agent" ||
+             ( -z "$issue" && "$wt_path" == "$root/.worktrees/$agent-"* ) ]] || continue
+        fi
+        matched=$((matched + 1))
+        if [[ -n "$prunable_reason" ]]; then
+          orphans=$((orphans + 1))
+          echo "[ORPHAN] $wt_path; registered metadata pruned, local branch retained"
+        elif [[ "$wt_path" == "$current_wt_path" || ! -d "$wt_path" || -z "$branch" ]]; then
+          echo "[SKIP] $wt_path (current checkout, missing directory, or detached HEAD)"
+        else
+          mr_state=$(get_mr_state_for_branch "$gitlab_project" "$branch" 2>/dev/null) || mr_state=api_error
+          case "$mr_state" in
+            merged|closed|not_found)
+              if remove_clean_worktree "$root" "$wt_path"; then
+                echo "[OK] Removed $wt_path (local branch $branch retained)"
+                cleaned=$((cleaned + 1))
+              else
+                echo "[SKIP] $wt_path could not be removed safely; local branch retained"
+              fi ;;
+            *) echo "[SKIP] $wt_path ($branch) MR=$mr_state; open, unverifiable or unknown state keeps the checkout" ;;
+          esac
+        fi
+        wt_path='' branch='' prunable_reason='' ;;
+    esac
+  done <<< "$inventory"$'\n'
+  if (( matched == 0 )); then
+    echo "[INFO] No worktree found for ${target_agent:-the sweep}"
+  else
+    echo "[OK] Worktree hygiene complete: $cleaned clean checkout(s) removed, $orphans orphan metadata record(s) pruned, all local branches retained"
+  fi
 }
 
 cmd_worktree_check_stale() {
@@ -3929,104 +3808,139 @@ print("  Web URL:   {}".format(pipeline.get("web_url", "")))
 }
 
 
-# INFRA-288: `mr-merge` deletes the MR's source branch via GitLab's
-# should_remove_source_branch flag. This is normal post-merge hygiene for
-# single MRs, but for STACKED MRs (another open MR's source = this branch)
-# deleting the branch breaks those downstream MRs. The flag is therefore an
-# EXPLICIT caller choice: --delete-source-branch (default) or
-# --keep-source-branch to preserve the branch for stacked-MR scenarios.
-# Note: this function NEVER deletes remote branches itself — branch removal
-# is delegated to GitLab's merge handler, which only fires on a successful
-# merge. All local cleanup below is local-only (git branch -D / worktree
-# remove); no `git push --delete` / `origin :<refspec>` is issued anywhere.
+# ---------------------------------------------------------------------------
+# mr-merge — immediate, reviewed-SHA-bound merge.
+#
+# #166: the caller MUST pass --sha with the full SHA it reviewed. A fresh
+# GitLab head is never substituted. The SHA rides on the merge PUT itself, so
+# the server enforces it atomically; a head that moves after our read is
+# rejected (HTTP 409). There is no retry, no unguarded fallback, and no
+# auto_merge. The merge PUT is preservation-only. --delete-source-branch is
+# rejected here; cleanup belongs to the separate workflow after merge verification.
+# ---------------------------------------------------------------------------
+mr_merge_response_sha() {
+  python3 -c '
+import json, re, sys
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = value
+    return obj
+
+try:
+    response = json.load(sys.stdin, object_pairs_hook=unique_object)
+except ValueError:
+    sys.exit(1)
+sha = response.get("sha") if isinstance(response, dict) else None
+if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+    sys.exit(1)
+refs = response.get("diff_refs")
+if refs is not None:
+    diff_head = refs.get("head_sha") if isinstance(refs, dict) else None
+    if not isinstance(diff_head, str) or diff_head.lower() != sha.lower():
+        sys.exit(1)
+print(sha.lower())
+'
+}
+
+# Reject --delete-source-branch before any merge request is built or sent.
+# Immediate merge is preservation-only; the flag also passes through sourced
+# callers that invoke cmd_mr_merge directly.
+reject_merge_deletion() {
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == --delete-source-branch ]]; then
+      echo '[ERROR] Immediate mr-merge is preservation-only: --delete-source-branch is not supported.' >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 cmd_mr_merge() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
-  local agent="${3:-emma}"
-  local delete_source_branch=true
-  local preserve_worktree=false
+  local agent=emma expected_sha=""
+  reject_merge_deletion "$@" || return 1
 
-  # Optional flags AFTER the positional args (agent). Both flags are accepted
-  # for symmetry; --keep-source-branch is the opt-out for stacked MRs.
-  while [[ $# -gt 3 ]]; do
-    case "$4" in
-      --delete-source-branch) delete_source_branch=true;  shift ;;
-      --keep-source-branch)   delete_source_branch=false; shift ;;
-      --preserve-worktree)    preserve_worktree=true;     shift ;;
-      *)               echo "[ERROR] Unknown option: $4" >&2; return 1 ;;
+  [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
+  [[ "$mr_iid" =~ '^[1-9][0-9]*$' ]] || { echo "[ERROR] MR IID must be a positive integer" >&2; return 1; }
+  shift 2
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    agent="$1"
+    shift
+  fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep-source-branch|--preserve-worktree)
+        # Accepted for compatibility; immediate merge always preserves.
+        shift ;;
+      --sha|--expect-sha)
+        [[ -z "$expected_sha" ]] || { echo "[ERROR] Supply --sha or --expect-sha only once" >&2; return 1; }
+        if [[ ! "${2:-}" =~ '^[0-9a-fA-F]{40}$' ]]; then
+          echo "[ERROR] $1 must be a full 40-character hexadecimal SHA-1" >&2
+          return 1
+        fi
+        expected_sha="${2:l}"
+        shift 2 ;;
+      *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
     esac
   done
-
-  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$mr_iid" ]] && { echo "[ERROR] MR IID required" >&2; return 1; }
-
+  [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
   validate_agent "$agent" || return 1
 
-  local encoded_path
-  encoded_path=$(url_encode_path "$project_path")
+  local encoded_path endpoint pat observed_sha data merge_http state
+  encoded_path=$(url_encode_path "$project_path") || return 1
+  endpoint="/projects/$encoded_path/merge_requests/$mr_iid"
+  pat=$(get_pat "$agent") || return 1
 
-  local pat
-  pat=$(get_pat "$agent")
-
-  # Accept the MR via PUT /merge_requests/:iid/merge (the verb supported by
-  # this GitLab instance, verified by a wrong-sha response of HTTP 409).
-  # should_remove_source_branch is sent explicitly (caller's choice, default
-  # true) rather than left to GitLab's project-level default, so the merge
-  # payload is deterministic regardless of project settings.
-  # INFRA-288 review fix (Grace, MR !91 blocker #1): use STRING EQUALITY,
-  # not truthiness — `[[ $delete_source_branch ]]` is always true for a
-  # non-empty string, which silently made --keep-source-branch send
-  # should_remove_source_branch: true (the exact stacked-MR failure this
-  # guard exists to fix).
-  local data
-  data=$(python3 -c "import json; print(json.dumps({'should_remove_source_branch': $( [[ "$delete_source_branch" == true ]] && echo True || echo False ), 'squash': False}))")
-
-  # This GitLab instance exposes the merge action as PUT. A wrong-sha PUT
-  # returns 409 (route exists and merge is rejected), while POST returns 404.
-  api_put "/projects/$encoded_path/merge_requests/$mr_iid/merge" "$pat" "$data"
-
-  # BUG-123 safe diagnostics: a 404 from PUT /merge means the route is
-  # genuinely absent or blocked for this PAT — distinguish that from the
-  # upstream POST-only convention so operators can tell route-missing from
-  # permission failure. No secrets are printed (endpoint path + status only).
-  if [[ "$_API_STATUS" == "404" ]]; then
-    echo "[HINT] 404 from PUT .../merge: route absent or MR not visible to this PAT." >&2
-    echo "[HINT] This instance expects PUT for merge (POST yields 404). Verify MR IID and that the agent PAT has Developer+ access to $project_path." >&2
-  fi
-
-  if [[ "$_API_STATUS" == "200" ]] || [[ "$_API_STATUS" == "201" ]]; then
-    local state merged_at source_branch
-    state=$(printf '%s' "$_API_RESPONSE" | json_get "state" "")
-    merged_at=$(printf '%s' "$_API_RESPONSE" | json_get "merged_at" "")
-    source_branch=$(printf '%s' "$_API_RESPONSE" | json_get "source_branch" "")
-    echo "[OK] MR !$mr_iid merged by $agent"
-    echo "  State:      $state"
-    echo "  Merged At:  $merged_at"
-    echo "  Source:     $source_branch"
-
-    local root
-    root=$(repo_root 2>/dev/null || true)
-    if [[ -z "${OELITE_HUMAN:-}" ]] && [[ -n "$source_branch" ]] && [[ -n "$root" ]]; then
-      if [[ "$state" == "merged" ]]; then
-        echo ""
-        echo "Cleaning up merged branch's local worktree (GIT-WORKFLOW-STANDARDS.md §1.8)..."
-        # ISSUE #463: pass gates to cleanup_local_worktree_for_branch via env
-        # (Layer 1: delete_source_branch=false ⇒ --keep-source-branch skip;
-        #  Layer 2: --preserve-worktree skip; Layer 3: stacked-MR open-MR gate).
-        OELITE_CLEANUP_PROJECT_PATH="$project_path" \
-          OELITE_PRESERVE_WORKTREE="$preserve_worktree" \
-          cleanup_local_worktree_for_branch "$root" "$source_branch" "$delete_source_branch"
-      else
-        echo ""
-        echo "[INFO] Merge is pending (state=$state). Run after it completes:"
-        echo "       oelite-gitlab.sh worktree-cleanup <agent> --delete-branch"
-      fi
-    fi
-  else
-    echo "[ERROR] Failed to merge MR !$mr_iid via PUT $OELITE_GITLAB_API/projects/$encoded_path/merge_requests/$mr_iid/merge (HTTP $_API_STATUS)" >&2
-    echo "[ERROR] GitLab response: $_API_RESPONSE" >&2
+  if ! api_get "$endpoint" "$pat" || [[ "$_API_STATUS" != 200 ]] ||
+      ! observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha); then
+    echo "[ERROR] MR !$mr_iid source HEAD could not be verified (HTTP ${_API_STATUS:-unknown}): expected SHA $expected_sha; observed SHA unavailable. No merge sent." >&2
     return 1
   fi
+  if [[ "$observed_sha" != "$expected_sha" ]]; then
+    echo "[ERROR] MR !$mr_iid source HEAD moved: expected SHA $expected_sha; observed SHA $observed_sha. Review the new head before merging." >&2
+    return 1
+  fi
+
+  # Only the SHA on the PUT can guard against a push after the read above.
+  # The validated hex SHA needs no JSON escaping.
+  data=$(printf '{"sha": "%s", "should_remove_source_branch": false, "squash": false, "auto_merge": false}' "$expected_sha")
+  if ! api_put "$endpoint/merge" "$pat" "$data"; then
+    echo "[ERROR] Merge request for MR !$mr_iid could not be verified: expected SHA $expected_sha; observed SHA unavailable after PUT. Check mr-status; no retry attempted; no cleanup or deletion performed." >&2
+    return 1
+  fi
+  merge_http="$_API_STATUS"
+  if [[ "$merge_http" != 200 && "$merge_http" != 201 ]]; then
+    observed_sha=unavailable
+    if [[ "$merge_http" == 409 ]] && api_get "$endpoint" "$pat" && [[ "$_API_STATUS" == 200 ]]; then
+      # Diagnostic only; never use the refreshed HEAD for another merge PUT.
+      observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || observed_sha=unavailable
+    fi
+    echo "[ERROR] Failed to merge MR !$mr_iid via PUT $endpoint/merge (HTTP $merge_http): expected SHA $expected_sha; observed SHA $observed_sha. No retry attempted; no cleanup performed." >&2
+    if [[ "$merge_http" == 409 ]]; then
+      echo "[HINT] GitLab rejected the source HEAD precondition. Review the current head before merging." >&2
+    elif [[ "$merge_http" == 404 ]]; then
+      echo "[HINT] Verify the MR IID and the agent's access to $project_path." >&2
+    fi
+    return 1
+  fi
+
+  state=$(printf '%s' "$_API_RESPONSE" | json_scalar state '')
+  observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || observed_sha=unavailable
+  if [[ "$state" != merged || "$observed_sha" != "$expected_sha" ]]; then
+    echo "[ERROR] Merge not confirmed for MR !$mr_iid: expected SHA $expected_sha; observed SHA $observed_sha. Check mr-status; no retry attempted; no cleanup performed." >&2
+    return 1
+  fi
+  echo "[OK] MR !$mr_iid merged by $agent"
+  echo "  State:      $state"
+  echo "  Source SHA: $observed_sha"
+  echo "  Source branch and local worktrees preserved."
+  return 0
 }
 
 cmd_mr_close() {
@@ -5369,29 +5283,26 @@ COMMANDS:
  worktree-list
     List all active agent worktrees with branch, last commit, and sync status.
 
-   worktree-remove <worktree-id> [--delete-branch]
-     Remove a worktree. <worktree-id> is either <agent> or <agent>-<issue>.
-     Use --delete-branch to also delete the branch.
-     Note: MR source branch is auto-deleted by GitLab upon merge.
-     Example: oelite-gitlab.sh worktree-remove daniel-42 --delete-branch
-     Example: oelite-gitlab.sh worktree-remove daniel --delete-branch
+   worktree-remove <worktree-id>
+     Remove one clean worktree without deleting its branch. No force option.
 
-   worktree-cleanup <agent> [--delete-branch]
-     HARD GATE per GIT-WORKFLOW-STANDARDS.md section 1.8. Removes a worktree
-     and (optionally) its local feature branch after the linked MR
-     is merged or closed. Prunes orphan gitdir references first.
-     Example: oelite-gitlab.sh worktree-cleanup daniel --delete-branch
-
+   worktree-cleanup <agent-or-worktree-id>
    worktree-cleanup --all
-     Sweep ALL worktrees in the current repo. For each worktree,
-     queries GitLab for the linked MR state and removes if merged,
-     closed, or not_found. Prunes orphan gitdir references. For
-     Emma/Isabella periodic sweeps.
-     Example: oelite-gitlab.sh worktree-cleanup --all
+     Remove clean checkouts whose source-MR lookup reports merged, closed,
+     or not_found; prune orphan registrations. Always retain branches.
+
+   worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <reviewed-sha>
+     From another checkout, remove one clean worktree and its local branch.
+     Requires a fresh same-project MR read confirming the exact branch and
+     reviewed SHA are merged, the local tip still matching, and complete
+     pagination with no open source/target dependency in the project inventory
+     visible to the wrapper's PAT. This is not an atomic GitLab dependency
+     check. No remote deletion or forced worktree removal is supported.
 
    worktree-check-stale [--agent <agent>] [--cleanup]
-     Dry-run report of stale worktrees (orphans with missing
-     directories). With --cleanup, auto-prunes them.
+     Dry-run report of stale orphan registrations (missing directories
+     or unreachable gitdirs). With --cleanup, prune metadata and keep
+     local branches.
      Example: oelite-gitlab.sh worktree-check-stale
      Example: oelite-gitlab.sh worktree-check-stale --cleanup
 
@@ -5440,18 +5351,18 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] [--delete-source-branch|--keep-source-branch] [--preserve-worktree]
-    Merge a merge request as the specified agent (default emma).
-    INFRA-288: source-branch deletion on merge is an explicit caller choice:
-      --delete-source-branch  delete the source branch after merge (default)
-      --keep-source-branch    keep the source branch (stacked-MR scenarios:
-                              another open MR's source = this branch; deleting
-                              it would break those downstream MRs)
-    This command never issues remote branch deletions itself; branch removal
-    is delegated to GitLab's merge handler on a successful merge only.
-    Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 grace
-    Example: oelite-gitlab.sh mr-merge uranus/origin-auth 15 emma --keep-source-branch
-
+  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--keep-source-branch] [--preserve-worktree]
+    Merge immediately as the specified agent (default emma).
+    The reviewed full SHA is required; --sha is an equivalent spelling.
+    GitLab checks that SHA on the preservation-only merge PUT. A mismatch
+    rejects the merge; there is no retry, unguarded fallback, auto-merge,
+    source deletion, or local cleanup. Source branch and local worktrees are
+    preserved on every outcome. --keep-source-branch and --preserve-worktree
+    remain accepted compatibility flags. --delete-source-branch is rejected
+    before any merge request; startup may validate PATs via /user on a cold
+    or incomplete cache. See worktree-cleanup for separately verified local
+    cleanup.
+    Example: oelite-gitlab.sh mr-merge oelite/example 15 grace --expect-sha <reviewed-sha>
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.
     Empty arguments preserve existing fields. main/master/develop/uat, other

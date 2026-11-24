@@ -1,84 +1,106 @@
 #!/bin/zsh
-# ISSUE #463 (oelite/helios/kortex): mr-merge local worktree cleanup must honor
-# --keep-source-branch and --preserve-worktree, and must skip when another OPEN
-# MR uses the same source branch (stacked-MR lane).
-#
-# Incidents covered:
-#   - daniel-459 (during !433): --keep-source-branch preserved the REMOTE
-#     branch but cleanup_local_worktree_for_branch still removed the local
-#     worktree + branch, breaking continued Wave-2 MR-2 work.
-#   - ethan-465 (during !442): worktree auto-removed post-merge despite
-#     shepherd intent to preserve (no --keep-source-branch signal available).
-#
-# Pattern: tests/regression/test_bug045_sync.zsh — real disposable git repos,
-# no API calls, no persistence doubles.
-emulate -L zsh
+# Offline #463/#166 regression: exact-MR local cleanup and startup boundary.
 set -euo pipefail
-export GIT_MASTER=1 OELITE_VALIDATE_PATS=false
-export GIT_AUTHOR_NAME=Regression GIT_AUTHOR_EMAIL=regression@example.invalid
-export GIT_COMMITTER_NAME=Regression GIT_COMMITTER_EMAIL=regression@example.invalid
-script="${0:A:h:h:h}/scripts/oelite-gitlab.sh"
-OELITE_SOURCABLE=1 source "$script"
+wrapper="${0:A:h:h:h}/scripts/oelite-gitlab.sh"
+repo=$(mktemp -d)
+repo=${repo:A}
+trap 'rm -rf -- "$repo"' EXIT
+export OELITE_VALIDATE_PATS=false
+source "$wrapper" help >/dev/null
+mkdir "$repo/cli"
+cp "$wrapper" "$repo/cli/oelite-gitlab.sh"
+cat > "$repo/cli/oelite-gitlab-env.sh" <<'EOF'
+print reached > "$LOADER_MARKER"
+curl() { print reached > "$API_MARKER"; return 99; }
+EOF
+export LOADER_MARKER="$repo/loader" API_MARKER="$repo/api"
+rc=0
+out=$(zsh "$repo/cli/oelite-gitlab.sh" mr-merge oelite/test 15 --delete-source-branch 2>&1) || rc=$?
+[[ $rc == 1 && "$out" == *preservation-only* && -s "$LOADER_MARKER" && ! -e "$API_MARKER" ]]
+print 'PASS: CLI rejects deletion after startup without sending an MR request'
 
-sandbox=$(mktemp -d "${0:A:h}/.issue463.XXXXXX")
-trap 'rm -rf -- "$sandbox"' EXIT
-integer passed=0 failed=0
-check() {
-  if eval "$2"; then
-    print "PASS: $1"
-    passed=$((passed + 1))
-  else
-    print "FAIL: $1"
-    failed=$((failed + 1))
+git -C "$repo" init -qb develop
+git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m initial
+printf '/.oe-scope\n/.git-worktree-owner\n/*.ignored\n' >> "$repo/.git/info/exclude"
+git -C "$repo" remote add origin "$OELITE_GITLAB_HOST/oelite/test.git"
+wt="$repo/.worktrees/daniel-459"
+branch=feature/reviewed
+ref="refs/heads/$branch"
+git -C "$repo" worktree add -qb "$branch" "$wt"
+sha=$(git -C "$wt" rev-parse HEAD)
+print fixture > "$wt/.oe-scope"
+print fixture > "$wt/.git-worktree-owner"
+get_pat() { print fixture; }
+api_get() {
+  print -r -- "$1" >> "$repo/requests"
+  _API_STATUS=200 _API_HEADERS='' _API_RESPONSE='[]'
+  local mr_state=merged mr_sha="$sha" src_project=5 mr_id=15
+  if [[ "$1" == /projects/oelite%2Ftest/merge_requests/15 ]]; then
+    case "$scenario" in
+      closed) mr_state=closed ;;
+      not-found) _API_STATUS=404 ;;
+      wrong-sha) mr_sha=0000000000000000000000000000000000000000 ;;
+      cross-project) src_project=6 ;;
+      wrong-iid) mr_id=16 ;;
+    esac
+    _API_RESPONSE="{\"iid\":$mr_id,\"state\":\"$mr_state\",\"sha\":\"$mr_sha\",\"project_id\":5,\"source_project_id\":$src_project,\"target_project_id\":5,\"source_branch\":\"$branch\"}"
+    return 0
   fi
+  [[ "$1" == '/projects/oelite%2Ftest/merge_requests?state=opened&scope=all&order_by=created_at&sort=asc&per_page=100&page='[12] ]] || return 99
+  local pg=${1##*=} total=0 pages=1 next='' dst=develop src=other
+  case "$scenario" in
+    wrong-sha|closed|not-found|cross-project|wrong-iid) return 99 ;;
+    transport) return 56 ;;
+    http-error) _API_STATUS=503 ;;
+    malformed) _API_RESPONSE='{' ;;
+    non-list) _API_RESPONSE='{}' ;;
+    malformed-item) total=1; _API_RESPONSE='[{}]' ;;
+    missing-rows) total=1 ;;
+    missing-headers) return 0 ;;
+    targeting-page-two|clear-two-pages)
+      total=101 pages=2
+      if [[ "$pg" == 1 ]]; then
+        next=2
+        _API_RESPONSE=$(python3 -c 'import json; print(json.dumps([dict(iid=i, state="opened", source_project_id=5, target_project_id=5, source_branch="other", target_branch="develop") for i in range(20,120)]))')
+      else
+        [[ "$scenario" != targeting-page-two ]] || dst="$branch"
+        _API_RESPONSE="[{\"iid\":120,\"state\":\"opened\",\"source_project_id\":6,\"target_project_id\":5,\"source_branch\":\"other\",\"target_branch\":\"$dst\"}]"
+      fi ;;
+    source-dependency)
+      total=1
+      _API_RESPONSE="[{\"iid\":77,\"state\":\"opened\",\"source_project_id\":5,\"target_project_id\":5,\"source_branch\":\"$branch\",\"target_branch\":\"$dst\"}]" ;;
+  esac
+  _API_HEADERS=$(printf 'x-page: %s\nx-per-page: 100\nx-total: %s\nx-total-pages: %s\nx-next-page: %s\n' "$pg" "$total" "$pages" "$next")
 }
-
-# Build a disposable repo with a worktree on feature/rules-phase1, mirroring
-# the daniel-459 incident shape.
-git init --bare --initial-branch=develop "$sandbox/origin" >/dev/null
-git clone "$sandbox/origin" "$sandbox/checkout" 2>/dev/null
-repo="$sandbox/checkout"
-print initial > "$repo/tracked"
-git -C "$repo" add tracked
-git -C "$repo" commit -m initial >/dev/null
-git -C "$repo" push origin develop 2>/dev/null
-git -C "$repo" worktree add -b feature/rules-phase1 "$sandbox/daniel-459" >/dev/null
-
-wt="$sandbox/daniel-459"
-branch=feature/rules-phase1
-
-worktree_present() { [[ -d "$wt" ]] }
-worktree_gone()    { [[ ! -d "$wt" ]] }
-branch_present()   { git -C "$repo" show-ref --verify --quiet "refs/heads/$branch" }
-branch_gone()      { ! git -C "$repo" show-ref --verify --quiet "refs/heads/$branch" }
-
-# CASE 1 (daniel-459 / !433): delete_source_branch=false ⇒ Layer 1 skip.
-out=$(cleanup_local_worktree_for_branch "$repo" "$branch" false)
-check 'AC-1 keep-source-branch preserves worktree' 'worktree_present'
-check 'AC-1 keep-source-branch preserves local branch' 'branch_present'
-check 'AC-1 SKIP reason logged' '[[ "$out" == *"[SKIP]"* ]]'
-
-# CASE 2 (ethan-465 / !442): --preserve-worktree ⇒ Layer 2 skip.
-out=$(OELITE_PRESERVE_WORKTREE=true cleanup_local_worktree_for_branch "$repo" "$branch" true)
-check 'AC-2 preserve-worktree preserves worktree' 'worktree_present'
-check 'AC-2 preserve-worktree preserves local branch' 'branch_present'
-check 'AC-2 SKIP reason logged' '[[ "$out" == *"[SKIP]"* ]]'
-
-# CASE 3: stacked-MR gate — Layer 3 skip when find_open_mr_for_branch returns an IID.
-# Stub find_open_mr_for_branch to simulate an open MR !999 on the same branch.
-find_open_mr_for_branch() { print "999"; return 0 }
-out=$(OELITE_CLEANUP_PROJECT_PATH=oelite/helios/kortex cleanup_local_worktree_for_branch "$repo" "$branch" true)
-check 'AC-3 stacked-MR open-MR gate preserves worktree' 'worktree_present'
-check 'AC-3 stacked-MR gate preserves local branch' 'branch_present'
-check 'AC-3 stacked-MR SKIP reason logged' '[[ "$out" == *"[SKIP]"* ]]'
-
-# CASE 4 (plain, no flags, no other MRs): worktree + branch removed.
-unset OELITE_PRESERVE_WORKTREE OELITE_CLEANUP_PROJECT_PATH
-find_open_mr_for_branch() { print ""; return 0 }
-out=$(cleanup_local_worktree_for_branch "$repo" "$branch" true)
-check 'AC-4 plain cleanup removes worktree' 'worktree_gone'
-check 'AC-4 plain cleanup deletes local branch' 'branch_gone'
-
-print ""
-print "Passed: $passed  Failed: $failed"
-[[ $failed -eq 0 ]]
+api_put() { return 99; }
+api_post() { return 99; }
+cleanup_fixture() { (cd "$repo" && cmd_worktree_cleanup daniel-459 --delete-branch --mr 15 --expect-sha "$sha"); }
+refused() {
+  : > "$repo/requests"
+  if cleanup_fixture > "$repo/output" 2>&1 || [[ ! -d "$wt" ]] || ! git -C "$repo" show-ref --verify --quiet "$ref"; then
+    print -u2 -- "FAIL: $scenario did not preserve the worktree and branch"
+    return 1
+  fi
+  print -- "PASS: $scenario preserved worktree and branch"
+}
+for scenario in closed not-found wrong-sha wrong-iid cross-project transport http-error malformed non-list malformed-item missing-rows missing-headers source-dependency targeting-page-two; do
+  refused
+  if [[ "$scenario" == targeting-page-two ]]; then
+    grep -q '&page=2$' "$repo/requests"
+    grep -q 'Open MR !120' "$repo/output"
+  fi
+done
+scenario=dirty
+print untracked > "$wt/local"
+refused
+rm -- "$wt/local"
+scenario=ignored
+print ignored > "$wt/local.ignored"
+refused
+rm -- "$wt/local.ignored"
+scenario=clear-two-pages
+cleanup_fixture
+[[ ! -d "$wt" ]]
+! git -C "$repo" show-ref --verify --quiet "$ref" || exit 1
+print 'PASS: fresh exact merge and complete two-page inventory permit local-only cleanup'
+print 'Results: 18 passed, 0 failed'

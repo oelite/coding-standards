@@ -476,7 +476,7 @@ MANDATORY: Read .oe-scope in your worktree to restore full task context after co
 - ✅ **Merge verification**: After reviewer approves, the reviewer (or Emma) MUST verify the MR status is `merged` in GitLab (via `mr-status` CLI) before transitioning the linked issue to `Done`
 - ✅ **Issue closure enforcement**: Every merged MR's linked issue MUST be closed in GitLab via `issue-status closed` — not just labeled `Done`. Closure happens in the same session as merge verification.
 - ✅ **Post-merge issue audit**: Isabella (or designated reviewer) MUST run `issue-audit <project>` periodically to catch any issues left open after their linked MRs were merged.
-- ✅ **Worktree cleanup enforcement**: After MR merge, the merging agent MUST run `worktree-cleanup <agent> --delete-branch` to remove the local worktree and branch; if the MR is closed without merge, the agent MUST run cleanup manually. The `worktree-create` preflight now hard-blocks on merged/closed MR state (GIT-WORKFLOW-STANDARDS.md §1.8).
+- ✅ **Worktree cleanup enforcement**: Run clean checkout hygiene after merge or closure. Delete a local branch only with the exact worktree ID, MR IID and reviewed SHA after merge; closed is not merge evidence. See GIT-WORKFLOW-STANDARDS.md §1.8.
 - ✅ Autonomous handoff to next role per workflow chain
 - ✅ Bootstrap verification block as first output
 
@@ -547,7 +547,8 @@ The wrapper is the only supported interface for issues, worktrees, MRs, comments
 | `worktree-create <agent> <branch> [--base <base>] [--issue <iid>] [--no-issue]` | Create worktree (issue-keyed; --base for non-develop cutoffs) |
 | `worktree-list` | List active worktrees |
 | `worktree-remove <worktree-id>` | Remove worktree (worktree-id = agent or agent-issue) |
-| `worktree-cleanup <agent> [--delete-branch]` | **HARD GATE** — verify linked MR, prune orphans, remove merged/closed worktree, optionally delete local branch |
+| `worktree-cleanup <agent-or-worktree-id>` | Remove eligible clean checkouts and prune orphan metadata; retain branches. |
+| `worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <sha>` | Recheck same-project merge at the reviewed SHA, matching local tip and the PAT-visible project open-MR inventory; remove one clean checkout and delete its local branch only. |
 | `worktree-cleanup --all` | Sweep all worktrees in the current repo, remove those whose linked MR is merged/closed (Emma/periodic audit) |
 | `worktree-check-stale [--agent A] [--cleanup]` | Report worktrees whose linked MR is merged/closed or prunable orphan; `--cleanup` to prune |
 | `worktree-owner <worktree-id> [new-owner]` | View or update worktree owner DNA (commit attribution) |
@@ -567,7 +568,7 @@ The wrapper is the only supported interface for issues, worktrees, MRs, comments
 | `issue-notes <project> <iid> [agent]` | List non-system comments on an issue (read-only, shows up to 100 notes); defaults to emma's PAT |
 | `mr-check-eligible <project>` | List MRs meeting approval eligibility using per-MR pipeline evidence; unknown evidence fails closed |
 | `mr-auto-approve <project>` | Auto-approve all eligible MRs (records approvals under Emma's identity via the `emma` PAT) |
-| `mr-merge <project> <iid> <agent>` | Merge MR as agent (via GitLab API) |
+| `mr-merge <project> <iid> [agent] --expect-sha <full 40-hex SHA>` | Preservation-only immediate merge with the reviewed SHA (`--sha` alias) on the PUT. No retry, fallback, auto-merge, source deletion or local cleanup. `--delete-source-branch` is refused before any MR API call; ordinary startup can call `/user` on a cold or incomplete cache. |
 | `mr-close <project> <iid> <agent>` | Close MR without merging (e.g. superseded/obsolete) |
 | `issue-audit <project>` | List issues still open whose linked MRs are merged — used for post-merge audit |
 | `oe-scope <agent> [--task-type] [--issue] [--desc]` | Read/update per-worktree .oe-scope file (compaction-resilient context anchor) |
