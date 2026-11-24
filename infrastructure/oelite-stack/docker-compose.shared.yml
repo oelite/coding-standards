@@ -1,8 +1,8 @@
 # OElite Shared Local Infrastructure Stack
 #
 # One-time machine setup. Spins up a SINGLE MongoDB (sharded replica set),
-# Redis, ClickHouse, Kafka, RabbitMQ, MinIO, and OpenSearch shared across ALL repos and
-# worktrees.  Per-project isolation is achieved via database/namespace
+# Redis, ClickHouse, Kafka, RabbitMQ, MinIO, OpenSearch, and Mailpit shared
+# across ALL repos and worktrees. Per-project isolation uses database/namespace
 # separation, NOT via separate container instances.
 #
 # Usage:
@@ -10,25 +10,25 @@
 #   ./oelite-stack.sh up          # Start all services
 #   ./oelite-stack.sh health      # Check health of all services
 #   ./oelite-stack.sh down        # Stop all services
-#   docker compose --profile init up  # Run init containers (MongoDB shard + MinIO buckets + OpenSearch)
+#   ./oelite-stack.sh init        # Initialize MongoDB sharding and verify ClickHouse users
 #
 #   Connection strings (all via mongos — app code unchanged):
 #   MongoDB:  mongodb://localhost:27017/?directConnection=true
 #   Redis:    localhost:6379
-#   ClickHouse: localhost:8123 (HTTP), localhost:9000 (TCP)
+#   ClickHouse: localhost:8123 (HTTP); native TCP 9000 is container-internal
 #   Kafka:    localhost:9092
 #   RabbitMQ: localhost:5672,  management: localhost:15672
-#   MinIO:    localhost:9000  (API),  localhost:9001 (Console)
+#   MinIO:    localhost:9000 (API), localhost:9001 (Console)
 #   OpenSearch: https://localhost:9200 (admin / OPENSEARCH_PASSWORD in .env)
 #   Mailpit:  localhost:1025 (SMTP),  http://localhost:8025 (UI/API)
 #
-#   Debug / Monitoring UIs (opt-in via --profile ui):
-#   ./oelite-stack.sh up --with-ui
+#   Debug / Monitoring UIs (./oelite-stack.sh up enables --profile ui by default):
+#   Use ./oelite-stack.sh up --no-ui to start without these additional containers.
 #   RedisInsight:     http://localhost:5540
 #   Kafka UI:         http://localhost:8080
 #   MongoStudio:      http://localhost:3141
-#   RabbitMQ Mgmt:    http://localhost:15672
-#   MinIO Console:    http://localhost:9001
+#   OpenSearch Dashboards: http://localhost:5601
+#   Built-in RabbitMQ, MinIO, and Mailpit UIs are part of the core stack.
 #
 # IMPORTANT: Never run `docker compose up` directly. Use oelite-stack.sh which
 # handles health-check sequencing and the MongoDB init container.
