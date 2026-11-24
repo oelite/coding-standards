@@ -135,12 +135,12 @@ case "$cmd" in
     ;;
 
   secrets)
+    echo "[stack] 'secrets' delegates to generate-secrets.sh --rotate, which"
+    echo "[stack] refuses to silently rotate OPENSEARCH_PASSWORD and prints the"
+    echo "[stack] live-rotation runbook instead (#136/#137). Follow the printed"
+    echo "[stack] runbook; a bare restart does NOT pick up .env changes for the"
+    echo "[stack] first-init-only seeded OpenSearch admin."
     ./scripts/generate-secrets.sh --rotate
-    echo ""
-    echo "Secrets rotated. Credentials are stored in .env and seeded into"
-    echo "data volumes (e.g. the MongoDB root user). A simple restart is NOT"
-    echo "enough — use clean+re-up to pick up new credentials:"
-    echo "  ./oelite-stack.sh clean && ./oelite-stack.sh up && ./oelite-stack.sh init"
     ;;
 
   status)
