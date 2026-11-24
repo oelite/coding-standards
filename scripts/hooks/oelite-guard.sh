@@ -638,18 +638,32 @@ done
 is_docker_cmd() {
   [[ "$CMD" =~ (^|[[:space:]/])docker(-compose)?[[:space:]] ]]
 }
-# Best-effort CWD of the command being evaluated: honour a leading `cd <dir>`
-# so a relative -f resolves the way the shell would, not the way the hook does.
+# Best-effort CWD of the command being evaluated: honour a `cd <dir>` that is
+# separated from the docker command by shell operators (`&&`, `||`, `;`,
+# newline), so relative -f paths resolve the way the shell would resolve them.
+# Handles `cd X && docker compose ...`, `cd X; docker compose ...` and
+# `cd X\n docker compose ...` alike. Falls back to $PWD when no resolvable
+# `cd` is present (issue #30 root cause 3).
 cmd_base_dir() {
-  local seg="" tok
-  for seg in ${CMD//;/ }; do
-    seg="${seg#"${seg%%[![:space:]]*}"}"
-    [[ "$seg" == cd\ * || "$seg" == cd ]] || continue
-    tok="${seg#cd}"
+  local prefix="${CMD%%docker compose*}" tok
+  prefix="${prefix//$'\n'/;}"
+  prefix="${prefix//&&/;}"
+  prefix="${prefix//||/;}"
+  [[ -z "$prefix" ]] && { printf '%s\n' "$PWD"; return 0; }
+  local -a segments=()
+  IFS=';' read -r -a segments <<< "$prefix"
+  for tok in "${segments[@]}"; do
     tok="${tok#"${tok%%[![:space:]]*}"}"
+    tok="${tok%"${tok##*[![:space:]]}"}"
+    [[ "$tok" == cd\ * || "$tok" == cd ]] || continue
+    tok="${tok#cd}"
+    tok="${tok#"${tok%%[![:space:]]*}"}"
+    tok="${tok%\"}"; tok="${tok#\"}"
+    tok="${tok%\'}"; tok="${tok#\'}"
     [[ -z "$tok" ]] && continue
-    printf '%s\n' "$(canon "$tok")"
-    return 0
+    [[ "$tok" != /* ]] && tok="$PWD/$tok"
+    tok="$(canon "$tok")"
+    [[ -d "$tok" ]] && { printf '%s\n' "$tok"; return 0; }
   done
   printf '%s\n' "$PWD"
 }
