@@ -440,14 +440,51 @@ verify_worktree_push_config() {
   fi
 }
 
-install_worktree_hooks() {
-  local wt_path="$1" mode="${2:-install}" hooks_dir common_dir
+effective_common_hooks_dir() {
+  local wt_path="$1" hooks_dir common_dir
   hooks_dir=$(git -C "$wt_path" rev-parse --path-format=absolute --git-path hooks) || return 1
   common_dir=$(git -C "$wt_path" rev-parse --path-format=absolute --git-common-dir) || return 1
   # Do not write into a checkout, a global hooks directory, or an arbitrary
   # core.hooksPath. Custom dispatchers require separate maintainer integration.
   if [[ "$hooks_dir" != "$common_dir/hooks" || -L "$hooks_dir" ]]; then
     echo "[ERROR] Refusing to install hooks outside the standard Git common hooks directory; ask a maintainer to reconcile core.hooksPath." >&2
+    return 1
+  fi
+
+  printf '%s\n' "$hooks_dir"
+}
+
+install_worktree_hooks() (
+  local wt_path="${1:A}" mode="${2:-install}" hooks_dir lock_dir rc=0 retain_lock=false
+  hooks_dir=$(effective_common_hooks_dir "$wt_path") || return 1
+  # The lock lives beside hooks so it exists independently of that directory.
+  # Never auto-release on interruption: a foreground child may still be active.
+  lock_dir="${hooks_dir%/hooks}/.oelite-hooks.lock"
+  trap 'echo "[ERROR] Hook verification interrupted; inspect $lock_dir before retrying." >&2; exit 1' HUP INT TERM
+  if ! mkdir -- "$lock_dir"; then
+    echo "[ERROR] Cannot acquire hook installer lock at $lock_dir; do not steal it." >&2
+    return 1
+  fi
+  if ! cd -- "$lock_dir"; then
+    echo "[ERROR] Cannot enter acquired hook installer lock: $lock_dir" >&2
+    return 1
+  fi
+  install_worktree_hooks_locked "$wt_path" "$mode" "$hooks_dir" || rc=$?
+  if $retain_lock || [[ -L "$lock_dir" || ! "$lock_dir" -ef . ]] || ! rmdir -- "$lock_dir"; then
+    echo "[ERROR] Hook installer lock needs maintainer inspection: $lock_dir" >&2
+    return 1
+  fi
+  (( rc == 0 )) || return "$rc"
+  if [[ "$mode" == install ]]; then
+    echo "  Hooks:  pre-commit and pre-push verified at $hooks_dir"
+  fi
+)
+
+install_worktree_hooks_locked() {
+  local wt_path="$1" mode="$2" hooks_dir="$3" effective
+  effective=$(effective_common_hooks_dir "$wt_path") || return 1
+  if [[ "$effective" != "$hooks_dir" ]]; then
+    echo "[ERROR] Effective hooks path changed during lock acquisition." >&2
     return 1
   fi
 
@@ -468,7 +505,10 @@ install_worktree_hooks() {
     fi
   done
 
-  [[ "$mode" == check ]] && return 0
+  if [[ "$mode" == check ]]; then
+    [[ "$(effective_common_hooks_dir "$wt_path")" == "$hooks_dir" ]]
+    return $?
+  fi
   mkdir -p "$hooks_dir" || return 1
   local stage_dir failed="" cleanup_failed=false
   local -a pending=() published=()
@@ -519,20 +559,30 @@ install_worktree_hooks() {
       # identical bytes, is not mistaken for this invocation's file.
       if [[ ! -L "$dst" && "$dst" -ef "$stage_dir/$hook" ]]; then
         rm -- "$dst" || { echo "[ERROR] Could not roll back $dst; maintainer inspection required." >&2; cleanup_failed=true; }
+      else
+        echo "[ERROR] Rollback ownership cannot be verified for $dst; leaving it untouched." >&2
+        cleanup_failed=true
       fi
     done
   fi
 
+  if [[ "$(effective_common_hooks_dir "$wt_path")" != "$hooks_dir" ]]; then
+    retain_lock=true
+    echo "[ERROR] Effective hooks path changed or is unreadable; preserving hook state and $stage_dir for inspection." >&2
+    return 1
+  fi
+
   if $cleanup_failed; then
+    retain_lock=true
     echo "[ERROR] Preserving staging files at $stage_dir for inspection." >&2
     return 1
   fi
   if ! rm -f -- "$stage_dir/pre-commit" "$stage_dir/pre-push" || ! rmdir -- "$stage_dir"; then
+    retain_lock=true
     echo "[ERROR] Could not clean hook staging directory $stage_dir." >&2
     return 1
   fi
-  [[ -z "$failed" ]] || return 1
-  echo "  Hooks:  pre-commit and pre-push verified at $hooks_dir"
+  [[ -z "$failed" ]]
 }
 
 # Reports the exact residue of a worktree that was created but whose #131 hook
@@ -551,53 +601,59 @@ report_incomplete_worktree_setup() {
 }
 
 verify_worktree_upstream() {
-  local wt_path="$1"
-  local branch="${2:-$(git -C "$wt_path" symbolic-ref --quiet --short HEAD 2>/dev/null || true)}"
-  local merge_ref remote
-  if [[ -z "$branch" ]]; then
-    echo "[ERROR] Cannot verify upstream: $wt_path is not on a local branch" >&2
+  local wt_path="$1" branch="$2" mode="${3:-optional}"
+  local ref merge_ref remote merge_rc=0 remote_rc=0
+  if ! ref=$(git -C "$wt_path" symbolic-ref --quiet HEAD) || [[ "$ref" != "refs/heads/$branch" ]]; then
+    echo "[ERROR] Cannot verify checkout on $branch." >&2
     return 1
   fi
-
-  merge_ref=$(git -C "$wt_path" config --get "branch.$branch.merge" 2>/dev/null || true)
-  remote=$(git -C "$wt_path" config --get "branch.$branch.remote" 2>/dev/null || true)
-  if [[ "$merge_ref" == refs/heads/develop || "$merge_ref" == refs/heads/uat || "$merge_ref" == refs/heads/main || "$merge_ref" == refs/heads/master ]]; then
-    echo "[ERROR] Refusing protected upstream for $branch: $remote/$merge_ref" >&2
-    git -C "$wt_path" config --unset "branch.$branch.remote" 2>/dev/null || true
-    git -C "$wt_path" config --unset "branch.$branch.merge" 2>/dev/null || true
-  fi
-
   verify_worktree_push_config "$wt_path" "$branch" || return 1
-  if git -C "$wt_path" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-    git -C "$wt_path" branch --set-upstream-to="origin/$branch" "$branch" >/dev/null
-  else
-    git -C "$wt_path" config --unset "branch.$branch.remote" 2>/dev/null || true
-    git -C "$wt_path" config --unset "branch.$branch.merge" 2>/dev/null || true
+  # zsh preserves NUL delimiters, including empty and repeated records.
+  merge_ref=$(git -C "$wt_path" config -z --get-all "branch.$branch.merge" 2>/dev/null) || merge_rc=$?
+  remote=$(git -C "$wt_path" config -z --get-all "branch.$branch.remote" 2>/dev/null) || remote_rc=$?
+  if [[ "$mode" == optional && $merge_rc == 1 && $remote_rc == 1 && -z "$merge_ref$remote" ]]; then
+    return 0
+  fi
+  if [[ $merge_rc != 0 || $remote_rc != 0 || "$remote" != origin$'\0' ||
+        "$merge_ref" != "refs/heads/$branch"$'\0' ]]; then
+    echo "[ERROR] Cannot verify upstream: expected exactly one origin/$branch tracking pair; configuration was not changed." >&2
+    return 1
+  fi
+  if ! git -C "$wt_path" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    echo "[ERROR] Cannot verify local origin/$branch; first publication is not supported by push-check." >&2
+    return 1
   fi
 }
 
 cmd_push_check() {
-  local wt_path="${1:-.}"
-  local branch merge_ref remote
-
-  if [[ ! -d "$wt_path" ]]; then
-    echo "[ERROR] Worktree path does not exist: $wt_path" >&2
+  local wt_path="${1:-.}" ref branch push_mode hooks_dir lock_dir hook dst
+  if ! ref=$(git -C "$wt_path" symbolic-ref --quiet HEAD) || [[ "$ref" != refs/heads/?* ]]; then
+    echo "[ERROR] Push blocked: no verified local branch." >&2
     return 1
   fi
-  branch=$(git -C "$wt_path" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
-  merge_ref=$(git -C "$wt_path" config --get "branch.$branch.merge" 2>/dev/null || true)
-  remote=$(git -C "$wt_path" config --get "branch.$branch.remote" 2>/dev/null || true)
-  verify_worktree_push_config "$wt_path" "$branch" || return 1
-  if [[ -z "$branch" || "$remote" != origin || "$merge_ref" != "refs/heads/$branch" ]]; then
-    echo "[ERROR] Push blocked: $branch must track origin/$branch." >&2
-    echo "       Set the feature upstream explicitly after its remote branch exists; never push to a protected branch." >&2
+  branch=${ref#refs/heads/}
+  if ! verify_worktree_upstream "$wt_path" "$branch" required; then
+    echo "[ERROR] Push blocked: upstream and push overrides could not be verified." >&2
     return 1
   fi
-  if ! git -C "$wt_path" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-    echo "[ERROR] Push blocked: origin/$branch does not exist locally; establish the feature remote explicitly first" >&2
+  if ! push_mode=$(git -C "$wt_path" config -z --get push.default 2>/dev/null) || [[ "$push_mode" != nothing$'\0' ]]; then
+    echo "[ERROR] Cannot verify effective push.default=nothing." >&2
     return 1
   fi
-  echo "[OK] Push upstream verified: $branch -> origin/$branch"
+  hooks_dir=$(effective_common_hooks_dir "$wt_path") || return 1
+  lock_dir="${hooks_dir%/hooks}/.oelite-hooks.lock"
+  for hook in pre-commit pre-push; do
+    dst="$hooks_dir/$hook"
+    if [[ -L "$dst" || ! -f "$dst" || ! -x "$dst" ]] || ! cmp -s "$SCRIPT_DIR/hooks/$hook" "$dst"; then
+      echo "[ERROR] Push blocked: effective $hook is missing or does not match the executable guard." >&2
+      return 1
+    fi
+  done
+  if [[ -e "$lock_dir" || -L "$lock_dir" || "$(effective_common_hooks_dir "$wt_path")" != "$hooks_dir" ]]; then
+    echo "[ERROR] Push blocked: hook installation is incomplete, active, or the effective path changed." >&2
+    return 1
+  fi
+  echo "[OK] Local push prerequisites verified for $branch; this does not authorize a push or verify server protection."
 }
 
 worktree_path() {
@@ -1365,18 +1421,16 @@ cmd_worktree_create() {
     return 1
   fi
 
-  local owner_name
-  owner_name=$(get_agent_name "$owner")
-  local owner_email
-  owner_email=$(get_agent_email "$owner")
-
-  if ! git -C "$wt_path" config --worktree user.name "$owner_name" ||
+  local owner_name owner_email
+  if ! owner_name=$(get_agent_name "$owner") || ! owner_email=$(get_agent_email "$owner") ||
+     [[ -z "$owner_name" || -z "$owner_email" ]] ||
+     ! git -C "$wt_path" config --worktree user.name "$owner_name" ||
      ! git -C "$wt_path" config --worktree user.email "$owner_email"; then
     report_incomplete_worktree_setup "$wt_path" "worktree owner identity configuration failed" "$branch"
     return 1
   fi
 
-  if ! printf '%s\n' "$owner" > "$wt_path/.git-worktree-owner"; then
+  if ! (setopt noclobber; printf '%s\n' "$owner" > "$wt_path/.git-worktree-owner"); then
     report_incomplete_worktree_setup "$wt_path" "could not write .git-worktree-owner" "$branch"
     return 1
   fi
@@ -1398,8 +1452,12 @@ cmd_worktree_create() {
     return 1
   fi
   # Do not write a scope anchor or modify .gitignore until the hooks verify.
-  if ! cat > "$wt_path/.oe-scope" <<OE_SCOPE
-# OElite Worktree Scope — auto-generated by worktree-create
+  local scope_content created_at
+  if ! created_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ"); then
+    report_incomplete_worktree_setup "$wt_path" "could not determine scope creation time" "$branch"
+    return 1
+  fi
+  scope_content="# OElite Worktree Scope — auto-generated by worktree-create
 # This file is NOT committed (gitignored). It is a per-worktree context anchor.
 # After context compaction, read this file to restore your working scope.
 AGENT=$agent
@@ -1412,9 +1470,8 @@ GITLAB_PROJECT=$gitlab_project
 TASK_TYPE=
 ISSUE=$issue
 TASK_DESCRIPTION=
-CREATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-OE_SCOPE
-  then
+CREATED_AT=$created_at"
+  if ! (setopt noclobber; printf '%s\n' "$scope_content" > "$wt_path/.oe-scope"); then
     report_incomplete_worktree_setup "$wt_path" "could not write .oe-scope" "$branch"
     return 1
   fi
@@ -1424,6 +1481,20 @@ OE_SCOPE
       report_incomplete_worktree_setup "$wt_path" "could not append .oe-scope to .gitignore" "$branch"
       return 1
     }
+  fi
+
+  # Final read-back: reread persisted metadata and require an exact match with
+  # the requested task; existence or a stale file is not success.
+  local identity_name identity_email
+  if [[ -L "$wt_path/.git-worktree-owner" || ! -f "$wt_path/.git-worktree-owner" ||
+        -L "$wt_path/.oe-scope" || ! -f "$wt_path/.oe-scope" ]] ||
+     ! cmp -s "$wt_path/.git-worktree-owner" <(print -r -- "$owner") ||
+     ! cmp -s "$wt_path/.oe-scope" <(print -r -- "$scope_content") ||
+     ! identity_name=$(git -C "$wt_path" config -z --get user.name) || [[ "$identity_name" != "$owner_name"$'\0' ]] ||
+     ! identity_email=$(git -C "$wt_path" config -z --get user.email) || [[ "$identity_email" != "$owner_email"$'\0' ]] ||
+     ! grep -Fxq '.oe-scope' "$wt_path/.gitignore"; then
+    report_incomplete_worktree_setup "$wt_path" "final metadata verification failed" "$branch"
+    return 1
   fi
 
   if [[ "$owner" != "$agent" ]]; then

@@ -321,15 +321,16 @@ unset -f api_post
 # ────────────────────────────────────────────────────────────────────
 # #114 method, endpoint, and error assertions run with the #166 fixture below.
 
-print "\nTEST 20 (#1809): upstream verification removes protected tracking"
+print "\nTEST 20 (#131): upstream verification refuses protected tracking"
 git -C "$TMPROOT" worktree add -q -b feature/upstream-unsafe "$TMPROOT/.worktrees/unsafe-1809"
 git -C "$TMPROOT" config branch.feature/upstream-unsafe.remote origin
 git -C "$TMPROOT" config branch.feature/upstream-unsafe.merge refs/heads/develop
-verify_worktree_upstream "$TMPROOT/.worktrees/unsafe-1809" feature/upstream-unsafe
-if [[ -z "$(git -C "$TMPROOT" config --get branch.feature/upstream-unsafe.merge || true)" ]]; then
-  pass "protected upstream is removed during worktree verification"
+RC=0; OUT="$(verify_worktree_upstream "$TMPROOT/.worktrees/unsafe-1809" feature/upstream-unsafe 2>&1)" || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *'expected exactly one origin/feature/upstream-unsafe tracking pair'* &&
+      "$(git -C "$TMPROOT" config --get branch.feature/upstream-unsafe.merge || true)" == refs/heads/develop ]]; then
+  pass "protected upstream is refused and preserved for maintainer reconciliation"
 else
-  fail "protected upstream remains configured"
+  fail "protected upstream not refused/preserved (rc=$RC, out=$OUT, merge=$(git -C "$TMPROOT" config --get branch.feature/upstream-unsafe.merge || true))"
 fi
 
 print "\nTEST 21 (#1809): push-check fails closed without a same-branch upstream"
@@ -345,7 +346,13 @@ git -C "$TMPROOT" worktree add -q -b feature/upstream-safe "$TMPROOT/.worktrees/
 git -C "$TMPROOT" update-ref refs/remotes/origin/feature/upstream-safe HEAD
 git -C "$TMPROOT" config branch.feature/upstream-safe.remote origin
 git -C "$TMPROOT" config branch.feature/upstream-safe.merge refs/heads/feature/upstream-safe
-if cmd_push_check "$TMPROOT/.worktrees/safe-1809" >/dev/null 2>&1; then
+safe_wt="$TMPROOT/.worktrees/safe-1809"
+install_worktree_hooks "$safe_wt" >/dev/null
+RC=0; OUT=$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default GIT_CONFIG_VALUE_0=simple cmd_push_check "$safe_wt" 2>&1) || RC=$?
+[[ $RC == 1 && "$OUT" == *'effective push.default=nothing'* ]] &&
+  pass 'effective non-nothing push mode is refused' || fail "push mode: $OUT"
+git -C "$TMPROOT" config push.default nothing
+if cmd_push_check "$safe_wt" >/dev/null 2>&1; then
   pass "same-branch origin upstream passes push verification"
 else
   fail "same-branch origin upstream was rejected"
@@ -446,6 +453,74 @@ next_oid=$(git -C "$wt" -c user.name=Fixture -c user.email=fixture@example.inval
   commit-tree "${base_oid}^{tree}" -p "$base_oid" -m forward)
 zero_oid=$(printf '%0*d' "${#base_oid}" 0)
 feature_tuple="HEAD $next_oid refs/heads/feature/131-test"
+
+# Simulate a successful scope write that persisted the wrong issue.
+create_with_corrupt_scope() (
+  printf() {
+    if [[ "$1" == '%s\n' && "${2:-}" == '# OElite Worktree Scope'* ]]; then
+      builtin printf '%s\n' "${2/ISSUE=136/ISSUE=999}"
+    else
+      builtin printf "$@"
+    fi
+  }
+  create_fixture feature/136-meta 136
+)
+metadata_wt="$repo/.worktrees/ethan-136"
+RC=0; OUT=$(create_with_corrupt_scope 2>&1) || RC=$?
+if [[ $RC == 1 && "$OUT" == *'[INCOMPLETE]'*'final metadata verification failed'* &&
+      "$OUT" != *'[OK] Worktree created'* && -f "$metadata_wt/.git" ]] &&
+   grep -Fxq 'ISSUE=999' "$metadata_wt/.oe-scope"; then
+  pass 'scope read-back refuses corrupted metadata and preserves the checkout'
+else
+  fail "scope read-back: rc=$RC, output=$OUT"
+fi
+
+# Invoke a second real installer from the linked checkout during publication.
+# The fixture callback keeps the first installer paused without a timing race.
+lock_repo="$TMPROOT/lockshare"
+git init -q -b develop "$lock_repo"
+git -C "$lock_repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm base --allow-empty
+lock_wt="$lock_repo/.worktrees/ethan-134"
+git -C "$lock_repo" worktree add -q --detach "$lock_wt"
+lock_hooks="$lock_repo/.git/hooks"
+lock_dir="$lock_repo/.git/.oelite-hooks.lock"
+with_contender() (
+  python3() {
+    if [[ "${4:-}" == "$lock_hooks/pre-push" ]]; then
+      local contender_rc=0 contender_out
+      contender_out=$(install_worktree_hooks "$lock_wt" 2>&1) || contender_rc=$?
+      [[ $contender_rc == 1 && "$contender_out" == *'Cannot acquire hook installer lock'* &&
+         -d "$lock_dir" && -x "$lock_hooks/pre-commit" && ! -e "$lock_hooks/pre-push" ]] || return 1
+      print 'contender refused'
+    fi
+    command python3 "$@"
+  }
+  install_worktree_hooks "$lock_repo"
+)
+RC=0; OUT=$(with_contender 2>&1) || RC=$?
+[[ $RC == 0 && "$OUT" == *'contender refused'* && ! -e "$lock_dir" &&
+   -x "$lock_hooks/pre-commit" && -x "$lock_hooks/pre-push" ]] &&
+  pass 'linked worktree contends during publication; first installer completes' || fail "lock contention: $OUT"
+
+# Isolated config change after the second link: do not claim success, write
+# to the new path, or discard the old path's staging and lock evidence.
+rm -- "$lock_hooks/pre-commit" "$lock_hooks/pre-push"
+with_changed_path() (
+  python3() {
+    command python3 "$@" || return 1
+    if [[ "${4:-}" == "$lock_hooks/pre-push" ]]; then
+      git -C "$lock_repo" config core.hooksPath "$lock_repo/custom-hooks"
+    fi
+  }
+  install_worktree_hooks "$lock_repo"
+)
+RC=0; OUT=$(with_changed_path 2>&1) || RC=$?
+path_residue=("$lock_hooks"/.oelite-hooks.*(N/))
+[[ $RC == 1 && "$OUT" == *'Effective hooks path changed or is unreadable'* &&
+   "$OUT" != *'Hooks: '* && -d "$lock_dir" && ${#path_residue} == 1 &&
+   -x "$lock_hooks/pre-commit" && -x "$lock_hooks/pre-push" && ! -e "$lock_repo/custom-hooks" ]] &&
+  pass 'effective path change retains lock and staging evidence without success' || fail "effective path change: $OUT"
+
 check_hook() {
   local label="$1" expect="$2" input="$3" rc=0 out
   out=$(cd "$wt" && printf '%s' "$input" | OELITE_HUMAN=1 "$hooks/pre-push" 2>&1) || rc=$?
