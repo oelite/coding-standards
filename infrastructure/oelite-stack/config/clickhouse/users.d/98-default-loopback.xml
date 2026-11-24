@@ -1,0 +1,32 @@
+<clickhouse>
+    <!-- coding-standards #37 Phase 3: loopback-only `default` bootstrap account. -->
+    <!-- -->
+    <!-- Why: with CLICKHOUSE_SKIP_USER_SETUP=1 set on the oelite-clickhouse -->
+    <!-- service (docker-compose.shared.yml), the image entrypoint no longer -->
+    <!-- removes or replaces the stock users.xml `default` user. The stock -->
+    <!-- definition allows ::/0 networks with an empty password, and the dev -->
+    <!-- stack publishes 8123/9000 on all interfaces — an unacceptable shape -->
+    <!-- even on a developer machine. This file re-declares `default` with -->
+    <!-- loopback-only networks so the bootstrap account (which keeps -->
+    <!-- access_management=1 for first-init recovery and the #37 migration -->
+    <!-- window) is reachable only from inside the container / localhost. -->
+    <!-- -->
+    <!-- Interplay with the pre-migration XML branch: the entrypoint's -->
+    <!-- users.d/default-user.xml re-declares `default remove="remove"`, which -->
+    <!-- supersedes this node — under that branch `default` does not exist and -->
+    <!-- this file is inert. Under CLICKHOUSE_SKIP_USER_SETUP=1 this node is -->
+    <!-- the effective `default` definition. -->
+    <!-- -->
+    <!-- K8s instances (UAT/Production) use their own secret-based admin -->
+    <!-- provisioning and deliberately do NOT mount this file (README § -->
+    <!-- "ClickHouse hardening on UAT / Production"). -->
+    <users>
+        <default>
+            <!-- User default is available only locally -->
+            <networks>
+                <ip>::1</ip>
+                <ip>127.0.0.1</ip>
+            </networks>
+        </default>
+    </users>
+</clickhouse>

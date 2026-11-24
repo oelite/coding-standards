@@ -186,6 +186,90 @@ same credentials used by health checks. Existing stacks with
 conflicting legacy ClickHouse user storage must be repaired through the approved
 credential-rotation procedure; this check never deletes volumes or access data.
 
+### ClickHouse admin user storage and credential rotation (issues #37, #152)
+
+**The image entrypoint regenerates the admin user from env on EVERY start.**
+The `clickhouse/clickhouse-server:26.5` entrypoint writes
+`/etc/clickhouse-server/users.d/default-user.xml` from
+`CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD` whenever it runs, defining the admin as
+an XML user (`users_xml` storage). XML-defined users are readonly from SQL —
+in-place `ALTER USER` fails — and the file is re-created on every container
+start, so a recreate would undo any manual user surgery. Consequences:
+
+- **Credential rotation is declarative**: replace the value of
+  `CLICKHOUSE_ADMIN_PASSWORD` in `.env`, then
+  `docker compose -f docker-compose.shared.yml up -d --force-recreate
+  oelite-clickhouse` (a plain `docker restart` re-runs the OLD baked-in env and
+  changes nothing). The named data volume is untouched. Never print the
+  password; compare SHA-256 fingerprints before/after.
+- **Correct SQL syntax for pre-computed credentials is
+  `IDENTIFIED WITH sha256_hash BY '<hex of password>'`** on 26.5 (the
+  parser rejects `sha256_hex_password`; accepted keywords are
+  `SHA256_PASSWORD`, `SHA256_HASH`, …).
+
+### ClickHouse admin user storage migration — users_xml → local_directory (#37 Phase 3)
+
+With `CLICKHOUSE_SKIP_USER_SETUP: "1"` (compose, verified against the 26.5
+entrypoint) the entrypoint skips the per-start XML seeding entirely, so the
+admin lives in `local_directory` access-control data persisted on the
+`oelite-clickhouse-data` volume and survives recreates. The stock `users.xml`
+`default` bootstrap account keeps `access_management=1` and is held to loopback
+by `config/clickhouse/users.d/98-default-loopback.xml` (mounted for the dev
+stack only; K8s instances use their own secret-based admin and do not mount it).
+
+Migration procedure for an existing stack (operator window, ~5 minutes):
+
+1. Before flipping the flag, create a break-glass SQL admin from the current
+   XML admin, authenticated by the CURRENT `.env` value (fingerprints only,
+   never the value):
+   ```sql
+   CREATE USER oelite_admin IDENTIFIED WITH sha256_hash BY '<sha256hex of .env CLICKHOUSE_ADMIN_PASSWORD>';
+   GRANT CURRENT GRANTS ON *.* TO oelite_admin WITH GRANT OPTION;
+   GRANT CREATE USER, ALTER USER, DROP USER, CREATE ROLE, ALTER ROLE, DROP ROLE, IMPERSONATE ON * TO oelite_admin WITH GRANT OPTION;
+   GRANT ACCESS MANAGEMENT ON *.* TO oelite_admin;
+   ```
+   (Bare `GRANT ALL ON *.*` is refused to the XML admin — it lacks
+   `NAMED COLLECTION ADMIN` itself; `GRANT CURRENT GRANTS` mirrors its grant
+   set exactly. Verify parity: `SHOW GRANTS FOR oelite` vs
+   `SHOW GRANTS FOR oelite_admin` with the username normalized.)
+2. Ensure `CLICKHOUSE_SKIP_USER_SETUP: "1"` is in the compose service (merged
+   #37 Phase 3 MR), then `docker compose -f docker-compose.shared.yml up -d
+   --force-recreate oelite-clickhouse`. No XML user is generated; the
+   `users_xml` `oelite` disappears; `oelite_admin` (and any prior
+   `local_directory` users) persist via the data volume. The compose
+   healthcheck reports unhealthy during this interim (the in-container client
+   rides `CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD` from env, and `oelite` does
+   not exist yet) — bounded to the minutes until step 3 completes.
+3. Recreate `oelite` in `local_directory`, authenticated by the `.env` value
+   (via the break-glass admin, or the loopback `default` bootstrap account —
+   both hold access management):
+   ```sql
+   CREATE USER oelite IDENTIFIED WITH sha256_hash BY '<sha256hex of .env CLICKHOUSE_ADMIN_PASSWORD>';
+   GRANT CURRENT GRANTS ON *.* TO oelite WITH GRANT OPTION;
+   GRANT CREATE USER, ALTER USER, DROP USER, CREATE ROLE, ALTER ROLE, DROP ROLE, IMPERSONATE ON * TO oelite WITH GRANT OPTION;
+   GRANT ACCESS MANAGEMENT ON *.* TO oelite;
+   ```
+   Derive the hex inside the container or pipe it via stdin; never place the
+   password on a command line.
+4. Verify the end state, then clean up:
+   ```bash
+   docker exec oelite-clickhouse clickhouse-client --query \
+     "SELECT name, storage FROM system.users"   # exactly one oelite → local_directory
+   ./scripts/init-clickhouse-users.sh           # green against the .env value
+   ./oelite-stack.sh health                     # all OK incl. drift check
+   ```
+   then `DROP USER oelite_admin;` (break-glass no longer needed).
+5. Rollback: remove/revert the flag and force-recreate — the XML `oelite`
+   returns on the `.env` value (the pre-migration working shape). Never try to
+   `ALTER` the XML copy (readonly); if a duplicate `oelite` ever coexists
+   (XML + local_directory), keep the break-glass admin alive until the SQL
+   copy is verified, then resolve the duplicate through a recreate rather
+   than in-place edits.
+
+Fresh first-init under the flag needs no special path: `default` (loopback,
+`access_management=1`) is the bootstrap account — create `oelite` from the
+`.env` value with the step-3 statements, verify, done.
+
 ## Debug / Monitoring UIs
 
 The stack wrapper enables `--profile ui` **by default**. Use `--no-ui` to omit the

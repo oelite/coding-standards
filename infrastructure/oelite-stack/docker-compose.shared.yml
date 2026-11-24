@@ -357,6 +357,22 @@ services:
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
       CLICKHOUSE_USER: ${CLICKHOUSE_ADMIN_USER:-oelite}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_ADMIN_PASSWORD}
+      # coding-standards #37 Phase 3 — skip the image entrypoint's per-start
+      # users.xml seeding (verified against the 26.5 entrypoint:
+      # CLICKHOUSE_SKIP_USER_SETUP=1 short-circuits users.d/default-user.xml
+      # generation entirely). Without it, the entrypoint re-creates the admin
+      # from CLICKHOUSE_USER/CLICKHOUSE_PASSWORD on EVERY start as an
+      # XML-defined user (users_xml storage), which is readonly from SQL —
+      # in-place ALTER USER is impossible and credential changes require a
+      # recreate (rotation = .env edit + force-recreate, never `docker
+      # restart`). With the skip enabled, the admin lives in local_directory
+      # access-control data persisted on the oelite-clickhouse-data volume
+      # (migration procedure: README § "ClickHouse admin user storage
+      # migration"). The stock users.xml `default` bootstrap account keeps
+      # access_management=1, so first-init recovery and the migration window
+      # can CREATE USER via it; 98-default-loopback.xml (volume mount below)
+      # holds that account to loopback while it exists.
+      CLICKHOUSE_SKIP_USER_SETUP: "1"
       # jemalloc page-return tuning. Must be set as process-start env: ClickHouse 26.5
       # ignores the <jemalloc> config block (verified empirically, issues/28).
       # background_thread:true makes decay run without waiting on app mallocs.
@@ -371,6 +387,15 @@ services:
     volumes:
       - oelite-clickhouse-data:/var/lib/clickhouse
       - ./scripts/init-clickhouse.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      # #37 Phase 3: loopback-only `default` bootstrap account. With
+      # CLICKHOUSE_SKIP_USER_SETUP=1 (above) the entrypoint no longer removes
+      # `default`, and the stock users.xml definition allows ::/0 with an
+      # empty password while 8123/9000 publish on all interfaces. This mount
+      # restricts `default` to loopback for the dev stack (under the
+      # pre-migration XML branch it is superseded by default-user.xml, which
+      # removes `default`; K8s instances use their own secret-based admin and
+      # do NOT mount this file).
+      - ./config/clickhouse/users.d/98-default-loopback.xml:/etc/clickhouse-server/users.d/98-default-loopback.xml:ro
       # Deterministic, memory-bounded ClickHouse config (no more 0.9x auto-heuristic).
       # See issue INFRA-1279 / https://code.phanes.ltd/oelite/coding-standards/-/issues/27
       # ── HARD RULE (owner-declared 2026-11-14): ClickHouse MINIMUM 4 GiB RAM. ──
