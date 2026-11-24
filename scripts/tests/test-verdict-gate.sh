@@ -4,9 +4,13 @@
 # Covers the refusal/allow matrix of the `mr-merge --verdict-gate` classifier
 # (mr_merge_verdict_gate) and the command-level integration points, with NO
 # network access and NO live merges:
-#   * classifier-level: fixture notes JSON files only
+#   * classifier-level: fixture notes JSON page files only
 #   * command-level: cmd_mr_merge with stubbed api_get/api_put, asserting the
 #     verdict gate fires before any merge PUT and existing axes are unchanged
+#
+# Classifier signature (post-#173 fix round):
+#   mr_merge_verdict_gate <expected-sha> <page1.json> [page2.json ...]
+#   mr_merge_verdict_gate --page-count <page.json>   (prints note count)
 #
 # Run from anywhere:
 #   coding-standards/scripts/tests/test-verdict-gate.sh
@@ -15,6 +19,7 @@ set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
 WRAPPER="$SCRIPT_DIR/../oelite-gitlab.sh"
+FIXTURES="$SCRIPT_DIR/fixtures"
 
 PASS=0
 FAIL=0
@@ -42,9 +47,9 @@ note() { # id created author body
 
 # The classifier follows the mr_merge_gate convention: it exits 0 and prints
 # `REFUSE ...` on refusal, `PROCEED` on allowance. gate() captures both.
-gate() {
-  local file="$1" sha="$2"
-  mr_merge_verdict_gate "$file" "$sha" 2>/dev/null
+gate() { # sha page...
+  local sha="$1"; shift
+  mr_merge_verdict_gate "$sha" "$@" 2>/dev/null
 }
 
 gate_refuses() { # fixture-output expected-refusal-line label
@@ -65,7 +70,16 @@ gate_allows() { # fixture-output label
   fi
 }
 
-fixture() { # write args to a notes JSON file, print path
+gate_blocks() { # fixture-output label  (any REFUSE, i.e. not PROCEED)
+  local out="$1" label="$2"
+  if [[ "$out" == REFUSE* ]]; then
+    pass "$label"
+  else
+    fail "$label (got: $out)"
+  fi
+}
+
+fixture() { # write args to a notes JSON page file, print path
   local out_path="$TMPROOT/notes-$$.json"
   python3 - "$@" > "$out_path" <<'PY'
 import json, sys
@@ -79,105 +93,105 @@ print "\nPart A — classifier (offline, fixture notes only)"
 
 # A1: HOLD at the reviewed SHA blocks.
 F=$(fixture "$(note 11 2026-11-24T10:00:00Z maya.phanes '## HOLD: CI-conditional security hold')")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict 11 maya HOLD' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 11 maya HOLD' \
   "A1 HOLD at the reviewed SHA blocks (names note, reviewer, verdict)"
 
 # A2: HOLD then a later PASS by the same reviewer at the same SHA allows.
 F=$(fixture \
   "$(note 11 2026-11-24T10:00:00Z maya.phanes '## HOLD')" \
   "$(note 12 2026-11-24T11:00:00Z maya.phanes '## PASS')")
-gate_allows "$(gate "$F" "$REVIEWED_SHA")" \
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "A2 HOLD then later PASS by same reviewer allows (latest wins)"
 
 # A3: PASS then a later HOLD by the same reviewer blocks (latest wins).
 F=$(fixture \
   "$(note 11 2026-11-24T10:00:00Z maya.phanes '## PASS')" \
   "$(note 12 2026-11-24T11:00:00Z maya.phanes '## HOLD')")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict 12 maya HOLD' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 12 maya HOLD' \
   "A3 PASS then later HOLD by same reviewer blocks (latest wins)"
 
 # A4: HOLD scoped to an older SHA does not bind a new head.
 F=$(fixture "$(note 11 2026-11-24T10:00:00Z maya.phanes "## HOLD at $OLD_SHA")")
-gate_allows "$(gate "$F" "$REVIEWED_SHA")" \
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "A4 HOLD citing an older SHA does not block the new head"
 
 # A5: CONDITIONAL without evidenced condition blocks.
 F=$(fixture "$(note 21 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL: merge only after E2E evidence')")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict 21 olivia CONDITIONAL' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 21 olivia CONDITIONAL' \
   "A5 CONDITIONAL without evidenced condition blocks"
 
-# A6: explicit authorization naming reviewer, verdict and SHA allows.
+# A6: explicit authorization (emma) naming reviewer, verdict and SHA allows.
 F=$(fixture \
   "$(note 21 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL: merge only after E2E evidence')" \
   "$(note 22 2026-11-24T11:30:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL at $REVIEWED_SHA after E2E evidence recorded.")")
-gate_allows "$(gate "$F" "$REVIEWED_SHA")" \
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "A6 explicit authorization (reviewer+verdict+SHA, postdates verdict) allows"
 
 # A7: authorization omitting the verdict token refuses.
 F=$(fixture \
   "$(note 21 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL')" \
   "$(note 22 2026-11-24T11:30:00Z emma.phanes "AUTHORIZATION: clears olivia at $REVIEWED_SHA.")")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict 21 olivia CONDITIONAL' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 21 olivia CONDITIONAL' \
   "A7 authorization omitting the verdict token refuses"
 
 # A8: authorization omitting the SHA refuses.
 F=$(fixture \
   "$(note 21 2026-11-24T10:00:00Z maya.phanes '## HOLD')" \
   "$(note 22 2026-11-24T11:30:00Z emma.phanes 'AUTHORIZATION: clears maya HOLD.')")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict 21 maya HOLD' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 21 maya HOLD' \
   "A8 authorization omitting the reviewed SHA refuses"
 
 # A9: authorization predating the verdict refuses.
 F=$(fixture \
   "$(note 22 2026-11-24T09:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")" \
   "$(note 23 2026-11-24T10:00:00Z maya.phanes '## HOLD')")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict 23 maya HOLD' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 23 maya HOLD' \
   "A9 authorization predating the verdict refuses"
 
 # A10: verdict by an author outside the roster fails closed.
 F=$(fixture "$(note 31 2026-11-24T10:00:00Z daniel.phanes '## HOLD')")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict_unknown_reviewer 31 daniel' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 31 daniel' \
   "A10 verdict by an unknown reviewer fails closed"
 
 # A11: a note stating two distinct verdicts is ambiguous and fails closed.
 F=$(fixture "$(note 32 2026-11-24T10:00:00Z grace.phanes '## HOLD
 ## PASS on the shell layer.')")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict_ambiguous 32' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 32' \
   "A11 ambiguous verdict text fails closed"
 
 # A12: no verdict statements (empty notes) proceed — no contradicting verdict.
 F=$(fixture "$(note 41 2026-11-24T10:00:00Z grace.phanes 'Looks good to me, thanks.')")
-gate_allows "$(gate "$F" "$REVIEWED_SHA")" \
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "A12 notes without verdict statements proceed"
 
 # A13: malformed notes evidence fails closed.
 printf 'not json at all' > "$TMPROOT/bad.json"
-gate_refuses "$(gate "$TMPROOT/bad.json" "$REVIEWED_SHA")" 'REFUSE verdict_notes_malformed' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$TMPROOT/bad.json")" 'REFUSE verdict_notes_malformed' \
   "A13 malformed notes evidence fails closed"
 
-# A14: a truncated (full-page) note history fails closed.
-python3 - > "$TMPROOT/full.json" <<PY
+# A14: note history beyond the 1000-note cap fails closed.
+python3 - > "$TMPROOT/cap.json" <<PY
 import json
 print(json.dumps([{"id": i, "system": False, "created_at": "2026-11-24T10:00:00Z",
                    "author": {"username": "grace.phanes"}, "body": "note %d" % i}
-                  for i in range(100)]))
+                  for i in range(1001)]))
 PY
-gate_refuses "$(gate "$TMPROOT/full.json" "$REVIEWED_SHA")" 'REFUSE verdict_notes_truncated' \
-  "A14 truncated note history fails closed"
+gate_refuses "$(gate "$REVIEWED_SHA" "$TMPROOT/cap.json")" 'REFUSE verdict_notes_truncated' \
+  "A14 note history beyond the 1000-note cap fails closed"
 
 # A15: CHANGES REQUESTED blocks; clearing vocabulary allows.
 F=$(fixture "$(note 51 2026-11-24T10:00:00Z grace.phanes 'Verdict: CHANGES REQUESTED')")
-gate_refuses "$(gate "$F" "$REVIEWED_SHA")" 'REFUSE verdict 51 grace CHANGES REQUESTED' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 51 grace CHANGES REQUESTED' \
   "A15 CHANGES REQUESTED blocks"
 F=$(fixture "$(note 52 2026-11-24T10:00:00Z grace.phanes 'Verdict: APPROVED')")
-gate_allows "$(gate "$F" "$REVIEWED_SHA")" "A15b APPROVED clears"
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" "A15b APPROVED clears"
 F=$(fixture "$(note 53 2026-11-24T10:00:00Z marcus.phanes '## CLEARED: architecture concern resolved')")
-gate_allows "$(gate "$F" "$REVIEWED_SHA")" "A15c CLEARED clears"
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" "A15c CLEARED clears"
 
 # A16: an explicit superseded marker makes the verdict non-binding.
 F=$(fixture "$(note 61 2026-11-24T10:00:00Z maya.phanes '## HOLD
-Superseded: replaced by the PASS recorded after the sanctioned retry.')")
-gate_allows "$(gate "$F" "$REVIEWED_SHA")" "A16 explicit superseded marker honoured"
+Superseded: HOLD')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" "A16 explicit superseded marker honoured"
 
 # A17: system notes are ignored even when they contain verdict-like text.
 python3 - > "$TMPROOT/sys.json" <<PY
@@ -185,7 +199,164 @@ import json
 print(json.dumps([{"id": 71, "system": True, "created_at": "2026-11-24T10:00:00Z",
                    "author": {"username": "maya.phanes"}, "body": "## HOLD"}]))
 PY
-gate_allows "$(gate "$TMPROOT/sys.json" "$REVIEWED_SHA")" "A17 system notes ignored"
+gate_allows "$(gate "$REVIEWED_SHA" "$TMPROOT/sys.json")" "A17 system notes ignored"
+
+# A18: a durable HOLD cannot be withdrawn by a superseded marker (W6 implemented).
+F=$(fixture "$(note 81 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Durable: yes
+Superseded: replaced by the PASS recorded after the sanctioned retry.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 81 maya HOLD' \
+  "A18 durable HOLD ignores superseded marker (W6 implemented)"
+
+# A19: a durable HOLD is still cleared by a later verdict from the same reviewer
+# (latest wins), so durable cannot deadlock the MR.
+F=$(fixture \
+  "$(note 81 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Durable: yes')" \
+  "$(note 82 2026-11-24T11:00:00Z maya.phanes '## PASS')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A19 durable HOLD cleared by later PASS from same reviewer (no deadlock)"
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A2 — B1: real !183 house-style verdict notes (verbatim replay)"
+
+# Grace B1: the four real predecessor !183 verdict notes must classify as
+# blocking (HOLD / CHANGES REQUESTED), never PROCEED. Replayed verbatim from
+# scripts/tests/fixtures/verdict-gate-183-replay.json, each against the SHA it
+# cites (SHA scoping), plus the combined history.
+REPLAY="$FIXTURES/verdict-gate-183-replay.json"
+if [[ ! -f "$REPLAY" ]]; then
+  fail "B1 replay fixture missing: $REPLAY"
+else
+  replay_one() { # id sha label
+    local id="$1" sha="$2" label="$3" page
+    page="$TMPROOT/replay-$id.json"
+    python3 - "$REPLAY" "$id" <<'PY' > "$page"
+import json, sys
+notes = json.load(open(sys.argv[1]))
+want = int(sys.argv[2])
+json.dump([n for n in notes if n["id"] == want], sys.stdout)
+PY
+    gate_blocks "$(gate "$sha" "$page")" "$label"
+  }
+  replay_one 121228 "$REVIEWED_SHA" "B1 maya 121228 (changes requested) blocks"
+  replay_one 121238 '0279d63026cffa048fe682e01204340d40e1d736' "B1 grace 121238 (HOLD) blocks"
+  replay_one 121293 '120149a7cf5075c18e131b816dff98debff70df9' "B1 olivia 121293 (offline PASS, approval withheld) blocks"
+  replay_one 121344 '120149a7cf5075c18e131b816dff98debff70df9' "B1 maya 121344 (HOLD) blocks"
+  gate_blocks "$(gate '120149a7cf5075c18e131b816dff98debff70df9' "$REPLAY")" \
+    "B1 combined !183 replay blocks (latest maya HOLD)"
+fi
+
+# B1b: markdown heading forms all classify HOLD (case-insensitive, decorated).
+for form in '## HOLD:' '## hold' '**HOLD**' '- HOLD:' '> HOLD:' '# hold'; do
+  F=$(fixture "$(note 80 2026-11-24T10:00:00Z maya.phanes "$form")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 80 maya HOLD' \
+    "B1b heading form [$form] classifies HOLD"
+done
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A3 — B2: vocabulary-exact verdict matching"
+
+F=$(fixture "$(note 90 2026-11-24T10:00:00Z grace.phanes 'Verdict: PASS')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" "B2 clean 'Verdict: PASS' clears"
+F=$(fixture "$(note 91 2026-11-24T10:00:00Z grace.phanes 'Verdict: PASSED pending tests')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 91' \
+  "B2 'Verdict: PASSED pending tests' is ambiguous (fail closed)"
+F=$(fixture "$(note 92 2026-11-24T10:00:00Z grace.phanes 'Verdict: PASS pending remediation')")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "B2 'Verdict: PASS pending remediation' does not clear"
+F=$(fixture "$(note 93 2026-11-24T10:00:00Z maya.phanes '## HOLD pending CI')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 93 maya HOLD' \
+  "B2 'HOLD pending ...' still withholds"
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A4 — AUTH-2: token boundaries and negation"
+
+F=$(fixture "$(note 100 2026-11-24T10:00:00Z grace.phanes 'BYPASSED')")
+if [[ "$(gate "$REVIEWED_SHA" "$F")" != *PASS* ]]; then
+  pass "AUTH-2 'BYPASSED' is not read as PASS"
+else
+  fail "AUTH-2 'BYPASSED' read as PASS"
+fi
+F=$(fixture "$(note 101 2026-11-24T10:00:00Z maya.phanes 'withhold')")
+if [[ "$(gate "$REVIEWED_SHA" "$F")" != *HOLD* ]]; then
+  pass "AUTH-2 standalone 'withhold' is not read as HOLD"
+else
+  fail "AUTH-2 standalone 'withhold' read as HOLD"
+fi
+F=$(fixture "$(note 102 2026-11-24T10:00:00Z maya.phanes 'We must not bypass the HOLD')")
+if [[ "$(gate "$REVIEWED_SHA" "$F")" != *PASS* ]]; then
+  pass "AUTH-2 'We must not bypass the HOLD' is not read as PASS"
+else
+  fail "AUTH-2 'We must not bypass the HOLD' read as PASS"
+fi
+F=$(fixture "$(note 103 2026-11-24T10:00:00Z maya.phanes 'NOT A HOLD — proceed')")
+if [[ "$(gate "$REVIEWED_SHA" "$F")" != *HOLD* ]]; then
+  pass "AUTH-2 'NOT A HOLD — proceed' is not read as HOLD"
+else
+  fail "AUTH-2 'NOT A HOLD — proceed' read as HOLD"
+fi
+F=$(fixture "$(note 104 2026-11-24T10:00:00Z grace.phanes 'no PASS granted')")
+if [[ "$(gate "$REVIEWED_SHA" "$F")" != *PASS* ]]; then
+  pass "AUTH-2 'no PASS granted' is not read as PASS"
+else
+  fail "AUTH-2 'no PASS granted' read as PASS"
+fi
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A5 — AUTH-1: authorization author provenance"
+
+HOLD_NOTE="$(note 1 2026-11-24T10:00:00Z maya.phanes '## HOLD')"
+AUTH_DANIEL="$(note 2 2026-11-24T11:00:00Z daniel.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")"
+AUTH_ETHAN="$(note 2 2026-11-24T11:00:00Z ethan.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")"
+AUTH_EMMA="$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")"
+AUTH_SELF="$(note 2 2026-11-24T11:00:00Z maya.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")"
+AUTH_SELF_OLD="$(note 2 2026-11-24T11:00:00Z maya.phanes "AUTHORIZATION: clears maya HOLD at $OLD_SHA")"
+
+F=$(fixture "$HOLD_NOTE" "$AUTH_DANIEL")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_authorization_untrusted 2 daniel' \
+  "AUTH-1 daniel-authored AUTHORIZATION ignored (fail closed naming it)"
+F=$(fixture "$HOLD_NOTE" "$AUTH_ETHAN")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_authorization_untrusted 2 ethan' \
+  "AUTH-1 ethan-authored AUTHORIZATION ignored (fail closed naming it)"
+F=$(fixture "$HOLD_NOTE" "$AUTH_EMMA")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "AUTH-1 emma-authored AUTHORIZATION accepted"
+F=$(fixture "$HOLD_NOTE" "$AUTH_SELF")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "AUTH-1 reviewer self-lift AUTHORIZATION accepted"
+F=$(fixture "$HOLD_NOTE" "$AUTH_SELF_OLD")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 1 maya HOLD' \
+  "AUTH-1 self-lift citing an older SHA does not clear the new head"
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A6 — B3: AUTHORIZATION anchoring and negation"
+
+F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: do NOT clear maya HOLD at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 1 maya HOLD' \
+  "B3 negated AUTHORIZATION does not clear"
+F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "The note says AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 1 maya HOLD' \
+  "B3 mid-line quoted AUTHORIZATION does not clear"
+F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B3 line-anchored clean AUTHORIZATION clears"
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A7 — B4: withdrawal markers are line-anchored"
+
+F=$(fixture "$(note 1 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Superseded: rejected — this HOLD still stands')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 1 maya HOLD' \
+  "B4 prose 'Superseded:' mention does not withdraw"
+F=$(fixture "$(note 1 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Superseded: HOLD')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B4 line-anchored 'Superseded: HOLD' withdraws"
+F=$(fixture "$(note 1 2026-11-24T10:00:00Z maya.phanes '## HOLD
+[superseded]')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B4 whole-line '[superseded]' marker withdraws"
 
 # ────────────────────────────────────────────────────────────────────
 print "\nPart B — command integration (cmd_mr_merge, stubbed transport, no network)"
@@ -196,7 +367,10 @@ server_sha="$REVIEWED_SHA"
 pipeline_status=success
 pipeline_sha="$server_sha"
 notes_fixture="$TMPROOT/none.json"
+notes_page2=""
+notes_full=0
 notes_http=200
+notes_page=0
 
 api_get() {
   print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
@@ -206,8 +380,21 @@ api_get() {
       _API_RESPONSE='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
       return 0 ;;
     */notes*)
+      notes_page=$((notes_page + 1))
       _API_STATUS="$notes_http"
-      _API_RESPONSE="$(<"$notes_fixture")"
+      if [[ "$notes_full" -eq 1 ]]; then
+        python3 - > "$TMPROOT/fullpage.json" <<'PY'
+import json
+print(json.dumps([{"id": i, "system": False, "created_at": "2026-11-24T10:00:00Z",
+                   "author": {"username": "grace.phanes"}, "body": "note %d" % i}
+                  for i in range(100)]))
+PY
+        _API_RESPONSE="$(<"$TMPROOT/fullpage.json")"
+      elif [[ -n "$notes_page2" && "$notes_page" -eq 2 ]]; then
+        _API_RESPONSE="$(<"$notes_page2")"
+      else
+        _API_RESPONSE="$(<"$notes_fixture")"
+      fi
       return 0 ;;
     *)
       _API_STATUS=200
@@ -225,21 +412,24 @@ print -r -- '[]' > "$TMPROOT/none.json"
 
 merge_run() {
   : > "$MERGE_CALL_LOG"
+  notes_page=0
   RC=0
   OUT=$(cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
 }
 
 # B1: HOLD with --verdict-gate refuses BEFORE the merge PUT.
 notes_fixture=$(fixture "$(note 11 2026-11-24T10:00:00Z maya.phanes '## HOLD')")
+notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
 if [[ $RC -ne 0 && "$OUT" == *'active HOLD verdict from maya (note 11)'* && "$OUT" == *'No merge sent.'* ]] &&
-   [[ "$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$MERGE_CALL_LOG")" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999 GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approvals GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&sort=asc&order_by=created_at" ]]; then
+   [[ "$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$MERGE_CALL_LOG")" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999 GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approvals GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=1&sort=asc&order_by=created_at" ]]; then
   pass "B1 HOLD blocks before the merge PUT (transport sequence exact, no PUT)"
 else
   fail "B1 got rc=$RC calls=$(cat "$MERGE_CALL_LOG") out=$OUT"
 fi
 
 # B2: same MR without --verdict-gate merges exactly as today (opt-in preserved).
+notes_fixture="$TMPROOT/none.json"; notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] && grep -q "PUT:" "$MERGE_CALL_LOG"; then
   pass "B2 without --verdict-gate behaviour unchanged (merge PUT sent)"
@@ -247,17 +437,18 @@ else
   fail "B2 got rc=$RC out=$OUT"
 fi
 
-# B3: HOLD then explicit authorization proceeds through the full command.
+# B3: HOLD then explicit authorization (emma) proceeds through the full command.
 notes_fixture=$(fixture \
   "$(note 11 2026-11-24T10:00:00Z maya.phanes '## HOLD')" \
   "$(note 12 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")")
+notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
 [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] \
   && pass "B3 explicit authorization proceeds end-to-end" \
   || fail "B3 got rc=$RC out=$OUT"
 
 # B4: notes endpoint failure fails closed before any PUT.
-notes_fixture="$TMPROOT/none.json"
+notes_fixture="$TMPROOT/none.json"; notes_page2=""; notes_full=0
 notes_http=500
 merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
 notes_http=200
@@ -276,7 +467,7 @@ else
 fi
 
 # B6: failed pipeline still requires the explicit override flag (unchanged).
-notes_fixture="$TMPROOT/none.json"
+notes_fixture="$TMPROOT/none.json"; notes_page2=""; notes_full=0
 pipeline_status=failed
 merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
 if [[ $RC -ne 0 && "$OUT" == *"head pipeline is 'failed' (not success)"* && "$OUT" == *'--i-understand-failed-pipeline'* ]]; then
@@ -292,11 +483,42 @@ pipeline_status=success
 
 # B7: verdict refusal does not disclose credential material.
 notes_fixture=$(fixture "$(note 11 2026-11-24T10:00:00Z maya.phanes '## HOLD')")
+notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
 if ! print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|stub-token'; then
   pass "B7 verdict refusal does not disclose PAT material"
 else
   fail "B7 verdict refusal disclosed credential material: $OUT"
+fi
+
+# B8: pagination — a full first page is followed by a second page (AUTH-3).
+notes_fixture="$TMPROOT/none.json"
+python3 - > "$TMPROOT/page1.json" <<'PY'
+import json
+print(json.dumps([{"id": i, "system": False, "created_at": "2026-11-24T10:00:00Z",
+                   "author": {"username": "grace.phanes"}, "body": "note %d" % i}
+                  for i in range(100)]))
+PY
+notes_fixture="$TMPROOT/page1.json"
+notes_page2=$(fixture "$(note 200 2026-11-24T11:00:00Z maya.phanes '## HOLD')")
+notes_full=0
+merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
+if [[ $RC -ne 0 && "$OUT" == *'active HOLD verdict from maya (note 200)'* ]] &&
+   [[ "$(grep -c 'notes?per_page=100&page=' "$MERGE_CALL_LOG")" -eq 2 ]]; then
+  pass "B8 pagination follows a full first page to a second page"
+else
+  fail "B8 got rc=$RC pages=$(grep -c 'notes?per_page=100&page=' "$MERGE_CALL_LOG") out=$OUT"
+fi
+
+# B9: pagination cap — 10 full pages fail closed with a remedy message.
+notes_fixture="$TMPROOT/none.json"; notes_page2=""
+notes_full=1
+merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
+notes_full=0
+if [[ $RC -ne 0 && "$OUT" == *'exceeds the 1000-note safety cap'* && "$OUT" == *'explicit authorization note'* ]] && ! grep -q "PUT:" "$MERGE_CALL_LOG"; then
+  pass "B9 pagination cap fails closed with a remedy message (no PUT)"
+else
+  fail "B9 got rc=$RC out=$OUT"
 fi
 
 print ""
