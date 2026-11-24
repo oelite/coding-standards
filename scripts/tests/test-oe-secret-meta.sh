@@ -161,6 +161,23 @@ assert_kubectl_args_not_contain "jsonpath"   "kubectl never asked for jsonpath"
 assert_kubectl_args_not_contain "--template" "kubectl never asked for --template"
 assert_kubectl_args_not_contain ".data.password" "kubectl never asked for a value field"
 
+# ═══ oe-secret-meta: DNS-1123 subdomain label validation ════════════════════
+# A dotted secret name must validate EVERY dot-separated label per DNS-1123:
+# alphanumeric first/last character, hyphens only inside, max 63 per label,
+# total max 253. Malformed subdomains must be refused before any kubectl call.
+print "── oe-secret-meta secret-name label validation ──"
+
+LONG_LABEL="$(printf 'a%.0s' {1..64})"   # one label of 64 chars (max is 63)
+(( ${#LONG_LABEL} == 64 )) || { fail "test fixture: 64-char label not built"; }
+
+assert_exit 0 "accepts valid multi-label subdomain (abc-1.def-ghi)" "$META" keys test-ns "abc-1.def-ghi"
+assert_exit 2 "rejects empty label (a..b)"        "$META" keys test-ns "a..b"
+assert_exit 2 "rejects label starting with hyphen (-a.b)" "$META" keys test-ns "-a.b"
+assert_exit 2 "rejects label ending with hyphen (a-.b)"   "$META" keys test-ns "a-.b"
+assert_exit 2 "rejects hyphen-after-dot label (a.-b)"     "$META" keys test-ns "a.-b"
+assert_exit 2 "rejects 64-char label"             "$META" keys test-ns "${LONG_LABEL}.b"
+assert_kubectl_args_not_contain "a..b" "malformed secret name never reached kubectl"
+
 # ── adversarial: try hard to make the wrapper emit a value ──
 print "── oe-secret-meta adversarial value-emission attempts ──"
 ADVERSARIAL=(

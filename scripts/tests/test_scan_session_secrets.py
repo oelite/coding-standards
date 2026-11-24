@@ -8,6 +8,7 @@ never appear in the scanner's combined output.
 """
 
 import base64
+import os
 import subprocess
 import sys
 import tempfile
@@ -171,6 +172,66 @@ class ScannerTests(unittest.TestCase):
             result = self.run_scanner(str(root))
         self.assertEqual(result.returncode, 0)
         self.assertIn("scanned 1 file(s)", result.stdout)
+
+    # ── fail-closed traversal (AC-1a: unreadable directory never silently passes)
+
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        "permission-denied traversal requires a non-root runner",
+    )
+    def test_unreadable_directory_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            locked = root / "locked"
+            locked.mkdir()
+            (root / "clean.log").write_bytes(b"clean\n")
+            # Plant a canary inside the unreadable directory: if traversal
+            # silently skipped it, the run would exit 0 with "scanned 1".
+            (locked / "hidden.log").write_bytes(b"FAKE_VALUE_DO_NOT_USE\n")
+            locked.chmod(0o000)
+            try:
+                result = self.run_scanner(str(root))
+            finally:
+                locked.chmod(0o755)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot traverse directory", result.stderr)
+        self.assertIn("locked", result.stderr)
+        self.assertNotIn("FAKE_VALUE_DO_NOT_USE", result.stderr)
+
+    # ── base64 minimum (AC-1b: short encoded canaries are caught) ─────────
+
+    def test_short_base64_encoded_canary_fails(self) -> None:
+        # b64 of the 21-byte canary is 28 chars: below the 32-char token
+        # threshold, so it must be caught by the base64-specific minimum.
+        encoded = base64.b64encode(b"FAKE_VALUE_DO_NOT_USE")
+        self.assertEqual(len(encoded), 28)
+        result = self.scan(b"captured=" + encoded)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("base64-decoded", result.stderr)
+        self.assertNotIn(encoded.decode(), result.stderr)
+
+    def test_plain_long_word_is_not_flagged_as_base64(self) -> None:
+        # Lowering the decode threshold must not flag ordinary prose.
+        result = self.scan(b"agent re-evaluated the plan internationalization-wise\n")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[PASS]", result.stdout)
+
+    # ── CI job fail-closed contract (AC-1c) ───────────────────────────────
+
+    def test_ci_job_fails_closed_on_missing_inputs(self) -> None:
+        # The checked-in CI job must refuse to run without both input
+        # directories (exit 2), never silently pass when a producer fails.
+        ci_yml = Path(__file__).resolve().parents[2] / ".gitlab-ci.yml"
+        text = ci_yml.read_text(encoding="utf-8")
+        start = text.index("scan-session-secrets:")
+        end = text.index("\n  rules:", start)
+        block = text[start:end]
+        self.assertIn('test -n "${OELITE_SESSION_TRANSCRIPTS_DIR:-}"', block)
+        self.assertIn('test -d "$OELITE_SESSION_TRANSCRIPTS_DIR"', block)
+        self.assertIn('test -n "${OELITE_MR_ARTIFACTS_DIR:-}"', block)
+        self.assertIn('test -d "$OELITE_MR_ARTIFACTS_DIR"', block)
+        self.assertEqual(block.count("exit 2"), 4)
+        self.assertIn("scripts/scan-session-secrets.py", block)
 
 
 if __name__ == "__main__":

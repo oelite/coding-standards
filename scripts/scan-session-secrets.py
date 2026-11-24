@@ -10,7 +10,9 @@ import argparse
 import base64
 import binascii
 import math
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -22,6 +24,40 @@ PATTERNS = (
     ("credential assignment", re.compile(rb"(?i)(?:password|client_secret|access_token)\s*[:=]\s*[\"']?[^\s\"']{12,}")),
 )
 TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])")
+# Encoded credentials start shorter than raw tokens: the canary encodes to 28
+# characters, so the base64 decode pass accepts runs from 16 characters while
+# the high-entropy pass keeps the 32-character threshold above.
+B64_TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{16,}(?![A-Za-z0-9+/=_-])")
+
+
+class DirectoryUnavailable(Exception):
+    """A directory could not be traversed; carries the path only, never OS detail."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path)
+        self.path = path
+
+
+def _walk_error(error: OSError) -> None:
+    # Fail closed: abort the whole traversal. OS error text is suppressed —
+    # it can embed file content.
+    raise DirectoryUnavailable(error.filename or "unknown path") from None
+
+
+def collect_files(root: Path) -> set[Path]:
+    files: set[Path] = set()
+    for current, _dirnames, filenames in os.walk(root, followlinks=False, onerror=_walk_error):
+        for name in filenames:
+            candidate = Path(current) / name
+            try:
+                info = os.lstat(candidate)
+            except OSError:
+                raise DirectoryUnavailable(str(candidate)) from None
+            if stat.S_ISLNK(info.st_mode):
+                continue  # symlinks are never followed
+            if stat.S_ISREG(info.st_mode):
+                files.add(candidate)
+    return files
 
 
 def has_high_entropy_token(data: bytes) -> bool:
@@ -44,7 +80,7 @@ def inspect(path: Path) -> list[str]:
     findings = [f"{path}: possible {label}" for label, pattern in PATTERNS if pattern.search(data)]
     if CANARY in data:
         findings.append(f"{path}: canary detected")
-    for encoded in TOKEN_RE.findall(data):
+    for encoded in B64_TOKEN_RE.findall(data):
         try:
             decoded = base64.b64decode(encoded + b"=" * (-len(encoded) % 4), validate=False)
         except (ValueError, binascii.Error):
@@ -71,7 +107,16 @@ def main() -> int:
         if path.is_file():
             files.add(path)
         elif path.is_dir():
-            files.update(p for p in path.rglob("*") if p.is_file() and not p.is_symlink())
+            try:
+                files.update(collect_files(path))
+            except DirectoryUnavailable as unavailable:
+                print(
+                    f"[ERROR] cannot traverse directory {unavailable.path}: "
+                    "unreadable or inaccessible (details suppressed); "
+                    "fix permissions and rerun",
+                    file=sys.stderr,
+                )
+                return 2
         else:
             print("[ERROR] input path is missing or not a regular file/directory", file=sys.stderr)
             return 2

@@ -29,7 +29,11 @@ oe-secret-meta inspect <namespace> <secret>   # type, age, annotations, key enco
 - All kubectl access uses `-o go-template` over metadata and key names only. Secret values
   (`.data.*` contents) are never printed; `inspect` shows only `len` (encoded byte size).
 - Namespace names are validated as DNS-1123 labels (dots are not allowed).
-  Secret names are validated as DNS-1123 subdomains (dots are allowed, up to 253 characters).
+  Secret names are validated as DNS-1123 subdomains: dots are allowed, but every
+  dot-separated label must itself be a valid DNS-1123 label (alphanumeric first
+  and last character, hyphens only inside, at most 63 characters) and the total
+  name is capped at 253 characters. Malformed shapes (`a..b`, `a.-b`, `-a.b`,
+  `a-.b`) and over-long labels are refused before any kubectl call.
 - Optional invocation audit log (metadata only — caller, timestamp, mode, ns, secret):
   set `OE_SECRET_META_AUDIT_LOG=<path>` (default `$TMPDIR/oe-secret-meta-audit.log`).
 - For testing without a cluster, point `OE_SECRET_META_KUBECTL` at a fake kubectl.
@@ -69,12 +73,15 @@ oe-kubectl-guard get pods -n prod -o yaml                 # exit 0, OK (not a se
 coding-standards/scripts/tests/test-oe-secret-meta.sh
 ```
 
-97 assertions (all passing) run against a **fixture-driven fake kubectl** on `PATH` —
+104 assertions (all passing) run against a **fixture-driven fake kubectl** on `PATH` —
 no cluster access, no real secrets. Coverage includes:
 
 - happy paths for all three subcommands (names / keys / metadata + sizes)
-- **20 refused-invocation cases** (every value-emitting flag shape) — each must exit 2
+- **19 refused-invocation cases** (every value-emitting flag shape) — each must exit 2
   AND never reach kubectl
+- secret-name label validation: every dot-separated label of a dotted secret
+  name is checked per DNS-1123 (empty labels, hyphen boundaries, over-long
+  labels refused before kubectl)
 - **10 adversarial value-emission attempts** (inline `=go-template=`, split-argument,
   semicolon-injection shapes) — each refused, output never contains the
   `FAKE_VALUE_DO_NOT_USE` canary
@@ -95,9 +102,17 @@ the file and finding category; it never prints matched values.
 
 Fail-closed contract: if either directory variable is unset, or either path is
 missing/unavailable at job time, the job exits non-zero (exit 2) — it never
-silently passes because a producing job failed to deliver its inputs. The job
-does not crawl the checkout or fetch artifacts itself; it only reads the two
-explicitly supplied directories. Local/manual runs are the same shape:
+silently passes because a producing job failed to deliver its inputs. **An input
+producer (pipeline job or integration) must supply both directories; until one
+is wired into the pipeline, the checked-in job fails on merge-request and
+`develop` pipelines by design.** Traversal is fail-closed as well: a directory
+that cannot be read aborts the run (exit 2, path reported, details suppressed)
+instead of being silently skipped, and a standalone encoded canary is caught —
+base64 runs of 16+ characters are decoded and checked, so the 28-character
+encoded canary triggers a finding even though it sits below the 32-character
+high-entropy token threshold. The job does not crawl the checkout or fetch
+artifacts itself; it only reads the two explicitly supplied directories.
+Local/manual runs are the same shape:
 
 ```
 python3 scripts/scan-session-secrets.py <dir-or-file> [<dir-or-file> ...]

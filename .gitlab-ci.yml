@@ -30,6 +30,11 @@ stages:
 # secret-value emission. Fails the job (exit non-zero) when a match is found,
 # passes (exit 0) when none are found. Values are NEVER echoed: the scanner
 # reports only file + finding category.
+#
+# Fail-closed: both input directories must be supplied by an input producer
+# (pipeline job or integration). Until one is wired, this job FAILS on
+# merge-request and develop pipelines by design — it never silently passes
+# because the transcript/artifact collection is absent.
 # -----------------------------------------------------------------------------
 scan-session-secrets:
   stage: security
@@ -37,12 +42,10 @@ scan-session-secrets:
   script:
     - |
       set -eu
-      # These must be populated by the producing job or pipeline integration;
-      # never silently pass when the transcript/artifact collection is absent.
-      test -n "${OELITE_SESSION_TRANSCRIPTS_DIR:-}" || { echo "session transcript directory is required" >&2; exit 2; }
-      test -n "${OELITE_MR_ARTIFACTS_DIR:-}" || { echo "MR artifact directory is required" >&2; exit 2; }
-      test -d "$OELITE_SESSION_TRANSCRIPTS_DIR" || { echo "session transcript directory is unavailable" >&2; exit 2; }
-      test -d "$OELITE_MR_ARTIFACTS_DIR" || { echo "MR artifact directory is unavailable" >&2; exit 2; }
+      test -n "${OELITE_SESSION_TRANSCRIPTS_DIR:-}" || { echo "[ERROR] OELITE_SESSION_TRANSCRIPTS_DIR is not set: this job requires an input producer to supply the transcript directory" >&2; exit 2; }
+      test -n "${OELITE_MR_ARTIFACTS_DIR:-}" || { echo "[ERROR] OELITE_MR_ARTIFACTS_DIR is not set: this job requires an input producer to supply the MR artifact directory" >&2; exit 2; }
+      test -d "$OELITE_SESSION_TRANSCRIPTS_DIR" || { echo "[ERROR] OELITE_SESSION_TRANSCRIPTS_DIR ('$OELITE_SESSION_TRANSCRIPTS_DIR') does not exist or is not a directory" >&2; exit 2; }
+      test -d "$OELITE_MR_ARTIFACTS_DIR" || { echo "[ERROR] OELITE_MR_ARTIFACTS_DIR ('$OELITE_MR_ARTIFACTS_DIR') does not exist or is not a directory" >&2; exit 2; }
       python3 scripts/scan-session-secrets.py \
         "$OELITE_SESSION_TRANSCRIPTS_DIR" "$OELITE_MR_ARTIFACTS_DIR"
   rules:
