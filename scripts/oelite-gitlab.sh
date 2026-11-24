@@ -229,9 +229,14 @@ api_call() {
   local pat="$3"
   local data="${4:-}"
 
+  # #162: a missing/empty PAT never reaches GitLab. Mark the synthetic local
+  # 401 so callers can classify it apart from an endpoint-level 401 without
+  # ever exposing the credential value.
+  _API_LOCAL_REFUSED=""
   if [[ -z "$pat" ]]; then
     _API_STATUS="401"
     _API_RESPONSE='{"error":"PAT is empty — the token was not found in Keychain or was invalidated during validation. Run `oelite-gitlab.sh setup` to verify PAT status."}'
+    _API_LOCAL_REFUSED="empty_pat"
     return 1
   fi
 
@@ -1321,7 +1326,7 @@ cmd_worktree_create() {
             echo "       $preflight_wt_path (branch: $preflight_wt_branch, MR=$wt_state)" >&2
             echo "       Per GIT-WORKFLOW-STANDARDS.md §1.8 (hard gate)." >&2
             echo "" >&2
-            echo "       Run:  oelite-gitlab.sh worktree-cleanup $agent" >&2
+            echo "       Run:  oelite-gitlab.sh worktree-cleanup ${preflight_wt_path:t}" >&2
             echo "       Or:   oelite-gitlab.sh worktree-cleanup --all" >&2
             echo "" >&2
             echo "       To proceed anyway (spike/parallel work), re-run with --force," >&2
@@ -1333,7 +1338,7 @@ cmd_worktree_create() {
             echo "       $preflight_wt_path (branch: $preflight_wt_branch, MR=$wt_state)" >&2
             echo "       Per GIT-WORKFLOW-STANDARDS.md §1.8, clean up after each task." >&2
             echo "" >&2
-            echo "       Run:  oelite-gitlab.sh worktree-cleanup $agent" >&2
+            echo "       Run:  oelite-gitlab.sh worktree-cleanup ${preflight_wt_path:t}" >&2
             ;;
         esac
       }
@@ -1406,8 +1411,8 @@ cmd_worktree_create() {
     echo "[ERROR] git worktree add would fail because the directory already exists." >&2
     echo "       This is typically caused by a failed or interrupted worktree-create." >&2
     echo "" >&2
-    echo "       To clean up and proceed, run:" >&2
-    echo "         oelite-gitlab.sh worktree-cleanup $agent" >&2
+    echo "       To clean up and proceed, remove the orphan directory manually" >&2
+    echo "       (worktree-cleanup only handles registered worktrees):" >&2
     echo "" >&2
     echo "       Or remove manually:" >&2
     while IFS= read -r line; do
@@ -1958,9 +1963,10 @@ cmd_worktree_cleanup() {
                        reviewed_sha="${2:l}"; shift 2 ;;
       -*)
         echo "[ERROR] Unknown option: $1" >&2
-        echo "Usage: worktree-cleanup <agent-or-worktree-id>" >&2
+        echo "Usage: worktree-cleanup <worktree-id>" >&2
         echo "       worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <sha>" >&2
-        echo "       worktree-cleanup --check-stale [--agent <agent>] [--cleanup]" >&2
+        echo "       worktree-cleanup --all | --check-stale [--agent <agent>] [--cleanup]" >&2
+        echo "       An agent-only argument matching more than one worktree is refused; use one exact worktree ID." >&2
         return 1 ;;
       *)
         [[ -z "$target_agent" ]] || { echo '[ERROR] Supply only one worktree selector' >&2; return 1; }
@@ -2028,7 +2034,7 @@ cmd_worktree_cleanup() {
     return 1
   fi
   if ! $sweep_all; then
-    [[ -n "$target_agent" ]] || { echo '[ERROR] Supply a worktree ID, agent or --all' >&2; return 1; }
+    [[ -n "$target_agent" ]] || { echo '[ERROR] Supply one exact worktree ID, or --all for the bulk sweep' >&2; return 1; }
     parsed=$(parse_worktree_id "$target_agent") || return 1
     agent="${parsed% *}"
     issue="${parsed#* }"
@@ -2037,9 +2043,40 @@ cmd_worktree_cleanup() {
 
   local inventory line wt_path="" branch="" prunable_reason="" mr_state cleaned=0 matched=0 orphans=0
   inventory=$(git -C "$root" worktree list --porcelain) || return 1
-  if $sweep_all; then
-    git -C "$root" worktree prune || return 1
+  if ! $sweep_all && [[ -z "$issue" ]]; then
+    # #162 (BUG-INFRA-APPROVAL-CLEANUP): an agent-only selector is ambiguous
+    # whenever it matches more than one worktree — a broad agent-prefixed
+    # sweep destroyed in-flight work in daniel-1921/1922/1923 under
+    # oelite/uranus/origin-auth. Count the matches first and refuse before
+    # any worktree is inspected for deletion. One exact worktree ID per
+    # invocation; --all remains the only bulk mode.
+    local ambiguous_count=0 ambiguous_ids="" scan_line scan_wt
+    while IFS= read -r scan_line; do
+      case "$scan_line" in
+        worktree\ *) scan_wt="${scan_line#worktree }" ;;
+        '')
+          if [[ "$scan_wt" == "$root/.worktrees/$target_agent" ||
+                "$scan_wt" == "$root/.worktrees/$agent-"* ]]; then
+            ambiguous_ids+="${scan_wt#$root/.worktrees/}"$'\n'
+            ambiguous_count=$((ambiguous_count + 1))
+          fi
+          scan_wt='' ;;
+      esac
+    done <<< "$inventory"$'\n'
+    if (( ambiguous_count > 1 )); then
+      echo "[ERROR] Refusing ambiguous agent-only cleanup: '$target_agent' matches $ambiguous_count worktrees:" >&2
+      printf '%s' "$ambiguous_ids" | sed 's/^/       - /'
+      echo "       Target one exact worktree ID:  worktree-cleanup <worktree-id>" >&2
+      echo "       (IDs are listed by worktree-list; use --all for the explicit bulk sweep)" >&2
+      return 1
+    fi
   fi
+  # Prune stale registrations before the hygiene loop in every proceed mode:
+  # the [ORPHAN] report below states "registered metadata pruned", so that
+  # must be true whether the caller targeted one worktree or swept the repo.
+  # The ambiguous-refusal path above returns before this point, so a refused
+  # invocation stays fully read-only. Local branches are always retained.
+  git -C "$root" worktree prune || return 1
   while IFS= read -r line; do
     case "$line" in
       worktree\ *) wt_path="${line#worktree }"; branch=''; prunable_reason='' ;;
@@ -2075,6 +2112,13 @@ cmd_worktree_cleanup() {
   done <<< "$inventory"$'\n'
   if (( matched == 0 )); then
     echo "[INFO] No worktree found for ${target_agent:-the sweep}"
+  elif ! $sweep_all && (( cleaned == 0 && orphans == 0 )); then
+    # #162: a targeted invocation that removed nothing fails closed — the
+    # operator asked for this exact worktree and it is not cleanly removable
+    # (open/unverifiable MR, dirty tree, current checkout, or detached HEAD).
+    # Bulk --all keeps its non-zero-free reporting semantics.
+    echo "[ERROR] Targeted cleanup removed nothing: the selected worktree was skipped (see [SKIP]/[BLOCKED] above); refusing (fail closed)." >&2
+    return 1
   else
     echo "[OK] Worktree hygiene complete: $cleaned clean checkout(s) removed, $orphans orphan metadata record(s) pruned, all local branches retained"
   fi
@@ -2205,6 +2249,51 @@ cmd_mr_comment() {
   fi
 }
 
+# #162 (BUG-INFRA-APPROVAL-CLEANUP): approval attempts are classified and
+# verified before any success claim. Classification vocabulary mirrors the
+# #165 gate's fail-closed style:
+#   local_missing_pat        — no PAT for the agent; no request is sent
+#   endpoint_transport       — curl failed before an HTTP response
+#   endpoint_http_401/403/404/… — GitLab rejected the attempt
+#   approval_not_recorded    — a 2xx POST, but the approvals readback does not
+#                              list the reviewer
+#   approval_readback_unavailable / approval_readback_malformed — the
+#                              read-only confirmation itself could not be
+#                              obtained; success is never assumed
+# No PAT values, request headers, or response bodies are ever printed.
+mr_approvals_username_recorded() {
+  # stdin: approvals JSON; $1: reviewer username. Prints exactly one verdict:
+  # recorded | absent | malformed. Never echoes body content.
+  python3 -c '
+import json, sys
+
+username = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except (ValueError, TypeError):
+    print("malformed")
+    raise SystemExit
+if not isinstance(data, dict):
+    print("malformed")
+    raise SystemExit
+approved_by = data.get("approved_by")
+if approved_by is None:
+    approved_by = []
+if not isinstance(approved_by, list):
+    print("malformed")
+    raise SystemExit
+names = []
+for entry in approved_by:
+    user = entry.get("user") if isinstance(entry, dict) else None
+    name = user.get("username") if isinstance(user, dict) else None
+    if not isinstance(name, str) or not name:
+        print("malformed")
+        raise SystemExit
+    names.append(name)
+print("recorded" if username in names else "absent")
+' "$1"
+}
+
 cmd_mr_approve() {
   local project_path="$1"
   local mr_iid="$2"
@@ -2215,18 +2304,72 @@ cmd_mr_approve() {
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
 
+  local approver="${AGENT_USERNAMES[$agent]}"
   local pat
   pat=$(get_pat "$agent")
-  api_post "/projects/$encoded_path/merge_requests/$mr_iid/approve" "$pat" ""
 
-  if [[ "$_API_STATUS" == "200" || "$_API_STATUS" == "201" ]]; then
-    echo "[OK] MR !$mr_iid approved by $agent (${AGENT_USERNAMES[$agent]})"
-  else
-    echo "[ERROR] Failed to approve MR !$mr_iid (HTTP $_API_STATUS)" >&2
-    api_error_hint "$_API_STATUS" "$project_path"
-    echo "$_API_RESPONSE" >&2
+  local post_rc=0
+  api_post "/projects/$encoded_path/merge_requests/$mr_iid/approve" "$pat" "" || post_rc=$?
+
+  if (( post_rc != 0 )); then
+    if [[ -n "${_API_LOCAL_REFUSED:-}" ]]; then
+      # #162: classify a missing/empty credential locally — no request was
+      # sent and no synthetic endpoint 401 is claimed.
+      echo "[ERROR] MR !$mr_iid approval refused for $agent: PAT is missing or empty for this agent (local_missing_pat); no request sent. Run 'oelite-gitlab.sh setup' to verify PAT validity." >&2
+    else
+      echo "[ERROR] MR !$mr_iid approval failed for $agent: transport failure before an HTTP response (endpoint_transport); no approval sent (fail closed)." >&2
+    fi
     return 1
   fi
+
+  local status_sent="$_API_STATUS"
+  case "$status_sent" in
+    200|201|204) ;;
+    401)
+      echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent: the GitLab endpoint rejected the token — invalid, expired, or missing api scope (endpoint_http_401). Run 'oelite-gitlab.sh setup' to verify PAT validity." >&2
+      api_error_hint 401 "$project_path"
+      return 1 ;;
+    403)
+      echo "[ERROR] MR !$mr_iid approval failed (HTTP 403) for $agent: the token is valid but the user lacks permission — project membership or approval eligibility (endpoint_http_403)." >&2
+      api_error_hint 403 "$project_path"
+      return 1 ;;
+    404)
+      echo "[ERROR] MR !$mr_iid approval failed (HTTP 404) for $agent: the MR or project is not visible with this token (endpoint_http_404). Verify the full project path and the MR IID." >&2
+      api_error_hint 404 "$project_path"
+      return 1 ;;
+    *)
+      echo "[ERROR] MR !$mr_iid approval failed (HTTP ${status_sent:-unknown}) for $agent (endpoint_http_${status_sent:-unknown}); no approval claimed (fail closed)." >&2
+      api_error_hint "$status_sent" "$project_path"
+      return 1 ;;
+  esac
+
+  # #162: a 2xx from the approve endpoint is not proof that GitLab recorded
+  # the approval. Verify with a read-only approvals readback using the same
+  # reviewer PAT, and refuse to claim success unless the reviewer's username
+  # is listed.
+  local readback_rc=0
+  api_get "/projects/$encoded_path/merge_requests/$mr_iid/approvals" "$pat" || readback_rc=$?
+  if (( readback_rc != 0 )); then
+    echo "[ERROR] MR !$mr_iid approval POST returned HTTP $status_sent but the approvals readback failed before an HTTP response (approval_readback_unavailable); refusing to claim a recorded approval (fail closed)." >&2
+    return 1
+  fi
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] MR !$mr_iid approval POST returned HTTP $status_sent but the approvals readback returned HTTP $_API_STATUS (approval_readback_unavailable); refusing to claim a recorded approval (fail closed)." >&2
+    return 1
+  fi
+
+  local verdict
+  verdict=$(printf '%s' "$_API_RESPONSE" | mr_approvals_username_recorded "$approver")
+  case "$verdict" in
+    recorded)
+      echo "[OK] MR !$mr_iid approved by $agent ($approver) — recorded approval verified via readback" ;;
+    absent)
+      echo "[ERROR] MR !$mr_iid approval POST returned HTTP $status_sent for $agent ($approver) but the approvals readback lists no approval for that reviewer (approval_not_recorded); refusing to claim success (fail closed)." >&2
+      return 1 ;;
+    *)
+      echo "[ERROR] MR !$mr_iid approval POST returned HTTP $status_sent but the approvals readback was malformed or unreadable (approval_readback_malformed); refusing to claim success (fail closed)." >&2
+      return 1 ;;
+  esac
 }
 
 cmd_mr_unapprove() {
@@ -5933,10 +6076,12 @@ COMMANDS:
    worktree-remove <worktree-id>
      Remove one clean worktree without deleting its branch. No force option.
 
-   worktree-cleanup <agent-or-worktree-id>
+   worktree-cleanup <worktree-id>
    worktree-cleanup --all
      Remove clean checkouts whose source-MR lookup reports merged, closed,
      or not_found; prune orphan registrations. Always retain branches.
+     An agent-only argument that matches more than one worktree is refused
+     (one exact worktree ID per invocation); --all is the only bulk mode.
 
    worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <reviewed-sha>
      From another checkout, remove one clean worktree and its local branch.
@@ -5990,6 +6135,10 @@ COMMANDS:
 
   mr-approve <project-path> <mr-iid> <agent>
     Approve a merge request as the specified agent.
+    Fail-closed diagnostics (#162): a missing PAT, endpoint 401/403/404, or
+    transport failure is classified without printing secrets; a 2xx response
+    is only reported as recorded after a read-only approvals readback
+    confirms the reviewer.
     Example: oelite-gitlab.sh mr-approve uranus/origin-auth 15 grace
 
   mr-unapprove <project-path> <mr-iid> <agent>

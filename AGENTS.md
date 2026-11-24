@@ -547,7 +547,7 @@ The wrapper is the only supported interface for issues, worktrees, MRs, comments
 | `worktree-create <agent> <branch> [--base <base>] [--issue <iid>] [--no-issue]` | Create worktree (issue-keyed; --base for non-develop cutoffs) |
 | `worktree-list` | List active worktrees |
 | `worktree-remove <worktree-id>` | Remove worktree (worktree-id = agent or agent-issue) |
-| `worktree-cleanup <agent-or-worktree-id>` | Remove eligible clean checkouts and prune orphan metadata; retain branches. |
+| `worktree-cleanup <worktree-id>` | Remove one eligible clean checkout and prune orphan metadata; retain branches. An agent-only argument matching more than one worktree is refused. |
 | `worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <sha>` | Recheck same-project merge at the reviewed SHA, matching local tip and the PAT-visible project open-MR inventory; remove one clean checkout and delete its local branch only. |
 | `worktree-cleanup --all` | Sweep all worktrees in the current repo, remove those whose linked MR is merged/closed (Emma/periodic audit) |
 | `worktree-check-stale [--agent A] [--cleanup]` | Report worktrees whose linked MR is merged/closed or prunable orphan; `--cleanup` to prune |

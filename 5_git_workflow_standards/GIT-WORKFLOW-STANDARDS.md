@@ -173,7 +173,7 @@ scripts/oelite-gitlab.sh worktree-create <agent> <branch> --issue <iid>
 
 ### What `worktree-cleanup` Does
 
-`worktree-cleanup <agent-or-worktree-id>` and `--all` may remove clean checkouts after a source-MR lookup reports merged, closed, or not found. They preserve all branches and prune orphan registrations. No cleanup mode force-removes dirty worktrees. If deletion is intended, run the explicit deletion command before removing the checkout alone.
+`worktree-cleanup <worktree-id>` and `--all` may remove clean checkouts after a source-MR lookup reports merged, closed, or not found. They preserve all branches and prune orphan registrations. An agent-only selector (for example `daniel`) is refused whenever it matches more than one worktree — target one exact worktree ID per invocation; `--all` is the only bulk mode. A targeted invocation that removes nothing exits non-zero (fail closed). No cleanup mode force-removes dirty worktrees. If deletion is intended, run the explicit deletion command before removing the checkout alone.
 
 `--delete-branch` independently reads the named same-project MR, requiring merged state, the matching source branch and reviewed SHA, and the same local branch tip. It scans the project open-MR inventory visible to its PAT across all pages, refusing open source or target dependencies and incomplete evidence. This is not a cross-project inventory or an atomic snapshot; coordinate cleanup with other writers and retain the branch when visibility or concurrency is in doubt. Only the local branch is deleted, with an expected-tip check after checkout removal. No wrapper remote deletion is supported.
 
@@ -1123,7 +1123,7 @@ scripts/oelite-gitlab.sh issue-comment oelite/helios/core 42 daniel "Implementat
 | `scripts/oelite-gitlab.sh worktree-create <agent> <branch> [base] [--issue <iid>] [--no-issue]` | Create worktree (issue-keyed or legacy) |
 | `scripts/oelite-gitlab.sh worktree-list` | List all active worktrees in the current repo |
 | `scripts/oelite-gitlab.sh worktree-remove <worktree-id>` | Remove a worktree (worktree-id = agent or agent-issue) |
-| `scripts/oelite-gitlab.sh worktree-cleanup <agent-or-worktree-id>` | **HYGIENE GATE** — remove eligible clean worktrees, prune orphan registrations, and retain branches. See §1.8 for separately verified local deletion. |
+| `scripts/oelite-gitlab.sh worktree-cleanup <worktree-id>` | **HYGIENE GATE** — remove one eligible clean worktree, prune orphan registrations, and retain branches. An agent-only argument matching multiple worktrees is refused; see §1.8 for separately verified local deletion. |
 | `scripts/oelite-gitlab.sh worktree-cleanup --all` | Sweep all worktrees in the current repo; remove those whose linked MR is merged/closed. For periodic Emma/Isabella audits. |
 | `scripts/oelite-gitlab.sh worktree-check-stale [--agent <agent>] [--cleanup]` | Report worktrees with no commits in >24h or whose MR is merged/closed. Dry-run by default; `--cleanup` to auto-remove. |
 | `scripts/oelite-gitlab.sh worktree-owner <worktree-id> [new-owner]` | View or update worktree owner DNA (commit attribution). |
