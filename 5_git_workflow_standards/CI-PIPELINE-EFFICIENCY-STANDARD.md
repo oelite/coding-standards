@@ -78,7 +78,7 @@ If a repository contains an E2E CI job, it MUST be removed or disabled with a co
 
 ### 2.4 Data-layer integration tests
 
-Unchanged from existing policy (`agents/roles/ethan.md`, standard 16): unit tests always run in CI; data-layer integration tests run only via ephemeral CI `services:` where the runner provides them, otherwise filtered out (`Category!=Integration`) and run locally against the shared stack.
+Unchanged from existing policy (`agents/roles/ethan.md`, standard 16): unit tests always run in CI; data-layer integration tests run only via ephemeral CI `services:` where the runner provides them, otherwise filtered out (`Category!=Integration`) and run locally against the shared stack. Runner-side `services:` are outside standard 16's developer-machine singleton/Gate E and never connect to a developer stack. A service declaration is retained ONLY while a protected-branch CI integration job actually consumes it; if integration tests are filtered out and no such job exists, remove the declaration as dead config and report the integration coverage as a CI gap (Apex #794 / MR !405 precedent).
 
 ---
 

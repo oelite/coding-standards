@@ -474,7 +474,7 @@ mechanism. That is the only supported path for a new local-dev dependency.
 
 ## CI/CD
 
-CI/CD pipelines **must not** spin up these services. Use `Category!=Integration` filter on `dotnet test`. See `coding-standards/1_dotNet_coding_standards/14-TESTING-STANDARDS.md` for the full test categorization rules.
+- CI/CD pipelines **must not** spin up these services. Use `Category!=Integration` filter on `dotnet test`. A protected-branch CI integration job may use ephemeral, job-scoped runner `services:` per `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §1/§2.4; retain services only for a consuming integration job. See `coding-standards/1_dotNet_coding_standards/14-TESTING-STANDARDS.md` for the full test categorization rules.
 
 ## Remote K8s Clusters (UAT / Production)
 
