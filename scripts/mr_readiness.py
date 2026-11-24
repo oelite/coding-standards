@@ -31,17 +31,45 @@ def pipeline_axis(mr):
     return "unknown", status
 
 
-def approval_axis(approvals):
+def parse_ts(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        ts = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return None if ts.tzinfo is None else ts
+
+
+def approval_axis(approvals, mr=None):
+    # #165: the approved boolean and approvals_required carry no evidence of a
+    # recorded approval (GitLab reports approved=true when no rules apply).
+    # Evidence is the approved_by list; unknown evidence reports unknown.
     if not isinstance(approvals, dict):
         return "unknown", "n/a", "n/a"
-    approved_by = approvals.get("approved_by") or []
+    approved_by = approvals.get("approved_by")
+    if approved_by is None:
+        approved_by = []
+    if not isinstance(approved_by, list):
+        return "unknown", "unknown", "n/a"
     required = approvals.get("approvals_required")
     required_text = "n/a" if required is None else str(required)
-    if approvals.get("approved") is True:
-        return "approved", str(len(approved_by)), required_text
-    if approvals.get("approved") is False:
-        return "pending", str(len(approved_by)), required_text
-    return "unknown", "n/a", required_text
+    count = len(approved_by)
+    if count == 0:
+        return "none (0 recorded)", "0", required_text
+    pipeline_created = None
+    if isinstance(mr, dict):
+        pipeline = mr.get("head_pipeline")
+        if isinstance(pipeline, dict):
+            pipeline_created = parse_ts(pipeline.get("created_at"))
+    if pipeline_created is None:
+        return f"unknown ({count} recorded, exact-head unverifiable)", str(count), required_text
+    for entry in approved_by:
+        approved_at = entry.get("approved_at") if isinstance(entry, dict) else None
+        ts = parse_ts(approved_at)
+        if ts is not None and ts >= pipeline_created:
+            return f"recorded ({count} recorded, exact-head)", str(count), required_text
+    return f"pending ({count} recorded, not exact-head)", str(count), required_text
 
 
 def age_minutes(mr):
@@ -80,7 +108,7 @@ def eligibility(mr):
 def status_report(mr, approvals):
     merge, merge_raw = merge_axis(mr)
     pipeline, pipeline_raw = pipeline_axis(mr)
-    approval, approved_by, approvals_required = approval_axis(approvals)
+    approval, approved_by, approvals_required = approval_axis(approvals, mr)
     iid = mr.get("iid", "")
     state = mr.get("state", "unknown")
     print("=== MR Status ===")

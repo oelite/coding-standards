@@ -1158,6 +1158,9 @@ source "$WRAPPER" help >/dev/null
 unset OELITE_HUMAN
 REVIEWED_SHA=1234567890abcdef1234567890abcdef12345678
 MOVED_SHA=abcdef1234567890abcdef1234567890abcdef12
+PIPELINE_TS='2026-11-24T08:00:00Z'
+APPROVE_TS='2026-11-24T09:00:00Z'
+STALE_TS='2026-11-24T07:00:00Z'
 MERGE_TREE="$TMPROOT/.worktrees/ethan-166"
 git -C "$TMPROOT" worktree add -q -b feature/merge-fixture "$MERGE_TREE"
 print -r -- 'keep untracked work' > "$MERGE_TREE/untracked"
@@ -1167,10 +1170,39 @@ MERGE_CALL_LOG="$TMPROOT/merge-calls"
 MERGE_PAYLOAD_LOG="$TMPROOT/merge-payload"
 MERGE_SERVER_STATE="$TMPROOT/merge-server-state"
 get_pat() { print 'testpat'; }
+# Fixture author/approvals: sophia.phanes authors; grace.phanes holds the
+# independent approval recorded after the head pipeline (#165 gate evidence).
+mr_fixture_json() {
+  local pipeline_json=''
+  if [[ "$scenario" != pipeline-missing ]]; then
+    pipeline_json=",\"head_pipeline\":{\"id\":42,\"status\":\"$pipeline_status\",\"sha\":\"$pipeline_sha\",\"created_at\":\"$PIPELINE_TS\"}"
+  fi
+  print "{\"sha\":\"$server_sha\",\"author\":{\"username\":\"sophia.phanes\"}$pipeline_json}"
+}
+approvals_fixture_json() {
+  case "$scenario" in
+    no-approvals) print '{"approvals_required":0,"approved_by":[]}' ;;
+    author-only) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"sophia.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
+    stale-approval) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$STALE_TS\"}]}" ;;
+    approvals-mixed) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$STALE_TS\"},{\"user\":{\"username\":\"maya.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
+    approvals-no-ts) print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"}}]}' ;;
+    approvals-malformed) print '{"approvals_required":0,"approved_by":{"user":{"username":"grace.phanes"}}}' ;;
+    *) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
+  esac
+}
 api_get() {
   print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
   _API_STATUS=200
-  _API_RESPONSE="{\"sha\":\"$server_sha\"}"
+  case "$1" in
+    */approvals)
+      if [[ "$scenario" == approvals-http ]]; then
+        _API_STATUS=403
+        _API_RESPONSE='{"message":"403 Forbidden"}'
+      else
+        _API_RESPONSE="$(approvals_fixture_json)"
+      fi ;;
+    *) _API_RESPONSE="$(mr_fixture_json)" ;;
+  esac
   case "$scenario" in
     duplicate-head) _API_RESPONSE="{\"sha\":\"$MOVED_SHA\",\"sha\":\"$server_sha\"}" ;;
     conflicting-head) _API_RESPONSE="{\"sha\":\"$server_sha\",\"diff_refs\":{\"head_sha\":\"$MOVED_SHA\"}}" ;;
@@ -1220,10 +1252,15 @@ merge_case() {
   local expected_rc="$2" expected_diag="$3" expected_calls="$4"
   shift 4
   server_sha="$REVIEWED_SHA"
+  pipeline_status=success
+  pipeline_sha="$server_sha"
   case "$scenario" in
     moved|moved-expect-sha) server_sha="$MOVED_SHA" ;;
     missing-head) server_sha='' ;;
     malformed-head) server_sha='not-a-sha' ;;
+    pipeline-stale) pipeline_sha="$MOVED_SHA" ;;
+    pipeline-failed) pipeline_status=failed ;;
+    pipeline-pending) pipeline_status=running ;;
   esac
   local arg
   for arg in "$@"; do
@@ -1240,8 +1277,9 @@ merge_case() {
   case "$expected_calls" in
     none) want_calls='' ;;
     read) want_calls="GET:$endpoint" ;;
-    merge) want_calls="GET:$endpoint PUT:$endpoint/merge" ;;
-    conflict) want_calls="GET:$endpoint PUT:$endpoint/merge GET:$endpoint" ;;
+    approvals) want_calls="GET:$endpoint GET:$endpoint/approvals" ;;
+    merge) want_calls="GET:$endpoint GET:$endpoint/approvals PUT:$endpoint/merge" ;;
+    conflict) want_calls="GET:$endpoint GET:$endpoint/approvals PUT:$endpoint/merge GET:$endpoint" ;;
   esac
 
   if [[ "$RC" == "$expected_rc" && "$OUT" == *"$expected_diag"* && "${(j: :)calls}" == "$want_calls" ]] &&
@@ -1300,6 +1338,70 @@ merge_case wrong-result-sha 1 "observed SHA $MOVED_SHA" merge emma --sha "$REVIE
 merge_case malformed-result 1 'Merge not confirmed' merge emma --sha "$REVIEWED_SHA"
 merge_case lost-response 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA"
 merge_case completion-lost 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA" --preserve-worktree
+
+print "\nTEST 41 (#165): fail-closed exact-head CI and independent-approval gate"
+# AC-4 CI half: head pipeline must be successful on the exact reviewed SHA.
+merge_case pipeline-missing 1 'no head pipeline evidence for the reviewed SHA' read emma --sha "$REVIEWED_SHA"
+merge_case pipeline-stale 1 'stale or other-SHA evidence cannot authorize a merge' read emma --sha "$REVIEWED_SHA"
+merge_case pipeline-failed 1 "head pipeline is 'failed' (not success)" read emma --sha "$REVIEWED_SHA"
+merge_case pipeline-pending 1 "head pipeline is 'running' (not success)" read emma --sha "$REVIEWED_SHA"
+# Approval axis, fail closed on unavailable evidence.
+merge_case approvals-http 1 'approval evidence unavailable' approvals emma --sha "$REVIEWED_SHA"
+merge_case approvals-malformed 1 'unreadable or malformed' approvals emma --sha "$REVIEWED_SHA"
+# AC-1: zero recorded approvals refuse with the exact command to record one;
+# approvals_required=0 is never approval evidence.
+merge_case no-approvals 1 'zero recorded approvals (approvals_required=0)' approvals emma --sha "$REVIEWED_SHA"
+merge_case no-approvals 1 'oelite-gitlab.sh mr-approve <project-path> 999 <agent>' approvals emma --sha "$REVIEWED_SHA"
+# AC-2: an approval from the MR author alone is not independent.
+merge_case author-only 1 'belong to the MR author sophia.phanes' approvals emma --sha "$REVIEWED_SHA"
+# AC-3: an approval predating the head pipeline is not bound to the current head.
+merge_case stale-approval 1 'approved_at=2026-11-24T07:00:00+00:00' approvals emma --sha "$REVIEWED_SHA"
+merge_case stale-approval 1 'is not bound to the head pipeline' approvals emma --sha "$REVIEWED_SHA"
+# An approval without a usable approved_at cannot prove it covers the head.
+merge_case approvals-no-ts 1 'approved_at=unknown' approvals emma --sha "$REVIEWED_SHA"
+# At least one fresh independent approval proceeds even if another is stale.
+merge_case approvals-mixed 0 '[OK] MR !999 merged by emma' merge emma --sha "$REVIEWED_SHA"
+
+print "\nTEST 42 (#165 AC-5): mr-status renders the recorded-approval axis, never 'approved' from approvals_required=0"
+# SCRIPT_DIR is redefined to the wrapper's own directory by the sourced
+# wrapper; the test's WRAPPER variable keeps the tests-relative path.
+READINESS="${WRAPPER:h}/mr_readiness.py"
+STMR=$(mktemp); STAP=$(mktemp)
+print '{"iid":15,"state":"opened","title":"t","sha":"'"$REVIEWED_SHA"'","head_pipeline":{"id":1,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"'"$PIPELINE_TS"'"}}' > "$STMR"
+# The 0/0 incident shape: approvals_required=0 AND approved=true with no
+# recorded approvals must render 'none (0 recorded)'.
+print '{"approvals_required":0,"approved":true,"approved_by":[]}' > "$STAP"
+OUT=$(python3 "$READINESS" status "$STMR" "$STAP" 2>&1)
+if [[ "$OUT" == *'Approvals:       none (0 recorded)'* ]] && ! print -r -- "$OUT" | grep -qE 'Approvals:[[:space:]]+approved'; then
+  pass "0/0 with approved:true renders 'none (0 recorded)', never approval 'approved'"
+else
+  fail "0/0 not rendered fail-closed (out=$OUT)"
+fi
+# A recorded approval older than the head pipeline is 'pending (not exact-head)'.
+print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"'"$STALE_TS"'"}]}' > "$STAP"
+OUT=$(python3 "$READINESS" status "$STMR" "$STAP" 2>&1)
+if [[ "$OUT" == *'Approvals:       pending (1 recorded, not exact-head)'* ]]; then
+  pass "approval predating the head pipeline renders 'pending (1 recorded, not exact-head)'"
+else
+  fail "stale recorded approval not rendered pending (out=$OUT)"
+fi
+# A fresh independent approval renders 'recorded (exact-head)'.
+print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"'"$APPROVE_TS"'"}]}' > "$STAP"
+OUT=$(python3 "$READINESS" status "$STMR" "$STAP" 2>&1)
+if [[ "$OUT" == *'Approvals:       recorded (1 recorded, exact-head)'* ]]; then
+  pass "approval newer than the head pipeline renders 'recorded (1 recorded, exact-head)'"
+else
+  fail "fresh recorded approval not rendered recorded (out=$OUT)"
+fi
+# Without head-pipeline evidence the exact-head claim is unverifiable.
+print '{"iid":15,"state":"opened","title":"t","sha":"'"$REVIEWED_SHA"'"}' > "$STMR"
+OUT=$(python3 "$READINESS" status "$STMR" "$STAP" 2>&1)
+if [[ "$OUT" == *'Approvals:       unknown (1 recorded, exact-head unverifiable)'* ]]; then
+  pass "missing head pipeline renders approval evidence 'unknown (exact-head unverifiable)'"
+else
+  fail "missing head pipeline not rendered unknown (out=$OUT)"
+fi
+rm -f "$STMR" "$STAP"
 
 print "\nTEST 40 (#166/!182): shared api_call discards evidence on transport failure"
 FAKE_BIN="$TMPROOT/fakebin"; mkdir -p "$FAKE_BIN"
