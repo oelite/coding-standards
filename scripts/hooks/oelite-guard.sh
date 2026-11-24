@@ -179,27 +179,41 @@ compose_declares_shared_infra() {
 }
 
 # True if a docker CLI invocation names a shared-stack service image.
-# The image token may be bare (mongo:8.0) or registry-qualified
-# (docker.io/library/mongo:8.0), so the preceding char may also be "/".
+# The image token may be bare (mongo:8.0, mongo:latest) or registry-qualified
+# (docker.io/library/mongo:8.0), so the preceding char may also be "/". The tag
+# boundary accepts the full Docker tag charset [A-Za-z0-9._-] so non-numeric
+# tags match too; it deliberately EXCLUDES "/" and ":" so a volume path such as
+# `./mongo:/data` (mount point after the colon) is not mistaken for an image tag.
 docker_cmd_targets_shared_infra() {
-  grep -Eqi '(^|[[:space:]"/])(mongo|redis|rabbitmq|minio|clickhouse|opensearch|cp-kafka|mailpit)(:[0-9]|$|@)' <<<"$1" ||
+  grep -Eqi '(^|[[:space:]"/])(mongo|redis|rabbitmq|minio|clickhouse|opensearch|cp-kafka|mailpit)(:[A-Za-z0-9._-]+|$|@)' <<<"$1" ||
     grep -Eqi '(confluentinc/cp-kafka|apache/kafka|opensearchproject/opensearch|minio/minio|clickhouse/clickhouse-server|axllent/mailpit)([:@"/]|$)' <<<"$1"
 }
 
 # Extracts EVERY -f/--file value from a docker compose command, one per line.
 # A compose command may layer several files; all of them must be validated.
+#
+# KNOWN LIMITATION (issue #30 review): values are word-split, so a quoted -f
+# path containing spaces (e.g. `docker compose -f "db layer.yml"`) is parsed as
+# two tokens and is not resolved to a single file. Quoted paths WITHOUT spaces
+# are handled correctly. A robust fix needs a real shell-word tokenizer and is
+# deliberately out of scope for this pass.
 compose_files_from_cmd() {
   local tok in_f=0
   for tok in $1; do
-    case "$tok" in
-      -f|--file) in_f=1; continue ;;
-      -f=*)      printf '%s\n' "${tok#-f=}"; continue ;;
-      --file=*)  printf '%s\n' "${tok#--file=}"; continue ;;
-    esac
-    if (( in_f )); then
-      printf '%s\n' "$tok"
-      in_f=0
+    if (( ! in_f )); then
+      case "$tok" in
+        -f|--file) in_f=1; continue ;;
+        -f=*|--file=*) tok="${tok#*=}" ;;
+        *) continue ;;
+      esac
     fi
+    # Word splitting retains literal quotes in both `-f "file"` and `--file="file"`.
+    case "$tok" in
+      \"*\") tok="${tok#\"}"; tok="${tok%\"}" ;;
+      \'*\') tok="${tok#\'}"; tok="${tok%\'}" ;;
+    esac
+    printf '%s\n' "$tok"
+    in_f=0
   done
   return 0
 }
@@ -635,46 +649,73 @@ done
 # ── Gate E (Bash): block docker commands that would create a second instance ──
 # The shared stack is managed only through oelite-stack.sh / the shared compose
 # file. `docker run <shared-image>` and per-repo compose files are prohibited.
-is_docker_cmd() {
-  [[ "$CMD" =~ (^|[[:space:]/])docker(-compose)?[[:space:]] ]]
+check_compose_file() {
+  local path="$1" content
+  [[ -f "$path" ]] || return 0
+  in_shared_stack "$path" && return 0
+  if ! content="$(cat "$path" 2>/dev/null)" || compose_declares_shared_infra "$content"; then
+    block "$path" "standalone-infra-cmd" "Bash(docker compose)"
+  fi
 }
-# Best-effort CWD of the command being evaluated: honour a leading `cd <dir>`
-# so a relative -f resolves the way the shell would, not the way the hook does.
-cmd_base_dir() {
-  local seg="" tok
-  for seg in ${CMD//;/ }; do
-    seg="${seg#"${seg%%[![:space:]]*}"}"
-    [[ "$seg" == cd\ * || "$seg" == cd ]] || continue
-    tok="${seg#cd}"
-    tok="${tok#"${tok%%[![:space:]]*}"}"
-    [[ -z "$tok" ]] && continue
-    printf '%s\n' "$(canon "$tok")"
-    return 0
-  done
-  printf '%s\n' "$PWD"
-}
-if is_docker_cmd; then
-  base_dir="$(cmd_base_dir)"
-  saw_compose_file=0
+
+check_docker_segment() {
+  local segment="$1" base_dir="$2" compose_arg default_cf saw_compose_file=0
+  # `docker run` is never the sanctioned way to manage the singleton.
+  if [[ "$segment" =~ (^|[[:space:]/])docker[[:space:]]+(-[^[:space:]]+[[:space:]]+)*run([[:space:]]|$) ]] \
+     && docker_cmd_targets_shared_infra "$segment"; then
+    block "$segment" "standalone-infra-cmd" "Bash(docker run)"
+  fi
+  [[ "$segment" =~ (^|[[:space:]/])(docker[[:space:]]+(-[^[:space:]]+[[:space:]]+)*compose|docker-compose)([[:space:]]|$) ]] || return 0
   while IFS= read -r compose_arg; do
     [[ -z "$compose_arg" ]] && continue
     saw_compose_file=1
     [[ "$compose_arg" != /* ]] && compose_arg="$base_dir/$compose_arg"
-    in_shared_stack "$compose_arg" && continue
-    if [[ -f "$compose_arg" ]] && compose_declares_shared_infra "$(cat "$compose_arg" 2>/dev/null)"; then
-      block "$compose_arg" "standalone-infra-cmd" "Bash(docker compose)"
+    check_compose_file "$compose_arg"
+  done < <(compose_files_from_cmd "$segment")
+
+  # With no -f, check every supported default filename in the command's CWD.
+  if (( saw_compose_file == 0 )); then
+    for default_cf in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+      check_compose_file "$base_dir/$default_cf"
+    done
+  fi
+}
+
+# Track literal cd segments in order without evaluating shell code. Gates E and
+# F evaluate each docker/git command at the CWD in effect AT ITS OWN POSITION
+# in the command list, never the final directory (mode=docker → Gate E,
+# mode=git → Gate F). Callbacks run in the caller's shell so block() exits.
+cmd_base_dir() {
+  local cur="$PWD" tok joined="$CMD" mode="${1:-docker}"
+  local -a segments=()
+  local continuation=$'\\\n'
+  joined="${joined//"$continuation"/}"
+  joined="${joined//$'\n'/;}"
+  joined="${joined//&&/;}"
+  joined="${joined//||/;}"
+  IFS=';' read -r -a segments <<< "$joined"
+  for tok in ${segments[@]+"${segments[@]}"}; do
+    tok="${tok#"${tok%%[![:space:]]*}"}"
+    tok="${tok%"${tok##*[![:space:]]}"}"
+    if [[ ! "$tok" =~ ^cd[[:space:]]+ ]]; then
+      case "$mode" in
+        docker) check_docker_segment "$tok" "$cur" ;;
+        git)    check_git_segment "$tok" "$cur" ;;
+      esac
+      continue
     fi
-  done < <(compose_files_from_cmd "$CMD")
-  # `docker run` is never the sanctioned way to manage the singleton.
-  if [[ "$CMD" =~ (^|[[:space:]/])docker(-compose)?[[:space:]]+(-[^[:space:]]+[[:space:]]+)*run([[:space:]]|$) ]] \
-     && docker_cmd_targets_shared_infra "$CMD"; then
-    block "$CMD" "standalone-infra-cmd" "Bash(docker run)"
-  fi
-  # No -f at all: the default compose file in the command's CWD.
-  if (( saw_compose_file == 0 )) && [[ -f "$base_dir/docker-compose.yml" ]] \
-     && compose_declares_shared_infra "$(cat "$base_dir/docker-compose.yml" 2>/dev/null)"; then
-    block "$base_dir/docker-compose.yml" "standalone-infra-cmd" "Bash(docker compose)"
-  fi
+    tok="${tok#cd}"
+    tok="${tok#"${tok%%[![:space:]]*}"}"
+    tok="${tok%\"}"; tok="${tok#\"}"
+    tok="${tok%\'}"; tok="${tok#\'}"
+    [[ -z "$tok" ]] && continue
+    [[ "$tok" != /* ]] && tok="$cur/$tok"
+    tok="$(canon "$tok")"
+    [[ -d "$tok" ]] && cur="$tok"
+  done
+}
+if [[ "$CMD" == *docker* ]]; then
+  cmd_base_dir docker
 fi
 
 # ── Gate F (Bash): git mutations against the WORKSPACE root repo ────────────
@@ -684,31 +725,50 @@ fi
 # redirect/mutator scans above cannot see it. Block when the EFFECTIVE
 # repository of the git command is the workspace root.
 #
-# Effective repo = the `git -C <path>` target when present, else the command's
-# CWD (honouring a leading `cd <dir>`). Note: `git clone`/`git init` are
-# deliberately NOT in the verb list — the workspace bootstrap flow
-# (oelite-workspace.sh bootstrap) legitimately clones repos INTO the root.
+# Effective repo = the `git -C <path>` target when present, else the CWD in
+# effect at the GIT COMMAND'S OWN POSITION (mirroring Gate E's per-segment
+# handling). A final-directory resolver is wrong here: in
+# `git add -A; cd .worktrees/<dir>` the git command runs at $PWD (root), but a
+# single cmd_base_dir() call would report the post-cd directory and let the
+# workspace-root mutation slip past the guard.
+#
+# Note: `git clone`/`git init` are deliberately NOT in the verb list — the
+# workspace bootstrap flow (oelite-workspace.sh bootstrap) legitimately clones
+# repos INTO the root.
+GIT_MUTATION_VERBS='(add|commit|push|pull|reset|checkout|switch|restore|merge|rebase|cherry-pick|stash|apply|am|prune|clean|mv|rm)'
+
 is_ws_git_cmd() {
-  [[ "$CMD" =~ (^|[[:space:];]|&&|\|\||&)git[[:space:]]+(-C[[:space:]]+[^[:space:]]+[[:space:]]+)?(add|commit|push|pull|reset|checkout|switch|restore|merge|rebase|cherry-pick|stash|apply|am|prune|clean|mv|rm)([[:space:]]|$) ]]
+  local re="(^|[[:space:];]|&&|\|\||&)git[[:space:]]+(-C[[:space:]]+[^[:space:]]+[[:space:]]+)?$GIT_MUTATION_VERBS([[:space:]]|$)"
+  [[ "$CMD" =~ $re ]]
+}
+
+# Per-segment Gate F evaluation (invoked from cmd_base_dir with mode=git).
+# Each git segment is judged at the CWD at its own position: a trailing `cd`
+# cannot move an EARLIER git command out of the workspace root, and a relative
+# `git -C <path>` resolves against that segment's CWD, not the final one.
+# Comparison uses canon("$ROOT") so symlink-resolved CWDs (e.g. macOS
+# /var/folders → /private/var/folders in mktemp fixtures) still match.
+check_git_segment() {
+  local segment="$1" base_dir="$2" target
+  local re="(^|[[:space:];|&])git[[:space:]]+(-C[[:space:]]+[^[:space:]]+[[:space:]]+)?$GIT_MUTATION_VERBS([[:space:]]|$)"
+  [[ "$segment" =~ $re ]] || return 0
+  if [[ "$segment" =~ git[[:space:]]+-C[[:space:]]+([^[:space:]]+) ]]; then
+    target="${BASH_REMATCH[1]}"
+    [[ "$target" != /* ]] && target="$base_dir/$target"
+  else
+    target="$base_dir"
+  fi
+  if [[ "$(canon "$target")" == "$WS_ROOT_CANON" ]]; then
+    block "$segment" "workspace-root-git" "Bash(git)"
+  fi
 }
 # LEGACY-COMPAT: Gate F only applies when root is actually the workspace git
 # repo. On unconverted machines root is not a repo — a bare `git commit` there
 # fails inside git itself ("fatal: not a git repository"), so blocking is both
 # unnecessary and would print a misleading message.
 if [[ -e "$ROOT/.git" ]] && is_ws_git_cmd; then
-  ws_target=""
-  if [[ "$CMD" =~ git[[:space:]]+-C[[:space:]]+([^[:space:]]+) ]]; then
-    # Effective repo is the -C target (relative targets resolve from the
-    # command's CWD, honouring a leading `cd <dir>`).
-    ws_target="${BASH_REMATCH[1]}"
-    [[ "$ws_target" != /* ]] && ws_target="$(cmd_base_dir)/$ws_target"
-    ws_target="$(canon "$ws_target")"
-  else
-    ws_target="$(cmd_base_dir)"
-  fi
-  if [[ "$ws_target" == "$ROOT" ]]; then
-    block "$CMD" "workspace-root-git" "Bash(git)"
-  fi
+  WS_ROOT_CANON="$(canon "$ROOT")"
+  cmd_base_dir git
 fi
 
 # ── Gate G (Bash): block commands that can emit Kubernetes Secret VALUES ────
