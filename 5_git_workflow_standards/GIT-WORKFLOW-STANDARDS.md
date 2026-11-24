@@ -131,7 +131,7 @@ scripts/oelite-gitlab.sh issues <project>
 
 **This is a non-negotiable hygiene gate.** After an MR is merged or closed, remove an eligible clean checkout in the same session. Local branch deletion is separate and requires the SHA-bound procedure below; closed status is not evidence for branch deletion. Dirty worktrees and unverifiable evidence must be retained.
 
-**Machine enforcement (A1/A2):** `worktree-create` hard-blocks on stale merged/closed worktrees. Immediate `mr-merge` requires the full caller-reviewed source SHA and sends it in the preservation-only PUT as GitLab's atomic precondition. There is no fallback, retry, auto-merge, source deletion, or local cleanup. The CLI rejects `--delete-source-branch` before any MR API call; startup can call `/user` on a cold or incomplete cache.
+**Machine enforcement (A1/A2):** `worktree-create` hard-blocks on stale merged/closed worktrees. Immediate `mr-merge` requires the full caller-reviewed source SHA and sends it in the preservation-only PUT as GitLab's atomic precondition. It is Emma-only (#138): any non-emma agent identity is rejected client-side before any request, with no bypass flag, because GitLab cannot distinguish maintainer PATs at the merge endpoint (!1297 incident). A definitively FAILED head pipeline merges only with the explicit `--i-understand-failed-pipeline` override; running, pending, canceled, and unknown states refuse even with the flag, and the exact-head SHA plus independent-approval checks stay enforced under the override. There is no fallback, retry, auto-merge, source deletion, or local cleanup. The CLI rejects `--delete-source-branch` before any MR API call; startup can call `/user` on a cold or incomplete cache.
 
 ### Why This Exists
 
