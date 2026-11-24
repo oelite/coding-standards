@@ -129,11 +129,9 @@ scripts/oelite-gitlab.sh issues <project>
 
 ## 1.8 Mandatory Worktree Cleanup (Hard Gate)
 
-**This is a non-negotiable gate. No worktree may remain on disk after the MR that justified it has been merged.**
+**This is a non-negotiable hygiene gate.** After an MR is merged or closed, remove an eligible clean checkout in the same session. Local branch deletion is separate and requires the SHA-bound procedure below; closed status is not evidence for branch deletion. Dirty worktrees and unverifiable evidence must be retained.
 
-After `mr-status` confirms an MR is `merged` (or `closed`), the linked worktree and local feature branch MUST be removed **in the same session as the merge verification** — before the agent picks up the next task. Leaving worktrees behind is a prohibited pattern (see `PROHIBITED-PATTERNS.md` §9).
-
-**Machine enforcement (A1/A2):** `worktree-create` hard-blocks when the agent has a stale merged/closed worktree (§A1 preflight). Immediate `mr-merge` requires the full caller-reviewed source SHA (`--expect-sha <sha>` or `--sha <sha>`) and always preserves the source branch and worktrees. The wrapper reads the MR head to reject stale evidence before sending a merge request, then sends the original reviewed SHA as GitLab's `sha` precondition on the same preservation-only merge PUT; it never requests source deletion in that PUT. Only the PUT precondition protects against pushes after the read. Do not retry with an unreviewed SHA or fall back to an unguarded merge. `--delete-source-branch` is refused before any request. Any source deletion must be a separate, explicitly requested operation after independently confirmed merge at the reviewed SHA, and must check downstream-MR dependencies before deletion, failing closed on open downstream MRs or unavailable/ambiguous evidence. The existing `worktree-cleanup <agent> --delete-branch` workflow remains the supported post-merge cleanup path, preserving A1/A2 protections and local dirty/stacked-worktree safeguards. Emma's periodic `worktree-cleanup --all` sweep remains the human-coordinated backstop for MRs merged outside these tools (e.g., Web UI).
+**Machine enforcement (A1/A2):** `worktree-create` hard-blocks on stale merged/closed worktrees. Immediate `mr-merge` requires the full caller-reviewed source SHA and sends it in the preservation-only PUT as GitLab's atomic precondition. There is no fallback, retry, auto-merge, source deletion, or local cleanup. The CLI rejects `--delete-source-branch` before any MR API call; startup can call `/user` on a cold or incomplete cache.
 
 ### Why This Exists
 
@@ -151,13 +149,11 @@ The merge verification step (see §8.2.1) MUST be followed immediately by cleanu
 ```bash
 # 1. Verify merge (existing — §8.2.1)
 scripts/oelite-gitlab.sh mr-status <project> <mr-iid>
-# Must show: merged (or closed)
+# For deletion, must show merged, not closed. Use the original reviewed SHA.
 
-# 2. MANDATORY: clean up the worktree and local branch
-#    (note: GitLab already auto-deletes the REMOTE branch via the
-#     remove_source_branch flag set in mr-create; this step removes
-#     the LOCAL branch and the worktree directory)
-scripts/oelite-gitlab.sh worktree-cleanup <agent> --delete-branch
+# 2. From another checkout, clean up one worktree and optionally its local branch.
+scripts/oelite-gitlab.sh worktree-cleanup <worktree-id> --delete-branch --mr <mr-iid> --expect-sha <reviewed-sha>
+# For checkout-only hygiene (including closed MRs), omit all three options.
 
 # 3. Sync local develop for next task (existing — §1.6)
 scripts/oelite-gitlab.sh worktree-sync
@@ -170,28 +166,25 @@ scripts/oelite-gitlab.sh worktree-create <agent> <branch> --issue <iid>
 
 | Role | Responsibility |
 |------|---------------|
-| **Any agent** | MUST run `worktree-cleanup <agent> --delete-branch` in the same session as `mr-status` confirming merge, before starting the next task |
+| **Any agent** | MUST run cleanup in the same session as `mr-status` confirms merge (use the SHA-bound form for local branch deletion), before starting the next task |
 | **Reviewer** | MUST include "Worktree cleaned up" in the MR approval comment (see `ISSUE-MR-TEMPLATES.md` Post-Approval Actions) |
 | **Emma** | MUST run `worktree-cleanup --all` periodically across active repos to sweep any leftovers |
 | **Isabella** | MUST run `worktree-check-stale` during post-merge issue audit and escalate to Emma if orphans found |
 
 ### What `worktree-cleanup` Does
 
-`worktree-cleanup` (and its `--all` / `--check-stale` variants) is a single subcommand that:
+`worktree-cleanup <agent-or-worktree-id>` and `--all` may remove clean checkouts after a source-MR lookup reports merged, closed, or not found. They preserve all branches and prune orphan registrations. No cleanup mode force-removes dirty worktrees. If deletion is intended, run the explicit deletion command before removing the checkout alone.
 
-1. Iterates every worktree in `.worktrees/<agent>-*` (or all worktrees for `--all`).
-2. For each worktree, queries GitLab for the MR whose `source_branch` matches the worktree's current branch.
-3. Removes the worktree if the MR is `merged` or `closed` (with `git worktree prune` for orphan / `prunable` state, then `git worktree remove --force`).
-4. Deletes the local feature branch (`git branch -D`) when `--delete-branch` is passed.
-5. Reports any worktree whose MR is still `open` (kept) or unknown (kept with a warning).
+`--delete-branch` independently reads the named same-project MR, requiring merged state, the matching source branch and reviewed SHA, and the same local branch tip. It scans the project open-MR inventory visible to its PAT across all pages, refusing open source or target dependencies and incomplete evidence. This is not a cross-project inventory or an atomic snapshot; coordinate cleanup with other writers and retain the branch when visibility or concurrency is in doubt. Only the local branch is deleted, with an expected-tip check after checkout removal. No wrapper remote deletion is supported.
 
 ### Failure to Comply
 
 | Scenario | Consequence |
 |----------|-------------|
-| Agent leaves worktree after merge, picks up new task | Reviewer MUST reject the next MR's handoff with: "Worktree from prior task not cleaned up. Run `worktree-cleanup <agent> --delete-branch` first." |
+| Agent leaves worktree after merge, picks up new task | Reviewer MUST reject the next MR's handoff with: "Worktree from prior task not cleaned up. Run `worktree-cleanup <worktree-id>` first." |
 | Reviewer approves MR without confirming cleanup | Audit finding; escalates to Emma for coaching |
 | Multiple `prunable` orphans accumulate in a repo | `worktree-cleanup --all` is mandatory; one-time migration per repo |
+| Deleting a branch with closed status, a stale tip, or open/ambiguous dependency evidence | Retain the worktree and branch; escalate to the MR owner |
 
 ---
 
@@ -482,7 +475,7 @@ This ensures commits are attributed to the correct agent regardless of the host 
 7. FIX       If changes requested: fix in worktree → push → re-review
 8. MERGE     Auto-merge on approval + CI green (GitLab)
 8.5 VERIFY   scripts/oelite-gitlab.sh mr-status <project> <mr-iid>   # MUST show: merged
-9. CLEANUP   ⛔ HARD GATE: scripts/oelite-gitlab.sh worktree-cleanup <agent> --delete-branch
+9. CLEANUP   ⛔ HYGIENE GATE: scripts/oelite-gitlab.sh worktree-cleanup <worktree-id>
              → Removes .worktrees/<agent>-<iid>/ and local feature branch
              → Prunes any prunable orphans
              → See §1.8 for rationale and enforcement
@@ -507,7 +500,7 @@ scripts/oelite-gitlab.sh worktree-list
 Review the output for worktrees with no recent activity. If a worktree is stale, remove it:
 
 ```bash
-scripts/oelite-gitlab.sh worktree-cleanup <agent> --delete-branch
+scripts/oelite-gitlab.sh worktree-cleanup <worktree-id>
 ```
 
 ### 3.6 Forbidden: Native IDE/AI Worktree Tools (Hard Gate)
@@ -1006,7 +999,7 @@ An issue is only `Done` when ALL are true:
 - [ ] No `Blocked` label remaining
 - [ ] **Issue closed in GitLab** via `issue-status closed` (not just labeled `Done`)
 - [ ] **Post-merge audit passed**: `issue-audit` confirms no orphaned open issues for this MR
-- [ ] **Worktree cleaned up**: `scripts/oelite-gitlab.sh worktree-cleanup <agent> --delete-branch` ran successfully in the same session as the merge verification — see §1.8
+- [ ] **Worktree cleaned up**: `scripts/oelite-gitlab.sh worktree-cleanup <worktree-id>` ran successfully in the same session as the merge verification — see §1.8
 - [ ] **(Release/promotion changes only)** UAT soak gate satisfied per §2.1.2: UAT pipeline green, UAT health check passed, Olivia/Isabella validation recorded on the release issue
 
 ### 8.5 Issue Comment Templates
@@ -1120,7 +1113,7 @@ scripts/oelite-gitlab.sh issue-comment oelite/helios/core 42 daniel "Implementat
 | `scripts/oelite-gitlab.sh worktree-create <agent> <branch> [base] [--issue <iid>] [--no-issue]` | Create worktree (issue-keyed or legacy) |
 | `scripts/oelite-gitlab.sh worktree-list` | List all active worktrees in the current repo |
 | `scripts/oelite-gitlab.sh worktree-remove <worktree-id>` | Remove a worktree (worktree-id = agent or agent-issue) |
-| `scripts/oelite-gitlab.sh worktree-cleanup <agent> [--delete-branch]` | **HARD GATE** — verify MR state, prune orphans, remove merged/closed worktrees, optionally delete local branch. See §1.8. |
+| `scripts/oelite-gitlab.sh worktree-cleanup <agent-or-worktree-id>` | **HYGIENE GATE** — remove eligible clean worktrees, prune orphan registrations, and retain branches. See §1.8 for separately verified local deletion. |
 | `scripts/oelite-gitlab.sh worktree-cleanup --all` | Sweep all worktrees in the current repo; remove those whose linked MR is merged/closed. For periodic Emma/Isabella audits. |
 | `scripts/oelite-gitlab.sh worktree-check-stale [--agent <agent>] [--cleanup]` | Report worktrees with no commits in >24h or whose MR is merged/closed. Dry-run by default; `--cleanup` to auto-remove. |
 | `scripts/oelite-gitlab.sh worktree-owner <worktree-id> [new-owner]` | View or update worktree owner DNA (commit attribution). |

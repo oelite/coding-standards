@@ -1098,7 +1098,9 @@ $ git branch
 
 ```bash
 # Agent self-cleanup (per §1.8 — same session as merge verification)
-scripts/oelite-gitlab.sh worktree-cleanup <agent> --delete-branch
+scripts/oelite-gitlab.sh worktree-cleanup <agent-or-worktree-id>
+# Explicit local branch deletion requires the reviewed merge evidence and inventory gate:
+scripts/oelite-gitlab.sh worktree-cleanup <worktree-id> --delete-branch --mr <iid> --expect-sha <reviewed-sha>
 
 # Emma/Isabella periodic sweep (covers all agents)
 scripts/oelite-gitlab.sh worktree-cleanup --all

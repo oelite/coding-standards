@@ -103,6 +103,11 @@ get_mr_state_for_branch() { print -r -- "$STUB_MR_STATE"; }
 
 # ────────────────────────────────────────────────────────────────────
 print "\nTEST 1 (#49): cleanup with 2 matching worktrees, MRs still open"
+# TRAP-1 fixture: a stale orphan path inside a multi-record worktree list.
+git -C "$TMPROOT" worktree add -q -b feature/wt-orphan "$TMPROOT/.worktrees/daniel-70"
+rm -rf -- "$TMPROOT/.worktrees/daniel-70"
+mkdir -p "$TMPROOT/.worktrees/daniel-70"
+print -r -- '/.worktrees/' > "$TMPROOT/.gitignore"
 STUB_MR_STATE="opened"
 OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup daniel 2>&1)"
 RC=$?
@@ -111,7 +116,11 @@ if [[ $RC -eq 0 ]]; then
 else
   fail "expected exit 0, got $RC"
 fi
-print "$OUT" | grep -q "still open; not removing" \
+print -r -- "$OUT"
+print "$OUT" | grep -q "daniel-70; registered metadata pruned" \
+  && pass "orphan record is reported and skipped" \
+  || fail "orphan record not reported"
+print "$OUT" | grep -q "MR=opened; open" \
   && pass "open-MR worktree skipped with visible guard message" \
   || fail "open-MR guard message missing"
 assert_dir_exists "$TMPROOT/.worktrees/daniel-35" "worktree daniel-35 preserved"
@@ -131,26 +140,24 @@ assert_dir_gone "$TMPROOT/.worktrees/daniel-35" "worktree daniel-35 removed (MR=
 assert_dir_gone "$TMPROOT/.worktrees/daniel-43" "worktree daniel-43 removed (MR=merged)"
 assert_dir_exists "$TMPROOT/.worktrees/sophia-37" "other agent's worktree untouched"
 
-print "\nTEST 3 (#49): --delete-branch removes local branches too"
-# Fresh daniel worktree (branch unique to this test) with MR closed.
+print "\nTEST 3 (#166): closed MR allows checkout-only hygiene, not branch deletion"
 git -C "$TMPROOT" worktree add -q -b feature/wt-daniel-50 "$TMPROOT/.worktrees/daniel-50"
-STUB_MR_STATE="closed"
-OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup daniel --delete-branch 2>&1)"
-RC=$?
-if [[ $RC -eq 0 ]]; then
-  pass "exit 0 with --delete-branch on merged worktree"
+STUB_MR_STATE=closed
+if (cd "$TMPROOT" && cmd_worktree_cleanup daniel-50 --delete-branch) >/dev/null 2>&1; then
+  fail 'unbound deletion unexpectedly accepted'
 else
-  fail "expected exit 0, got $RC"
+  pass 'unbound deletion refused'
 fi
-assert_dir_gone "$TMPROOT/.worktrees/daniel-50" "worktree daniel-50 removed (MR=closed)"
-assert_branch_gone "feature/wt-daniel-50" "local branch feature/wt-daniel-50 deleted"
-assert_branch_exists "feature/wt-c" "sophia's branch feature/wt-c untouched"
+assert_dir_exists "$TMPROOT/.worktrees/daniel-50" 'unbound deletion preserves worktree'
+(cd "$TMPROOT" && cmd_worktree_cleanup daniel-50) >/dev/null
+assert_dir_gone "$TMPROOT/.worktrees/daniel-50" 'closed MR checkout removed without deletion'
+assert_branch_exists feature/wt-daniel-50 'closed MR branch retained'
 
 print "\nTEST 4 (#49): no matching worktrees exits cleanly"
 STUB_MR_STATE="not_found"
 OUT="$(cd "$TMPROOT" && cmd_worktree_cleanup ethan 2>&1)"
 RC=$?
-if [[ $RC -eq 0 && "$OUT" == *"No worktree found for agent: ethan"* ]]; then
+if [[ $RC -eq 0 && "$OUT" == *"No worktree found for ethan"* ]]; then
   pass "exit 0 + info message when agent has no worktrees"
 else
   fail "expected clean no-match exit (rc=$RC, out=$OUT)"
@@ -202,83 +209,14 @@ fi
 
 print ""
 print "════════════════════════════════════"
-print "INFRA-288 regression tests: remote-branch deletion guard + mr-merge flags"
-
-# ────────────────────────────────────────────────────────────────────
-# INFRA-288 TEST 8: assert_no_open_mr_references_branch blocks when an open
-# MR references the branch (stubbed MR state = opened).
-print "\nTEST 8 (#288): remote-delete guard BLOCKS branch with open MR"
-STUB_MR_STATE="opened"
-RC=0
-OUT="$(assert_no_open_mr_references_branch "oelite/test/project" "feature/stacked-src" 2>&1)" || RC=$?
-if [[ $RC -eq 1 && "$OUT" == *"[BLOCKED]"* && "$OUT" == *"OPEN merge request"* ]]; then
-  pass "guard refuses branch with open MR (exit 1, [BLOCKED] message)"
+source "$WRAPPER" help >/dev/null
+api_get() { _API_STATUS=500; _API_RESPONSE='{}'; }
+get_pat() { print testpat; }
+if get_mr_state_for_branch oelite/test/project feature/test >/dev/null 2>&1; then
+  fail 'state lookup swallowed API failure'
 else
-  fail "guard did not block open-MR branch (rc=$RC, out=$OUT)"
+  pass 'state lookup refuses API failure'
 fi
-
-# INFRA-288 TEST 9: guard allows deletion when MR is merged/closed/not_found.
-print "\nTEST 9 (#288): remote-delete guard ALLOWS branch without open MR"
-for state in merged closed not_found; do
-  STUB_MR_STATE="$state"
-  RC=0
-  OUT="$(assert_no_open_mr_references_branch "oelite/test/project" "feature/merged-branch" 2>&1)" || RC=$?
-  if [[ $RC -eq 0 ]]; then
-    pass "guard allows deletion when MR state=$state"
-  else
-    fail "guard wrongly blocked MR state=$state (rc=$RC, out=$OUT)"
-  fi
-done
-
-# INFRA-288 TEST 10: guard fails closed on missing arguments.
-print "\nTEST 10 (#288): remote-delete guard fails closed on missing args"
-STUB_MR_STATE="not_found"
-RC=0
-OUT="$(assert_no_open_mr_references_branch "oelite/test/project" "" 2>&1)" || RC=$?
-if [[ $RC -eq 1 ]]; then
-  pass "guard fails closed (exit 1) when branch arg is empty"
-else
-  fail "guard did not fail closed on empty branch arg (rc=$RC)"
-fi
-RC=0
-OUT="$(assert_no_open_mr_references_branch "" "some-branch" 2>&1)" || RC=$?
-if [[ $RC -eq 1 ]]; then
-  pass "guard fails closed (exit 1) when project arg is empty"
-else
-  fail "guard did not fail closed on empty project arg (rc=$RC)"
-fi
-
-# INFRA-288 TEST 10b (Grace review, MR !91 warning #2): guard FAILS CLOSED
-# when the GitLab API query fails (unreachable / non-200). The real
-# get_mr_state_for_branch now returns 1 on API error (it used to swallow
-# non-200 and return "not_found", wrongly allowing deletion); the guard
-# must propagate that failure. Re-source the wrapper to restore the REAL
-# functions (the harness stub overwrote them), then stub api_get + get_pat
-# to simulate a 500 — no network, no keychain.
-print "\nTEST 10b (#288): remote-delete guard FAILS CLOSED on API failure"
-source "$WRAPPER" help >/dev/null   # restore REAL get_mr_state_for_branch / assert
-api_get() { _API_STATUS=500; _API_RESPONSE='{"message":"500 Internal Server Error"}'; }
-get_pat() { print "testpat"; }
-RC=0
-OUT="$(assert_no_open_mr_references_branch "oelite/test/project" "feature/stacked-src" 2>&1)" || RC=$?
-if [[ $RC -eq 1 && "$OUT" == *"[BLOCKED]"* && "$OUT" == *"fail-closed"* ]]; then
-  pass "guard refuses deletion when GitLab API query fails (fail-closed)"
-else
-  fail "guard did NOT fail closed on API failure (rc=$RC, out=$OUT)"
-fi
-# And the real get_mr_state_for_branch itself must return 1 on API error.
-RC=0
-OUT="$(get_mr_state_for_branch "oelite/test/project" "feature/stacked-src" 2>&1)" || RC=$?
-if [[ $RC -eq 1 ]]; then
-  pass "get_mr_state_for_branch returns 1 on API error (no 'not_found' swallowed)"
-else
-  fail "get_mr_state_for_branch swallowed API error (rc=$RC, out=$OUT)"
-fi
-# Restore the harness stubs for any later tests.
-get_mr_state_for_branch() { print -r -- "$STUB_MR_STATE"; }
-api_get() { :; }  # neutralize the 500 stub (re-stubbed per-test as needed)
-
-# #288 preservation assertions now run with the #166 merge fixture below.
 
 # INFRA-288 TEST 12: mr-merge rejects unknown flags (argument parsing) —
 # exercises the REAL shipped cmd_mr_merge via a stubbed api_put (no network).
@@ -295,7 +233,7 @@ fi
 # no remote branch deletion (grep-level static assertion against
 # `git push --delete` / `git push origin :<ref>`).
 print "\nTEST 13 (#288): no remote branch deletion in cleanup code paths"
-for fn in cmd_worktree_cleanup cmd_worktree_remove cleanup_local_worktree_for_branch; do
+for fn in cmd_worktree_cleanup cmd_worktree_remove cleanup_reviewed_local_branch; do
   BODY=$(typeset -f "$fn")
   if print -r -- "$BODY" | grep -qE 'git (-C [^ ]+ )?push .*--delete|git (-C [^ ]+ )?push .*origin :|push .*:refs/heads/'; then
     fail "$fn contains a remote branch deletion command"
@@ -806,7 +744,7 @@ api_put() {
 api_post() { print -r -- "POST:$1" >> "$MERGE_CALL_LOG"; return 99; }
 api_call() { print -r -- "unexpected:$1" >> "$MERGE_CALL_LOG"; return 99; }
 get_gitlab_project_path() { print -r -- oelite/test/project; }
-cleanup_local_worktree_for_branch() { print -r -- "cleanup:$2:$3:$4" >> "$MERGE_CALL_LOG"; }
+cleanup_reviewed_local_branch() { print -r -- "cleanup:$2:$3:$4" >> "$MERGE_CALL_LOG"; }
 cmd_worktree_cleanup() { print -r -- cleanup >> "$MERGE_CALL_LOG"; return 99; }
 
 merge_case() {
@@ -863,41 +801,6 @@ merge_case preserve-flags 0 'Source branch and local worktrees preserved' merge 
 merge_case matching-expect-sha 0 '[OK] MR !999 merged by emma' merge emma --expect-sha "$REVIEWED_SHA"
 merge_case delete-rejected 1 'preservation-only' none emma --sha "$REVIEWED_SHA" --delete-source-branch
 merge_case delete-rejected-with-preserve 1 'preservation-only' none emma --delete-source-branch --preserve-worktree --sha "$REVIEWED_SHA"
-merge_case delete-rejected-open-dependency 1 'preservation-only' none emma --delete-source-branch --sha "$REVIEWED_SHA"
-merge_case delete-rejected-unverifiable-dependency 1 'preservation-only' none emma --delete-source-branch --sha "$REVIEWED_SHA"
-
-# Even the shared dependency guard must fail closed before any deletion-capable
-# caller can interpret malformed/unavailable evidence as an empty MR list.
-GUARD_CALLS="$TMPROOT/dependency-guard-calls"
-get_pat() { print testpat; }
-api_get() {
-  print -r -- "$1" >> "$GUARD_CALLS"
-  case "$scenario" in
-    downstream-open) _API_STATUS=200; _API_RESPONSE='[{"iid":42}]' ;;
-    dependency-unverifiable) _API_STATUS=200; _API_RESPONSE='not-json' ;;
-    dependency-unavailable) _API_STATUS=503; _API_RESPONSE='{}' ;;
-  esac
-}
-for scenario in downstream-open dependency-unverifiable dependency-unavailable; do
-  : > "$GUARD_CALLS"
-  RC=0
-  OUT="$(assert_no_open_mr_references_branch oelite/test/project feature/merge-fixture 2>&1)" || RC=$?
-  if [[ $RC -ne 0 && -s "$GUARD_CALLS" ]]; then
-    pass "$scenario: dependency check refuses before deletion or merge request"
-  else
-    fail "$scenario: dependency check did not fail closed (rc=$RC output=$OUT)"
-  fi
-done
-get_pat() { print 'testpat'; }
-api_get() {
-  print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
-  _API_STATUS=200
-  _API_RESPONSE="{\"sha\":\"$server_sha\"}"
-  case "$scenario" in
-    duplicate-head) _API_RESPONSE="{\"sha\":\"$MOVED_SHA\",\"sha\":\"$server_sha\"}" ;;
-    conflicting-head) _API_RESPONSE="{\"sha\":\"$server_sha\",\"diff_refs\":{\"head_sha\":\"$MOVED_SHA\"}}" ;;
-  esac
-}
 merge_case absent 1 'Supply --expect-sha or --sha' none emma
 merge_case dangling 1 'full 40-character' none emma --sha
 for bad in '' abc123 "${REVIEWED_SHA}a" "${REVIEWED_SHA%?}z" "$REVIEWED_SHA"$'\n' '{"sha":"invalid"}' "${REVIEWED_SHA}0"; do
@@ -929,6 +832,44 @@ merge_case wrong-result-sha 1 "observed SHA $MOVED_SHA" merge emma --sha "$REVIE
 merge_case malformed-result 1 'Merge not confirmed' merge emma --sha "$REVIEWED_SHA"
 merge_case lost-response 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA"
 merge_case completion-lost 1 'unavailable after PUT' merge emma --sha "$REVIEWED_SHA" --preserve-worktree
+
+print "\nTEST 40 (#166/!182): shared api_call discards evidence on transport failure"
+FAKE_BIN="$TMPROOT/fakebin"; mkdir -p "$FAKE_BIN"
+cat > "$FAKE_BIN/curl" <<'EOF'
+#!/bin/zsh
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -D) hdr="$2"; shift 2 ;;
+    -w|--header|--request|--data-binary) shift 2 ;;
+    *) shift ;;
+  esac
+done
+print 'HTTP/1.1 200 OK' > "$hdr"
+print '{"state":"merged","sha":"deadbeef"}' > "$out"
+print -n 200
+exit 56
+EOF
+chmod +x "$FAKE_BIN/curl"
+source "$WRAPPER" help >/dev/null
+RC=0
+_SAVED_PATH="$PATH"
+PATH="$FAKE_BIN:$PATH"
+api_get /projects/x/merge_requests/1 testpat || RC=$?
+PATH="$_SAVED_PATH"
+if [[ $RC -eq 56 && "$_API_STATUS" == 000 && -z "$_API_RESPONSE" ]]; then
+  pass 'transport failure returns non-zero, forces status 000 and clears the body'
+else
+  fail "shared transport contract: rc=$RC status=$_API_STATUS response=${_API_RESPONSE}"
+fi
+get_pat() { print 'testpat'; }
+RC=0
+OUT=$(PATH="$FAKE_BIN:$PATH" cmd_approvals_set oelite/test/project ethan 2 --reset-approvals-on-push on 2>&1) || RC=$?
+if [[ $RC -ne 0 && "$OUT" != *'[OK]'* ]] && ! print -r -- "$OUT" | grep -qE 'PRIVATE-TOKEN|testpat'; then
+  pass 'adjacent approvals-set caller fails closed on transport failure without success claim'
+else
+  fail "approvals-set transport failure: rc=$RC out=$OUT"
+fi
 
 print ""
 print "════════════════════════════════════"
