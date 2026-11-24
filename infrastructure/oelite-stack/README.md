@@ -300,6 +300,50 @@ docker compose -f docker-compose.shared.yml --profile ui up -d oelite-opensearch
 ./oelite-stack.sh clean && ./oelite-stack.sh up && ./oelite-stack.sh init
 ```
 
+### Per-service credential overlap & replacement (#123)
+
+Data-preserving credential replacement for Mongo project identities, Redis ACL
+identities, ClickHouse application users, RabbitMQ project identities, MinIO
+service accounts, and MongoStudioUI operator credentials is runbook-driven:
+`docs/CREDENTIAL-OVERLAP-RUNBOOK.md`. The runbook requires a **distinct
+replacement identity** (a same-user password rewrite is never recorded as
+rotation), preserves all named data volumes (no `clean`, no volume deletion),
+and defines owner-confirmed consumer inventory inputs, maintenance-window
+gates, secret-manager backup/restore rollback, redacted fingerprint evidence,
+stop conditions, and per-service fresh-connection vs existing-connection
+invalidation semantics.
+
+The offline gate helper refuses to proceed — naming every missing
+prerequisite — when the consumer inventory, owner confirmations, approved
+backup reference, per-service evidence, or maintenance-window confirmation is
+absent. It never contacts a service and never handles secret values:
+
+```bash
+# Validate prerequisites (refuses, naming gaps, before anything else)
+./scripts/credential-overlap.sh gates --service mongo \
+  --inventory ./overlap/inventory.txt --evidence-dir ./overlap/evidence \
+  --maintenance-window-approved
+
+# Print the ordered procedure summary (cutover order, stop conditions,
+# rollback semantics); mutates nothing
+./scripts/credential-overlap.sh plan --service mongo --inventory ./overlap/inventory.txt
+
+# Redacted evidence: record a timestamped fingerprint only (value on stdin,
+# never echoed)
+./scripts/credential-overlap.sh fingerprint <<< "<value>"
+
+# Offline regression suites (no service contact, synthetic values)
+bash scripts/tests/test-credential-overlap.sh
+bash scripts/tests/test-credential-fingerprint.sh
+```
+
+MongoStudioUI operator credentials fail closed until the owner records the
+auth backend, alternate operator access, persistent-data backup/recovery
+evidence, and documented session/token invalidation behavior; unknown session
+behavior blocks execution. Redis overlap requires the ACL dual-identity path;
+without that evidence execution is blocked. Full procedure and evidence
+format: `docs/CREDENTIAL-OVERLAP-RUNBOOK.md`.
+
 ### Health-check credential attestation
 
 `./oelite-stack.sh health` compares SHA-256 fingerprints internally without
