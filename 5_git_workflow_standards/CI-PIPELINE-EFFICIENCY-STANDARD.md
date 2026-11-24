@@ -4,8 +4,8 @@
 > **Scope**: ALL OElite sub-repositories (normative for every `.gitlab-ci.yml`)
 > **Maintained by**: Ethan (DevOps & Reliability)
 > **Status**: Active
-> **Version**: 1.2.0
-> **Issues**: TASK-102 (#102), TASK-104 (#104), #116 — v1.2.0 amends per stakeholder directive: E2E is developer-local only; all CI/CD E2E execution is prohibited
+> **Version**: 1.3.0
+> **Issues**: TASK-102 (#102), TASK-104 (#104), #116 — v1.2.0 amends per stakeholder directive: E2E is developer-local only; all CI/CD E2E execution is prohibited · v1.3.0 adds §3.6 shared build-dir/get_sources serialization (#168)
 
 ---
 
@@ -117,6 +117,32 @@ Ethan MUST enable **Settings → CI/CD → General pipelines → "Auto-cancel re
 
 Projects MUST keep **Settings → Merge requests → "Pipelines must succeed"** enabled so the MR pipeline (build + unit) remains the merge gate even though E2E is absent from it.
 
+### 3.6 Shared build-dir / get_sources serialization (Mandatory)
+
+Concurrent jobs of the same project on one runner share the runner's per-project build dir (`/builds/<project>`) and its `<project>.tmp/git-template` scratch dir. When two jobs' `get_sources` stages overlap — most commonly an MR pipeline concurrent with the `develop` pipeline of the same project — the concurrent `git clone --template` writes contend on `.tmp/git-template/config` and the job fails with:
+
+```
+error: could not lock config file /builds/<project>.tmp/git-template/config: File exists (exit 255)
+```
+
+Single-job retries mitigate but do not scale (evidence: coding-standards #144 diagnosis, #163 recurrence inventory, #168 — three consecutive same-signature failures on !192's `validate-peer-registry` while a develop pipeline ran).
+
+Every job that triggers a runner-side checkout — in practice, every job in a `.gitlab-ci.yml` — MUST declare the same project-wide `resource_group` so only one job's checkout runs at a time (reference implementation: `coding-standards/.gitlab-ci.yml`, resource group `git-template-build-lock`):
+
+```yaml
+some-job:
+  resource_group: git-template-build-lock   # per-project name; SAME value in every job
+```
+
+**Guarantees** (verified against current GitLab docs, `docs.gitlab.com/ci/yaml` → `resource_group`): jobs sharing a resource group are mutually exclusive **across different pipelines of the same project**, not only within one pipeline. With one shared group, at most one checkout runs at any moment for the whole project — MR vs `develop`, `web`/`api` triggers included. Serialization is project-scoped, which matches the contention domain: build dirs (and the git-template dir inside them) are per project, so no cross-project serialization is needed or provided.
+
+**What it does NOT guarantee (residual risk, be honest in MR reviews):**
+
+- **Opt-in per job.** Serialization applies only to jobs declaring the `resource_group`. A job added without it reintroduces the race; the compliance checklist below enforces the pattern.
+- **Whole-job serialization, not checkout-window serialization.** Same-stage jobs of one pipeline queue behind each other, trading wall-time parallelism for safety. Accepted for short jobs; a repo with genuinely long parallel test jobs may use one resource group PER JOB instead — but per-job groups no longer cover cross-job cross-pipeline collisions (e.g. `job-A` of pipeline 1 vs `job-B` of pipeline 2), so that tradeoff must be justified in a job comment.
+- **Queuing under load.** Concurrent same-group jobs wait (unordered process mode) rather than fail; heavy simultaneous pipeline load can delay later jobs. Acceptable given short job durations.
+- **Runner-host activity is out of scope.** Manual or non-CI git operations on runner hosts are a runner-admin concern (#163 note 122505); this pattern only serializes CI jobs.
+
 ---
 
 ## 4. Caching & Runner Efficiency (Recommended)
@@ -130,7 +156,7 @@ Projects MUST keep **Settings → Merge requests → "Pipelines must succeed"** 
 ## 5. Rollout Plan (Ethan-owned)
 
 1. Update `coding-standards/.gitlab-ci.yml` as the reference implementation (this repo).
-2. Roll the `workflow:` block + timeouts + `interruptible` + validated fail-fast config into all active repos' `.gitlab-ci.yml` (22+ repos; `mercury/runners` CI remains disabled with `SKIP_BUILD=true` until separately reinstated). Use per-repo issues/worktrees as required by the Git workflow; no pilot/wave sequencing is mandated.
+2. Roll the `workflow:` block + timeouts + `interruptible` + validated fail-fast config + the shared build-dir `resource_group` (§3.6) into all active repos' `.gitlab-ci.yml` (22+ repos; `mercury/runners` CI remains disabled with `SKIP_BUILD=true` until separately reinstated). Use per-repo issues/worktrees as required by the Git workflow; no pilot/wave sequencing is mandated.
 3. Enable "Auto-cancel redundant pipelines" group-wide; verify per project via settings audit.
 4. Announce the developer local-E2E contract via Emma (team communication) and update onboarding docs (Isabella).
 
@@ -143,5 +169,6 @@ Projects MUST keep **Settings → Merge requests → "Pipelines must succeed"** 
 - [ ] No E2E jobs in any CI/CD pipeline, including promotion chains; local E2E evidence required in the MR; no nightly E2E schedule configured
 - [ ] Fail-fast configured in test runner config (`maxFailures` for Playwright / `--bail` for Jest-Vitest / bounded .NET strategy per §3.1)
 - [ ] "Auto-cancel redundant pipelines" + "Pipelines must succeed" enabled
+- [ ] All jobs declare the shared build-dir `resource_group` (§3.6) — no job's get_sources can overlap another pipeline's checkout
 - [ ] Caching configured for package managers
 - [ ] `deploy_uat` / `deploy_prod` branch-gated rules unchanged (§2.1.2 still holds)

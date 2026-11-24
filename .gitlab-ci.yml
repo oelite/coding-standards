@@ -25,6 +25,25 @@ stages:
   - security
 
 # -----------------------------------------------------------------------------
+# get_sources serialization (coding-standards#168, ref #144/#163)
+# Every job of this project runs the runner-side `get_sources` stage against the
+# SHARED runner build dir (/builds/oelite/coding-standards) and its
+# /builds/oelite/coding-standards.tmp/git-template scratch dir. When two jobs'
+# get_sources overlap — e.g. an MR pipeline concurrent with the develop pipeline
+# on the same runner — concurrent `git clone --template` writes contend on
+# .../git-template/config and the job dies with
+#   error: could not lock config file .../git-template/config: File exists
+#   (exit 255)
+# Fix: ALL jobs declare the SAME resource_group. Verified GitLab semantics
+# (docs.gitlab.com/ci/yaml, resource_group): jobs sharing a resource group are
+# mutually exclusive ACROSS DIFFERENT PIPELINES of the same project, not only
+# within one pipeline — so at most one checkout runs at any moment for the
+# whole project. Cost: same-stage jobs that previously ran in parallel now
+# queue; accepted because these jobs are short (5–10m timeouts) and get_sources
+# itself takes seconds.
+# ⚠️ ANY NEW JOB added to this file MUST also carry this resource_group, or it
+# reintroduces the race. Recorded in CI-PIPELINE-EFFICIENCY-STANDARD.md §3.6.
+# -----------------------------------------------------------------------------
 # L3 transcript / MR-artifact secret scanning (TASK-150 / coding-standards#149)
 # Scans recorded agent session transcripts and MR artifacts for accidental
 # secret-value emission. Fails the job (exit non-zero) when a match is found,
@@ -39,6 +58,8 @@ stages:
 scan-session-secrets:
   stage: security
   image: python:3.12-alpine
+  # Serialize get_sources with all other jobs/pipelines of this project (#168).
+  resource_group: git-template-build-lock
   script:
     - |
       set -eu
@@ -112,6 +133,8 @@ scan-session-secrets:
 validate-peer-registry:
   stage: test
   image: python:3.12-alpine
+  # Serialize get_sources with all other jobs/pipelines of this project (#168).
+  resource_group: git-template-build-lock
   before_script:
     - pip install --no-cache-dir pyyaml jsonschema
   script:
@@ -128,6 +151,8 @@ validate-peer-registry:
 peers-health-check:
   stage: test
   image: mcr.microsoft.com/dotnet/sdk:8.0-alpine
+  # Serialize get_sources with all other jobs/pipelines of this project (#168).
+  resource_group: git-template-build-lock
   script:
     # Run against UAT peers — non-blocking warning so UAT outages don't block standards merges.
     # Registry validation above is the blocking gate; this job provides visibility.
@@ -142,6 +167,8 @@ peers-health-check:
 scripts-regression:
   stage: test
   image: alpine:3.20
+  # Serialize get_sources with all other jobs/pipelines of this project (#168).
+  resource_group: git-template-build-lock
   before_script:
     - apk add --no-cache git bash zsh python3
   script:
