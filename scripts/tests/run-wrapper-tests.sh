@@ -402,6 +402,12 @@ RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
   pass 'unsafe remote push override prevents creation' || fail 'unsafe push override accepted'
 git -C "$repo" config --unset remote.origin.push
 
+git -C "$repo" config "url.$fixture/alternate-origin.insteadOf" "$fixture/origin"
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+[[ $RC == 1 && "$OUT" == *'remote push overrides'* && ! -e "$wt" ]] &&
+  pass 'insteadOf URL rewrite is refused as a push override' || fail 'insteadOf rewrite accepted'
+git -C "$repo" config --unset "url.$fixture/alternate-origin.insteadOf"
+
 # Inject a competing destination at the second publish, after both files have
 # been staged and the first hard link has succeeded. Use a real link failure.
 create_with_second_hook_collision() (

@@ -433,7 +433,7 @@ verify_worktree_push_config() {
   # These options can redirect a bare push away from the verified upstream.
   # Do not print their values: push URLs may carry credentials.
   git -C "$wt_path" config --get-regexp \
-    '^(remote\..*\.(push|pushurl|mirror)|remote\.pushdefault|branch\..*\.pushremote|url\..*\.pushinsteadof)$' >/dev/null || rc=$?
+    '^(remote\..*\.(push|pushurl|mirror)|remote\.pushdefault|branch\..*\.pushremote|url\..*\.(pushinsteadof|insteadof))$' >/dev/null || rc=$?
   if [[ "$rc" != 1 ]]; then
     echo "[ERROR] Push blocked: cannot verify safe push configuration; ask a maintainer to reconcile remote push overrides." >&2
     return 1
