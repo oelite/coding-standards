@@ -2338,12 +2338,17 @@ cmd_mr_approve() {
       # can still receive HTTP 401 from the approve endpoint; transient,
       # endpoint-level, no approval recorded). A read-only GET /user probe
       # with the SAME PAT classifies the attempt; no body or secret is
-      # printed and no approval is claimed.
-      local token_probe="unverified"
-      if api_get "/user" "$pat" && [[ "$_API_STATUS" == "200" ]]; then
-        token_probe="valid"
+      # printed and no approval is claimed. A probe that fails before an
+      # HTTP verdict is classified separately (token_probe_unverified):
+      # the token was never rejected, so the token-invalid class would be
+      # dishonest (fail closed, no approval claimed).
+      local probe_rc=0
+      api_get "/user" "$pat" || probe_rc=$?
+      if (( probe_rc != 0 )); then
+        echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent: the read-only GET /user probe with the same credential failed before an HTTP response (token_probe_unverified); token validity could not be verified, so the 401 cannot be classified. No approval claimed (fail closed). Retry mr-approve once connectivity is restored." >&2
+        return 1
       fi
-      if [[ "$token_probe" == "valid" ]]; then
+      if [[ "$_API_STATUS" == "200" ]]; then
         echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent (endpoint_http_401_approve_anomaly): the token is live (GET /user verified with the same credential) but the approve endpoint rejected the attempt — the fresh-approve 401 class diagnosed in issue #162. The approvals readback confirms no approval was recorded. Verify the reviewer's project membership and approval eligibility, then retry mr-approve; while the endpoint rejects the attempt, record the exact-head verdict as an mr-comment note instead." >&2
       else
         echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent: the GitLab endpoint rejected the token — invalid, expired, or missing api scope (endpoint_http_401). Run 'oelite-gitlab.sh setup' to verify PAT validity." >&2
@@ -4378,8 +4383,11 @@ print(sha.lower())
 #                  equals the reviewed source head. Stale or other-SHA
 #                  pipeline evidence refuses. #138 gap 2: a definitively
 #                  FAILED head pipeline proceeds only when the caller passes
-#                  the explicit --i-understand-failed-pipeline flag; any
-#                  other non-success state refuses unconditionally.
+#                  the explicit --i-understand-failed-pipeline flag, and that
+#                  override is STATUS-AXIS-ONLY: the SHA-binding and
+#                  created_at checks still apply, so the failed verdict must
+#                  belong to the exact reviewed head; any other non-success
+#                  state refuses unconditionally.
 #   Approval axis — at least one recorded approval from a user other than the
 #                  MR author whose approved_at is not older than the head
 #                  pipeline's creation, i.e. the approval must not predate the
@@ -4447,16 +4455,24 @@ def main():
         if pipeline is None:
             refuse("pipeline_missing")
         status = pipeline.get("status")
+        failed_override = False
         if status != "success":
             if status == "failed" and allow_failed:
-                print("PROCEED failed_override")
-                return
-            refuse("pipeline_status", status if isinstance(status, str) and status else "unknown")
+                # #138: the --i-understand-failed-pipeline override applies to
+                # the STATUS axis only. It admits a determinate red verdict,
+                # but the SHA-binding and created_at checks below still run:
+                # the failed verdict must belong to the exact reviewed head.
+                failed_override = True
+            else:
+                refuse("pipeline_status", status if isinstance(status, str) and status else "unknown")
         p_sha = pipeline.get("sha")
         if not isinstance(p_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", p_sha) or p_sha.lower() != head.lower():
             refuse("pipeline_sha", p_sha if isinstance(p_sha, str) and p_sha else "unknown")
         if parse_ts(pipeline.get("created_at")) is None:
             refuse("pipeline_created_at")
+        if failed_override:
+            print("PROCEED failed_override")
+            return
         print("PROCEED")
         return
     # Approval axis: live approvals readback bound to the reviewed head.
@@ -4656,7 +4672,7 @@ cmd_mr_merge() {
     return 1
   fi
   if [[ "$verdict" == *'failed_override'* ]]; then
-    echo "[WARN] MR !$mr_iid head pipeline is FAILED at the reviewed SHA $expected_sha; merging on the explicit --i-understand-failed-pipeline override (issue #138). Exact-head SHA and independent-approval checks remain enforced." >&2
+    echo "[WARN] MR !$mr_iid head pipeline is FAILED at the reviewed SHA $expected_sha; merging on the explicit --i-understand-failed-pipeline override (status-axis only, issue #138). The failed verdict was verified against the exact reviewed SHA, and the independent-approval check remains enforced." >&2
   fi
 
   if ! api_get "$endpoint/approvals" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
@@ -6202,7 +6218,9 @@ COMMANDS:
     is only reported as recorded after a read-only approvals readback
     confirms the reviewer. A fresh-approve HTTP 401 whose credential still
     passes a read-only GET /user probe is classified as the #162 anomaly
-    class (endpoint_http_401_approve_anomaly) rather than a dead token.
+    class (endpoint_http_401_approve_anomaly) rather than a dead token; a
+    probe that fails before an HTTP response is classified as
+    token_probe_unverified (fail closed, no approval claimed).
     Example: oelite-gitlab.sh mr-approve uranus/origin-auth 15 grace
 
   mr-unapprove <project-path> <mr-iid> <agent>
@@ -6225,7 +6243,10 @@ COMMANDS:
     missing or unreadable evidence refuse; approvals_required=0 and the
     approved flag are never treated as approval (#165). A definitively
     FAILED head pipeline merges only with the explicit
-    --i-understand-failed-pipeline override (#138); running, pending,
+    --i-understand-failed-pipeline override (#138); that override is
+    status-axis-only — the failed pipeline must still be bound to the exact
+    reviewed SHA (stale or other-SHA failed evidence refuses even with the
+    flag) — and running, pending,
     canceled, or unknown pipeline states refuse even with the flag. Only the
     source SHA on the PUT is server-atomic: approval or CI changes after the
     final readback are outside this guard's window; closing that residual

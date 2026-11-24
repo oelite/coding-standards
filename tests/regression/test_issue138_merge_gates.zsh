@@ -11,8 +11,9 @@
 # Gap 3: a fresh-approve HTTP 401 is classified with a read-only GET /user
 #   probe using the same credential — a live token yields the #162 anomaly
 #   class (endpoint_http_401_approve_anomaly); a rejected probe yields the
-#   token-invalid class. No approval is ever claimed from a 401 and no
-#   secret material is printed.
+#   token-invalid class; a probe that fails before an HTTP response yields
+#   the token_probe_unverified class. No approval is ever claimed from a
+#   401 and no secret material is printed.
 #
 # Fully offline: the wrapper is sourced from a temp-dir copy with a stub
 # environment, HTTP is intercepted with a curl stub, and no live approval
@@ -54,7 +55,7 @@ get_pat() { print -r -- "$PAT_STUB"; }
 # Endpoint-keyed GET responses; PUT/POST share per-method status/body.
 GET_MR_STATUS=200 GET_MR_BODY=''
 GET_APPROVALS_STATUS=200 GET_APPROVALS_BODY=''
-GET_USER_STATUS=200 GET_USER_BODY=''
+GET_USER_STATUS=200 GET_USER_BODY='' GET_USER_RC=0
 PUT_STATUS=200 PUT_BODY='' PUT_RC=0
 POST_STATUS=201 POST_BODY='' POST_RC=0
 
@@ -73,7 +74,7 @@ curl() {
     GET)
       case "$ep" in
         */approvals) resp="$GET_APPROVALS_BODY" code="$GET_APPROVALS_STATUS" ;;
-        */user)      resp="$GET_USER_BODY" code="$GET_USER_STATUS" ;;
+        */user)      resp="$GET_USER_BODY" code="$GET_USER_STATUS" trc="$GET_USER_RC" ;;
         *)           resp="$GET_MR_BODY" code="$GET_MR_STATUS" ;;
       esac ;;
     PUT) resp="$PUT_BODY" code="$PUT_STATUS" trc="$PUT_RC" ;;
@@ -103,7 +104,13 @@ mr_url="https://gitlab.invalid/api/v4$mr_endpoint"
 MR_JSON=$(printf '{"iid":99,"state":"opened","sha":"%s","author":{"username":"daniel.phanes"},"head_pipeline":{"id":7,"sha":"%s","status":"%s","created_at":"%s"},"diff_refs":{"head_sha":"%s"}}' "$SHA" "$SHA" success "$PIPELINE_CREATED" "$SHA")
 FAILED_MR_JSON=${MR_JSON/\"status\":\"success\"/\"status\":\"failed\"}
 RUNNING_MR_JSON=${MR_JSON/\"status\":\"success\"/\"status\":\"running\"}
+PENDING_MR_JSON=${MR_JSON/\"status\":\"success\"/\"status\":\"pending\"}
+CANCELED_MR_JSON=${MR_JSON/\"status\":\"success\"/\"status\":\"canceled\"}
 NO_PIPELINE_MR_JSON=$(printf '{"iid":99,"state":"opened","sha":"%s","author":{"username":"daniel.phanes"},"head_pipeline":null,"diff_refs":{"head_sha":"%s"}}' "$SHA" "$SHA")
+# FAILED head pipeline whose pipeline sha is a DIFFERENT head: the override
+# is status-axis-only, so this must still refuse on the pipeline_sha axis.
+OTHER_SHA=$(printf 'b%.0s' {1..40})
+FAILED_OTHER_SHA_MR_JSON=$(printf '{"iid":99,"state":"opened","sha":"%s","author":{"username":"daniel.phanes"},"head_pipeline":{"id":7,"sha":"%s","status":"failed","created_at":"%s"},"diff_refs":{"head_sha":"%s"}}' "$SHA" "$OTHER_SHA" "$PIPELINE_CREATED" "$SHA")
 APPROVALS_JSON=$(printf '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"%s"}]}' "$APPROVED_AT")
 APPROVALS_EMPTY='{"approvals_required":0,"approved_by":[]}'
 MERGED_JSON=$(printf '{"state":"merged","sha":"%s","diff_refs":{"head_sha":"%s"}}' "$SHA" "$SHA")
@@ -112,7 +119,7 @@ reset_merge_fixture() {
   : > "$CURL_LOG"
   GET_MR_STATUS=200 GET_MR_BODY="$MR_JSON"
   GET_APPROVALS_STATUS=200 GET_APPROVALS_BODY="$APPROVALS_JSON"
-  GET_USER_STATUS=200 GET_USER_BODY=''
+  GET_USER_STATUS=200 GET_USER_BODY='' GET_USER_RC=0
   PUT_STATUS=200 PUT_BODY="$MERGED_JSON" PUT_RC=0
   POST_STATUS=201 POST_BODY='' POST_RC=0
 }
@@ -228,6 +235,33 @@ else
   fail "gap 2: approval axis weakened under override (rc=$rc, out=$out)"
 fi
 
+# Override is status-axis-only: a FAILED verdict bound to a DIFFERENT SHA
+# still refuses on the pipeline_sha axis even with the flag (the red verdict
+# must belong to the exact reviewed head).
+reset_merge_fixture
+GET_MR_BODY="$FAILED_OTHER_SHA_MR_JSON"
+rc=0
+out=$(cmd_mr_merge oelite/example 99 emma --expect-sha "$SHA" --i-understand-failed-pipeline 2>&1) || rc=$?
+if [[ $rc -ne 0 && "$out" == *'belongs to a different head'* &&
+      "$out" == *"$OTHER_SHA"* && $(merge_puts) -eq 0 ]]; then
+  pass 'gap 2: failed verdict on a different SHA refuses even with the override (pipeline_sha axis)'
+else
+  fail "gap 2: failed-pipeline SHA binding weakened under override (rc=$rc, out=$out)"
+fi
+
+# Other determinate non-success states refuse even with the override.
+for st in pending canceled; do
+  reset_merge_fixture
+  GET_MR_BODY="${MR_JSON/\"status\":\"success\"/\"status\":\"$st\"}"
+  rc=0
+  out=$(cmd_mr_merge oelite/example 99 emma --expect-sha "$SHA" --i-understand-failed-pipeline 2>&1) || rc=$?
+  if [[ $rc -ne 0 && "$out" == *"head pipeline is '$st'"* && $(merge_puts) -eq 0 ]]; then
+    pass "gap 2: $st pipeline refuses even with the override"
+  else
+    fail "gap 2: $st-state override leaked (rc=$rc, out=$out)"
+  fi
+done
+
 # ────────────────────────────────────────────────────────────────────
 # Gap 3: fresh-approve 401 classification via the /user probe.
 # ────────────────────────────────────────────────────────────────────
@@ -258,6 +292,22 @@ if [[ $rc -ne 0 && "$out" == *'(endpoint_http_401)'* &&
   pass 'gap 3: rejected probe keeps the token-invalid classification'
 else
   fail "gap 3: token-invalid classification wrong (rc=$rc, out=$out)"
+fi
+
+# Probe fails before an HTTP response (transport): token_probe_unverified
+# class — the token was never rejected, so neither the anomaly class nor the
+# token-invalid class may be claimed.
+reset_merge_fixture
+POST_STATUS=401 POST_BODY='{"message":"401 Unauthorized"}'
+GET_USER_RC=99 GET_USER_STATUS=000 GET_USER_BODY=''
+rc=0
+out=$(cmd_mr_approve oelite/example 99 grace 2>&1) || rc=$?
+if [[ $rc -ne 0 && "$out" == *'(token_probe_unverified)'* &&
+      "$out" != *'anomaly'* && "$out" != *'(endpoint_http_401)'* ]] &&
+   [[ $(grep -cE '^GET .*/user$' "$CURL_LOG" || true) -eq 1 ]]; then
+  pass 'gap 3: transport-failed probe classified as token_probe_unverified'
+else
+  fail "gap 3: probe-transport classification wrong (rc=$rc, out=$out)"
 fi
 
 # Neither classification prints credential material.
