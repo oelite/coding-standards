@@ -2326,7 +2326,21 @@ cmd_mr_approve() {
   case "$status_sent" in
     200|201|204) ;;
     401)
-      echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent: the GitLab endpoint rejected the token — invalid, expired, or missing api scope (endpoint_http_401). Run 'oelite-gitlab.sh setup' to verify PAT validity." >&2
+      # #138 gap 3: distinguish a dead token from the fresh-approve anomaly
+      # diagnosed in issue #162 (a reviewer PAT that passes /user validation
+      # can still receive HTTP 401 from the approve endpoint; transient,
+      # endpoint-level, no approval recorded). A read-only GET /user probe
+      # with the SAME PAT classifies the attempt; no body or secret is
+      # printed and no approval is claimed.
+      local token_probe="unverified"
+      if api_get "/user" "$pat" && [[ "$_API_STATUS" == "200" ]]; then
+        token_probe="valid"
+      fi
+      if [[ "$token_probe" == "valid" ]]; then
+        echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent (endpoint_http_401_approve_anomaly): the token is live (GET /user verified with the same credential) but the approve endpoint rejected the attempt — the fresh-approve 401 class diagnosed in issue #162. The approvals readback confirms no approval was recorded. Verify the reviewer's project membership and approval eligibility, then retry mr-approve; while the endpoint rejects the attempt, record the exact-head verdict as an mr-comment note instead." >&2
+      else
+        echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent: the GitLab endpoint rejected the token — invalid, expired, or missing api scope (endpoint_http_401). Run 'oelite-gitlab.sh setup' to verify PAT validity." >&2
+      fi
       api_error_hint 401 "$project_path"
       return 1 ;;
     403)
@@ -4355,7 +4369,10 @@ print(sha.lower())
 # Immediately before the merge PUT the wrapper verifies, live:
 #   CI axis      — the MR head pipeline exists, is successful, and its sha
 #                  equals the reviewed source head. Stale or other-SHA
-#                  pipeline evidence refuses.
+#                  pipeline evidence refuses. #138 gap 2: a definitively
+#                  FAILED head pipeline proceeds only when the caller passes
+#                  the explicit --i-understand-failed-pipeline flag; any
+#                  other non-success state refuses unconditionally.
 #   Approval axis — at least one recorded approval from a user other than the
 #                  MR author whose approved_at is not older than the head
 #                  pipeline's creation, i.e. the approval must not predate the
@@ -4414,10 +4431,19 @@ def main():
     if not isinstance(head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
         refuse("pipeline_missing")
     if mode == "ci":
+        # #138 gap 2: the explicit --i-understand-failed-pipeline override
+        # admits ONLY the definitively "failed" state. Running, pending,
+        # canceled, and unknown states, and missing pipeline evidence, still
+        # refuse (fail closed): an override cannot be granted on CI that has
+        # no determinate red verdict on the exact reviewed head.
+        allow_failed = len(sys.argv) > 3 and sys.argv[3] == "allow_failed_pipeline"
         if pipeline is None:
             refuse("pipeline_missing")
         status = pipeline.get("status")
         if status != "success":
+            if status == "failed" and allow_failed:
+                print("PROCEED failed_override")
+                return
             refuse("pipeline_status", status if isinstance(status, str) and status else "unknown")
         p_sha = pipeline.get("sha")
         if not isinstance(p_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", p_sha) or p_sha.lower() != head.lower():
@@ -4489,7 +4515,11 @@ mr_merge_gate_refuse() {
       echo "[HINT] Check mr-status for CI evidence on the current head before merging." >&2 ;;
     REFUSE\ pipeline_status\ *)
       echo "[ERROR] MR !$mr_iid head pipeline is '${verdict#REFUSE pipeline_status }' (not success) at the reviewed SHA $expected_sha. No merge sent." >&2
-      echo "[HINT] Resolve CI on the reviewed head before merging." >&2 ;;
+      if [[ "${verdict#REFUSE pipeline_status }" == failed ]]; then
+        echo "[HINT] Resolve CI on the reviewed head, or merge only with the explicit override: --i-understand-failed-pipeline (issue #138)." >&2
+      else
+        echo "[HINT] Resolve CI on the reviewed head before merging." >&2
+      fi ;;
     REFUSE\ pipeline_sha\ *)
       echo "[ERROR] MR !$mr_iid head pipeline evidence belongs to a different head (${verdict#REFUSE pipeline_sha }), not the reviewed SHA $expected_sha; stale or other-SHA evidence cannot authorize a merge. No merge sent." >&2
       echo "[HINT] Wait for CI on the current head, re-review it, then merge with its SHA." >&2 ;;
@@ -4540,6 +4570,7 @@ cmd_mr_merge() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
   local agent=emma expected_sha=""
+  local allow_failed_pipeline=0 pipeline_override_arg=""
   reject_merge_deletion "$@" || return 1
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
@@ -4562,11 +4593,29 @@ cmd_mr_merge() {
         fi
         expected_sha="${2:l}"
         shift 2 ;;
+      --i-understand-failed-pipeline)
+        # #138 gap 2: explicit acknowledgement required to merge while the
+        # head pipeline is definitively FAILED (the !1297 incident merged
+        # with a red pipeline; see the gate below for the enforced scope).
+        allow_failed_pipeline=1
+        shift ;;
       *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
     esac
   done
   [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
   validate_agent "$agent" || return 1
+
+  # #138 gap 1 (AC-1): the Emma-only merge rule is enforced client-side and
+  # fail-closed. GitLab cannot distinguish maintainer PATs at the merge
+  # endpoint (the !1297 incident merged under a non-Emma PAT with
+  # approvals_required=0), so any non-emma agent identity is rejected here,
+  # before a single request is sent. There is no bypass flag or environment
+  # escape: merges are requested under the emma identity only.
+  if [[ "$agent" != emma ]]; then
+    echo "[ERROR] mr-merge is Emma-only (client-side enforcement, issue #138): the '$agent' identity cannot merge MR !$mr_iid. No request was sent." >&2
+    echo "[HINT] Record independent approvals via mr-approve, then request the merge under the emma identity." >&2
+    return 1
+  fi
 
   local encoded_path endpoint pat observed_sha data merge_http state
   encoded_path=$(url_encode_path "$project_path") || return 1
@@ -4591,10 +4640,16 @@ cmd_mr_merge() {
   gate_approvals_file=$(mktemp) || return 1
   printf '%s' "$mr_json" > "$gate_mr_file"
 
-  verdict=$(mr_merge_gate ci "$gate_mr_file")
-  if [[ "$verdict" != PROCEED ]]; then
+  if [[ $allow_failed_pipeline -eq 1 ]]; then
+    pipeline_override_arg="allow_failed_pipeline"
+  fi
+  verdict=$(mr_merge_gate ci "$gate_mr_file" "$pipeline_override_arg")
+  if [[ "$verdict" != PROCEED* ]]; then
     mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file"
     return 1
+  fi
+  if [[ "$verdict" == *'failed_override'* ]]; then
+    echo "[WARN] MR !$mr_iid head pipeline is FAILED at the reviewed SHA $expected_sha; merging on the explicit --i-understand-failed-pipeline override (issue #138). Exact-head SHA and independent-approval checks remain enforced." >&2
   fi
 
   if ! api_get "$endpoint/approvals" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
@@ -6138,7 +6193,9 @@ COMMANDS:
     Fail-closed diagnostics (#162): a missing PAT, endpoint 401/403/404, or
     transport failure is classified without printing secrets; a 2xx response
     is only reported as recorded after a read-only approvals readback
-    confirms the reviewer.
+    confirms the reviewer. A fresh-approve HTTP 401 whose credential still
+    passes a read-only GET /user probe is classified as the #162 anomaly
+    class (endpoint_http_401_approve_anomaly) rather than a dead token.
     Example: oelite-gitlab.sh mr-approve uranus/origin-auth 15 grace
 
   mr-unapprove <project-path> <mr-iid> <agent>
@@ -6147,8 +6204,11 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--keep-source-branch] [--preserve-worktree]
-    Merge immediately as the specified agent (default emma).
+  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--i-understand-failed-pipeline] [--keep-source-branch] [--preserve-worktree]
+    Merge immediately as the specified agent (default emma). Emma-only (#138):
+    any non-emma agent identity is rejected client-side before any request —
+    GitLab cannot distinguish maintainer PATs at the merge endpoint (the
+    !1297 incident); there is no bypass flag.
     The reviewed full SHA is required; --sha is an equivalent spelling.
     Before the merge PUT the wrapper verifies live, and refuses otherwise:
     a head pipeline that is successful on that exact SHA (stale or other-SHA
@@ -6156,10 +6216,14 @@ COMMANDS:
     other than the MR author whose approved_at is not older than the head
     pipeline's creation. Zero recorded approvals, author-only approvals, and
     missing or unreadable evidence refuse; approvals_required=0 and the
-    approved flag are never treated as approval (#165). Only the source SHA
-    on the PUT is server-atomic: approval or CI changes after the final
-    readback are outside this guard's window; closing that residual race
-    needs a project-level approval gate, which this wrapper does not change.
+    approved flag are never treated as approval (#165). A definitively
+    FAILED head pipeline merges only with the explicit
+    --i-understand-failed-pipeline override (#138); running, pending,
+    canceled, or unknown pipeline states refuse even with the flag. Only the
+    source SHA on the PUT is server-atomic: approval or CI changes after the
+    final readback are outside this guard's window; closing that residual
+    race needs a project-level approval gate, which this wrapper does not
+    change.
     GitLab checks the SHA on the preservation-only merge PUT. A mismatch
     rejects the merge; there is no retry, unguarded fallback, auto-merge,
     source deletion, or local cleanup. Source branch and local worktrees are
@@ -6168,7 +6232,7 @@ COMMANDS:
     before any merge request; startup may validate PATs via /user on a cold
     or incomplete cache. See worktree-cleanup for separately verified local
     cleanup.
-    Example: oelite-gitlab.sh mr-merge oelite/example 15 grace --expect-sha <reviewed-sha>
+    Example: oelite-gitlab.sh mr-merge oelite/example 15 emma --expect-sha <reviewed-sha>
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.
     Empty arguments preserve existing fields. main/master/develop/uat, other
