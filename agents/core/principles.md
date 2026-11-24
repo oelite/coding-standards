@@ -110,11 +110,11 @@ Start empty, load from API, render explicit loading/empty/error states. If an AP
 - Coverage: happy path, null/empty, invalid, boundary, error
 
 ### Integration Tests (Data Layer)
-- **MUST run against REAL Docker containers** (shared `infrastructure/oelite-stack/` — see `16-SHARED-LOCAL-INFRASTRUCTURE.md`)
+- On developer machines, integration tests **MUST run against REAL Docker containers** (shared `infrastructure/oelite-stack/` — see `16-SHARED-LOCAL-INFRASTRUCTURE.md`)
 - MongoDB, Redis, ClickHouse, OpenSearch, RabbitMQ, Kafka, MinIO
-- **MUST NOT create per-repo containers** — the 8 shared services are a machine-wide singleton; if a service is down, restart the shared stack (`./oelite-stack.sh up`), never create a replacement. Enforced by `oelite-guard.sh` Gate E.
+- On developer machines, **MUST NOT create per-repo containers** — the 8 shared services are a machine-wide singleton; if a service is down, restart the shared stack (`./oelite-stack.sh up`), never create a replacement. Enforced by `oelite-guard.sh` Gate E.
 - Mark: `[Trait("Category", "Integration")]` + `[Category("SkipCI")]`
-- CI default: `dotnet test --filter "Category!=Integration"`. The CI integration-tier exception is limited to protected-branch jobs using runner-provided ephemeral `services:` per `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §2.4; such services must have a consuming integration job or be removed as dead config. CI never connects to the developer singleton.
+- CI default: `dotnet test --filter "Category!=Integration"`. The CI integration-tier exception is limited to protected-branch jobs using runner-provided, job-scoped ephemeral `services:` per `5_git_workflow_standards/CI-PIPELINE-EFFICIENCY-STANDARD.md` §2.4; such services must have a consuming integration job or be removed as dead config. CI never connects to the developer singleton.
 
 ### E2E Browser Tests (Playwright)
 - **MANDATORY for all web apps** — unit tests alone insufficient
