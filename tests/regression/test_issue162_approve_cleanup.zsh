@@ -225,7 +225,11 @@ git -C "$wt2" -c user.name=F -c user.email=f@e.invalid commit -qam side-a
 git -C "$wt2" checkout -qb side-b HEAD~1
 print B > "$wt2/conflict.txt"
 git -C "$wt2" -c user.name=F -c user.email=f@e.invalid commit -qam side-b
-git -C "$wt2" merge side-a || true   # leaves an unmerged path (UU)
+# Merge needs a committer identity too: with GIT_CONFIG_GLOBAL/SYSTEM
+# neutralized, macOS auto-detects one from the hostname, but container
+# hostnames have no domain so git refuses before any merge — leaving no
+# UU entry. Pass the same fixture identity as the commits (CI-alpine-verified).
+git -C "$wt2" -c user.name=F -c user.email=f@e.invalid merge side-a || true   # leaves an unmerged path (UU)
 print staged > "$wt2/staged.txt"
 git -C "$wt2" add staged.txt
 print untracked > "$wt2/untracked.txt"
