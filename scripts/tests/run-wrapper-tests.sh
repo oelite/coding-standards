@@ -698,6 +698,158 @@ RC=0; OUT="$(cmd_project_merge_method oelite/x/y ethan ff 2>&1)" || RC=$?
 
 unset -f api_get api_put get_pat 2>/dev/null || true
 
+# ────────────────────────────────────────────────────────────────────
+# #113 regression tests — read-only container-registry commands,
+# all offline (no API, no PATs; api_get/get_pat stubbed with fixture
+# responses). Endpoint captures use temp files because stub mutations
+# do not survive $(...) subshells (see the #151 comment above).
+# ────────────────────────────────────────────────────────────────────
+
+print "\nTEST 29b (#113): registry-repositories lists id + location on 200"
+REG_ENDPOINT_FILE=$(mktemp)
+api_get() { print -r -- "$1" > "$REG_ENDPOINT_FILE"; _API_STATUS=200; _API_RESPONSE='[{"id":7,"location":"registry.phanes.ltd/oelite/jupiter/apex","path":"oelite/jupiter/apex"},{"id":9,"location":"registry.phanes.ltd/oelite/jupiter/apex/cache","path":"oelite/jupiter/apex/cache"}]'; }
+get_pat() { print "testpat"; }
+RC=0; OUT="$(cmd_registry_repositories oelite/jupiter/apex 2>&1)" || RC=$?
+REG_ENDPOINT="$(<"$REG_ENDPOINT_FILE")"
+if [[ $RC -eq 0 && "$REG_ENDPOINT" == "/projects/oelite%2Fjupiter%2Fapex/registry/repositories?per_page=100" ]]; then
+  pass "registry-repositories GETs the encoded project registry endpoint"
+else
+  fail "registry-repositories endpoint/rc wrong (rc=$RC, ep=$REG_ENDPOINT)"
+fi
+if [[ "$OUT" == *"registry.phanes.ltd/oelite/jupiter/apex"* && "$OUT" == *"registry.phanes.ltd/oelite/jupiter/apex/cache"* ]]; then
+  pass "registry-repositories prints repository locations"
+else
+  fail "registry-repositories locations missing: $OUT"
+fi
+if print -r -- "$OUT" | grep -q '^7  *| registry\.phanes\.ltd/oelite/jupiter/apex$' && print -r -- "$OUT" | grep -q '^9  *| registry\.phanes\.ltd/oelite/jupiter/apex/cache$'; then
+  pass "registry-repositories prints repository ids"
+else
+  fail "registry-repositories ids missing: $OUT"
+fi
+
+print "\nTEST 29c (#113): registry-repositories empty registry is friendly and exit 0"
+api_get() { _API_STATUS=200; _API_RESPONSE='[]'; }
+RC=0; OUT="$(cmd_registry_repositories oelite/jupiter/apex 2>&1)" || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"No registry repositories found"* ]]; then
+  pass "empty registry prints friendly message with exit 0"
+else
+  fail "empty registry wrong (rc=$RC, out=$OUT)"
+fi
+
+print "\nTEST 29d (#113): registry-repositories validation requires a project path"
+_registry_touched=0
+api_get() { _registry_touched=1; }
+RC=0; OUT="$(cmd_registry_repositories "" 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"Project path required"* ]] && pass "empty project rejected" || fail "empty project accepted: $OUT"
+[[ $_registry_touched -eq 0 ]] && pass "no API request during validation" || fail "validation touched the API"
+
+print "\nTEST 29e (#113): registry-repositories fails closed on 4xx/5xx without printing the body"
+api_get() { _API_STATUS=403; _API_RESPONSE='{"message":"403 Forbidden — internal evidence payload redacted"}'; }
+get_pat() { print "testpat"; }
+RC=0; OUT="$(cmd_registry_repositories oelite/jupiter/apex 2>&1)" || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"HTTP 403"* ]]; then
+  pass "403 fails closed with HTTP status surfaced"
+else
+  fail "403 not fail-closed (rc=$RC, out=$OUT)"
+fi
+if [[ "$OUT" != *"internal evidence payload redacted"* ]]; then
+  pass "response body not printed on error (#162 hygiene: status+class only)"
+else
+  fail "error response body leaked: $OUT"
+fi
+api_get() { _API_STATUS=500; _API_RESPONSE='{"boom":"server details"}'; }
+RC=0; OUT="$(cmd_registry_repositories oelite/jupiter/apex 2>&1)" || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"HTTP 500"* && "$OUT" != *"server details"* ]]; then
+  pass "500 fails closed, body suppressed"
+else
+  fail "500 handling wrong (rc=$RC, out=$OUT)"
+fi
+
+print "\nTEST 29f (#113): registry-tag prints name/digest/location/created_at and encodes the tag"
+TAG_ENDPOINT_FILE=$(mktemp)
+api_get() { print -r -- "$1" > "$TAG_ENDPOINT_FILE"; _API_STATUS=200; _API_RESPONSE='{"name":"v1.2.3","path":"oelite/jupiter/apex:v1.2.3","location":"registry.phanes.ltd/oelite/jupiter/apex:v1.2.3","digest":"sha256:abc123def456","created_at":"2026-11-24T00:00:00.000Z"}'; }
+RC=0; OUT="$(cmd_registry_tag oelite/jupiter/apex 42 v1.2.3 2>&1)" || RC=$?
+TAG_ENDPOINT="$(<"$TAG_ENDPOINT_FILE")"
+if [[ $RC -eq 0 && "$TAG_ENDPOINT" == "/projects/oelite%2Fjupiter%2Fapex/registry/repositories/42/tags/v1.2.3" ]]; then
+  pass "registry-tag GETs the encoded tag endpoint"
+else
+  fail "registry-tag endpoint/rc wrong (rc=$RC, ep=$TAG_ENDPOINT)"
+fi
+if [[ "$OUT" == *"sha256:abc123def456"* ]]; then
+  pass "registry-tag prints the immutable digest"
+else
+  fail "digest missing: $OUT"
+fi
+for field in "name       : v1.2.3" "location   : registry.phanes.ltd/oelite/jupiter/apex:v1.2.3" "created_at : 2026-11-24T00:00:00.000Z"; do
+  [[ "$OUT" == *"$field"* ]] && pass "registry-tag prints $field" || fail "field missing: $field"
+done
+RC=0; OUT="$(cmd_registry_tag oelite/jupiter/apex 42 "release/1.0+build" 2>&1)" || RC=$?
+TAG_ENDPOINT="$(<"$TAG_ENDPOINT_FILE")"
+if [[ $RC -eq 0 && "$TAG_ENDPOINT" == "/projects/oelite%2Fjupiter%2Fapex/registry/repositories/42/tags/release%2F1.0%2Bbuild" ]]; then
+  pass "registry-tag URL-encodes special characters in the tag"
+else
+  fail "special-char tag encoding wrong (rc=$RC, ep=$TAG_ENDPOINT)"
+fi
+
+print "\nTEST 29g (#113): registry-tag validation errors before any request"
+_tag_touched=0
+api_get() { _tag_touched=1; }
+RC=0; OUT="$(cmd_registry_tag "" 42 v1 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"Project path required"* ]] && pass "empty project rejected" || fail "empty project accepted: $OUT"
+RC=0; OUT="$(cmd_registry_tag oelite/x/y abc v1 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"Numeric repository ID required"* ]] && pass "non-numeric repository id rejected" || fail "non-numeric id accepted: $OUT"
+RC=0; OUT="$(cmd_registry_tag oelite/x/y "" v1 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"Numeric repository ID required"* ]] && pass "empty repository id rejected" || fail "empty id accepted: $OUT"
+RC=0; OUT="$(cmd_registry_tag oelite/x/y 42 "" 2>&1)" || RC=$?
+[[ $RC -eq 1 && "$OUT" == *"Tag name required"* ]] && pass "missing tag rejected" || fail "missing tag accepted: $OUT"
+[[ $_tag_touched -eq 0 ]] && pass "no API request during validation" || fail "validation touched the API"
+
+print "\nTEST 29h (#113): registry-tag fails closed on 4xx/5xx without printing the body"
+api_get() { _API_STATUS=404; _API_RESPONSE='{"error":"404 tag lookup internal response"}'; }
+get_pat() { print "testpat"; }
+RC=0; OUT="$(cmd_registry_tag oelite/x/y 42 v1 2>&1)" || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"HTTP 404"* ]]; then
+  pass "404 fails closed with HTTP status surfaced"
+else
+  fail "404 not fail-closed (rc=$RC, out=$OUT)"
+fi
+if [[ "$OUT" != *"tag lookup internal response"* ]]; then
+  pass "response body not printed on error (#162 hygiene: status+class only)"
+else
+  fail "error response body leaked: $OUT"
+fi
+api_get() { _API_STATUS=503; _API_RESPONSE='{"oops":"registry outage details"}'; }
+RC=0; OUT="$(cmd_registry_tag oelite/x/y 42 v1 2>&1)" || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"HTTP 503"* && "$OUT" != *"registry outage details"* ]]; then
+  pass "503 fails closed, body suppressed"
+else
+  fail "503 handling wrong (rc=$RC, out=$OUT)"
+fi
+
+print "\nTEST 29i (#113): registry commands never emit token material"
+# Re-run representative error paths with a synthetic PAT; assert neither
+# stdout nor stderr ever contains credential material (#162 hygiene).
+api_get() { _API_STATUS=401; _API_RESPONSE='{"message":"401 unauthorized stub"}'; }
+get_pat() { print "glpat-synthetic-fake-token-for-hygiene-test"; }
+RC=0
+T29I=$(mktemp)
+cmd_registry_repositories oelite/x/y >"$T29I" 2>&1 || RC=$?
+cmd_registry_tag oelite/x/y 42 v1 >"$T29I" 2>&1 || RC=$?
+OUT29I="$(<"$T29I")"; rm -f "$T29I"
+if ! print -r -- "$OUT29I" | grep -qE 'glpat-|PRIVATE-TOKEN|synthetic-fake-token'; then
+  pass "registry command error output contains no token material"
+else
+  fail "token leaked in registry command output"
+fi
+if [[ $RC -eq 1 ]]; then
+  pass "registry commands fail closed on 401"
+else
+  fail "401 path did not fail closed (rc=$RC)"
+fi
+
+rm -f "$REG_ENDPOINT_FILE" "$TAG_ENDPOINT_FILE"
+unset -f api_get get_pat 2>/dev/null || true
+
 print "\nTEST 30 (#151): artifact fetch curl transport failure cleans partial --output and exits nonzero"
 get_pat() { print "testpat"; }
 OUTFILE="$TMPROOT/artifact-partial.bin"
