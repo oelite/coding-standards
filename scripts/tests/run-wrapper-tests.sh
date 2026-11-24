@@ -321,15 +321,16 @@ unset -f api_post
 # ────────────────────────────────────────────────────────────────────
 # #114 method, endpoint, and error assertions run with the #166 fixture below.
 
-print "\nTEST 20 (#1809): upstream verification removes protected tracking"
+print "\nTEST 20 (#131): upstream verification refuses protected tracking"
 git -C "$TMPROOT" worktree add -q -b feature/upstream-unsafe "$TMPROOT/.worktrees/unsafe-1809"
 git -C "$TMPROOT" config branch.feature/upstream-unsafe.remote origin
 git -C "$TMPROOT" config branch.feature/upstream-unsafe.merge refs/heads/develop
-verify_worktree_upstream "$TMPROOT/.worktrees/unsafe-1809" feature/upstream-unsafe
-if [[ -z "$(git -C "$TMPROOT" config --get branch.feature/upstream-unsafe.merge || true)" ]]; then
-  pass "protected upstream is removed during worktree verification"
+RC=0; OUT="$(verify_worktree_upstream "$TMPROOT/.worktrees/unsafe-1809" feature/upstream-unsafe 2>&1)" || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *'expected exactly one origin/feature/upstream-unsafe tracking pair'* &&
+      "$(git -C "$TMPROOT" config --get branch.feature/upstream-unsafe.merge || true)" == refs/heads/develop ]]; then
+  pass "protected upstream is refused and preserved for maintainer reconciliation"
 else
-  fail "protected upstream remains configured"
+  fail "protected upstream not refused/preserved (rc=$RC, out=$OUT, merge=$(git -C "$TMPROOT" config --get branch.feature/upstream-unsafe.merge || true))"
 fi
 
 print "\nTEST 21 (#1809): push-check fails closed without a same-branch upstream"
@@ -345,7 +346,13 @@ git -C "$TMPROOT" worktree add -q -b feature/upstream-safe "$TMPROOT/.worktrees/
 git -C "$TMPROOT" update-ref refs/remotes/origin/feature/upstream-safe HEAD
 git -C "$TMPROOT" config branch.feature/upstream-safe.remote origin
 git -C "$TMPROOT" config branch.feature/upstream-safe.merge refs/heads/feature/upstream-safe
-if cmd_push_check "$TMPROOT/.worktrees/safe-1809" >/dev/null 2>&1; then
+safe_wt="$TMPROOT/.worktrees/safe-1809"
+install_worktree_hooks "$safe_wt" >/dev/null
+RC=0; OUT=$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default GIT_CONFIG_VALUE_0=simple cmd_push_check "$safe_wt" 2>&1) || RC=$?
+[[ $RC == 1 && "$OUT" == *'effective push.default=nothing'* ]] &&
+  pass 'effective non-nothing push mode is refused' || fail "push mode: $OUT"
+git -C "$TMPROOT" config push.default nothing
+if cmd_push_check "$safe_wt" >/dev/null 2>&1; then
   pass "same-branch origin upstream passes push verification"
 else
   fail "same-branch origin upstream was rejected"
@@ -353,6 +360,199 @@ fi
 
 unset -f api_put api_post get_pat 2>/dev/null || true
 unset OELITE_HUMAN 2>/dev/null || true
+
+# ────────────────────────────────────────────────────────────────────
+print '\nTEST 41 (#131): nontracking branches and effective hook installation'
+fixture="$TMPROOT/push-safety"
+repo="$fixture/checkout"
+mkdir -p "$fixture"
+git init -q -b develop "$fixture/origin"
+git -C "$fixture/origin" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm base --allow-empty
+git clone -q --local "$fixture/origin" "$repo"
+git -C "$repo" config branch.autoSetupMerge always
+hooks="$repo/.git/hooks"
+mkdir -p "$hooks"
+printf '#!/bin/sh\nexit 0\n' > "$hooks/post-checkout"
+branch_name=feature/131-test
+wt="$repo/.worktrees/ethan-131"
+create_fixture() { (cd "$repo" && cmd_worktree_create ethan "$1" --issue "$2"); }
+
+printf '#!/bin/sh\nexit 0\n' > "$hooks/pre-push"
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+if [[ $RC == 1 && "$OUT" == *'Refusing to replace or modify existing pre-push'* && ! -e "$wt" &&
+      "$(<"$hooks/pre-push")" == $'#!/bin/sh\nexit 0' && ! -e "$hooks/pre-commit" ]]; then
+  pass 'conflict preserves the existing hook and prevents creation'
+else
+  fail "worktree hook conflict: rc=$RC, output=$OUT"
+fi
+rm -- "$hooks/pre-push"
+git -C "$repo" config core.hooksPath "$fixture/custom"
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+[[ $RC == 1 && "$OUT" == *'reconcile core.hooksPath'* && ! -e "$wt" && ! -e "$fixture/custom" ]] &&
+  pass 'custom hooksPath is left alone' || fail 'custom hooksPath was not refused'
+git -C "$repo" config --unset core.hooksPath
+for protected in develop uat main master; do
+  RC=0; OUT=$(create_fixture "$protected" 131 2>&1) || RC=$?
+  [[ $RC == 1 && "$OUT" == *'non-protected branch name'* && ! -e "$wt" ]] &&
+    pass "worktree-create refuses $protected" || fail "worktree-create accepted $protected"
+done
+git -C "$repo" config remote.origin.push 'HEAD:refs/heads/develop'
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+[[ $RC == 1 && "$OUT" == *'remote push overrides'* && ! -e "$wt" ]] &&
+  pass 'unsafe remote push override prevents creation' || fail 'unsafe push override accepted'
+git -C "$repo" config --unset remote.origin.push
+
+git -C "$repo" config "url.$fixture/alternate-origin.insteadOf" "$fixture/origin"
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+[[ $RC == 1 && "$OUT" == *'remote push overrides'* && ! -e "$wt" ]] &&
+  pass 'insteadOf URL rewrite is refused as a push override' || fail 'insteadOf rewrite accepted'
+git -C "$repo" config --unset "url.$fixture/alternate-origin.insteadOf"
+
+# Inject a competing destination at the second publish, after both files have
+# been staged and the first hard link has succeeded. Use a real link failure.
+create_with_second_hook_collision() (
+  python3() {
+    if [[ "${4:-}" == "$hooks/pre-push" && -x "$hooks/pre-commit" && -x "$3" ]]; then
+      printf '%s\n' 'concurrent pre-push' > "$hooks/pre-push" || return 1
+    fi
+    command python3 "$@"
+  }
+  create_fixture "$1" "$2"
+)
+rollback_wt="$repo/.worktrees/ethan-132"
+RC=0; OUT=$(create_with_second_hook_collision feature/132-hook-rollback 132 2>&1) || RC=$?
+stage_leftovers=("$hooks"/.oelite-hooks.*(N))
+if [[ $RC == 1 && "$OUT" == *'Could not safely install pre-push'* &&
+      "$OUT" == *'[INCOMPLETE]'*"$rollback_wt"* && "$OUT" != *'[OK] Worktree created'* &&
+      -f "$rollback_wt/.git" && ! -e "$rollback_wt/.oe-scope" && ! -e "$hooks/pre-commit" &&
+      "$(<"$hooks/pre-push")" == 'concurrent pre-push' &&
+      "$(<"$hooks/post-checkout")" == $'#!/bin/sh\nexit 0' && ${#stage_leftovers} == 0 ]]; then
+  pass 'second-hook publish failure rolls back only the first new hook and reports incomplete setup'
+else
+  fail "second-hook rollback: rc=$RC, output=$OUT"
+fi
+rm -f -- "$hooks/pre-push"
+
+RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
+if [[ $RC == 0 && -d "$wt" && "$OUT" != *'Refusing protected upstream'* ]] &&
+   ! git -C "$wt" config --get "branch.$branch_name.merge" >/dev/null; then
+  pass 'new branch does not inherit protected upstream even with autoSetupMerge=always'
+else
+  fail "nontracking branch creation: rc=$RC, output=$OUT"
+fi
+linked_git_dir=$(git -C "$wt" rev-parse --absolute-git-dir)
+if [[ -f "$wt/.git" && "$linked_git_dir/hooks" != "$hooks" &&
+      "$(git -C "$wt" rev-parse --path-format=absolute --git-path hooks/pre-push)" == "$hooks/pre-push" &&
+      ! -e "$linked_git_dir/hooks/pre-push" && ! -e "$linked_git_dir/hooks/pre-commit" &&
+      -x "${WRAPPER:h}/hooks/pre-push" && -x "$hooks/pre-push" && -x "$hooks/pre-commit" &&
+      "$(<"$hooks/post-checkout")" == $'#!/bin/sh\nexit 0' ]] &&
+   cmp -s "$hooks/pre-push" "${WRAPPER:h}/hooks/pre-push" &&
+   cmp -s "$hooks/pre-commit" "${WRAPPER:h}/hooks/pre-commit"; then
+  pass 'both executable hooks are installed at Git’s effective path; unrelated hook preserved'
+else
+  fail 'effective hook installation failed'
+fi
+
+# Use actual objects without making a push, even to the local origin.
+base_oid=$(git -C "$wt" rev-parse HEAD)
+next_oid=$(git -C "$wt" -c user.name=Fixture -c user.email=fixture@example.invalid \
+  commit-tree "${base_oid}^{tree}" -p "$base_oid" -m forward)
+zero_oid=$(printf '%0*d' "${#base_oid}" 0)
+feature_tuple="HEAD $next_oid refs/heads/feature/131-test"
+
+# Simulate a successful scope write that persisted the wrong issue.
+create_with_corrupt_scope() (
+  printf() {
+    if [[ "$1" == '%s\n' && "${2:-}" == '# OElite Worktree Scope'* ]]; then
+      builtin printf '%s\n' "${2/ISSUE=136/ISSUE=999}"
+    else
+      builtin printf "$@"
+    fi
+  }
+  create_fixture feature/136-meta 136
+)
+metadata_wt="$repo/.worktrees/ethan-136"
+RC=0; OUT=$(create_with_corrupt_scope 2>&1) || RC=$?
+if [[ $RC == 1 && "$OUT" == *'[INCOMPLETE]'*'final metadata verification failed'* &&
+      "$OUT" != *'[OK] Worktree created'* && -f "$metadata_wt/.git" ]] &&
+   grep -Fxq 'ISSUE=999' "$metadata_wt/.oe-scope"; then
+  pass 'scope read-back refuses corrupted metadata and preserves the checkout'
+else
+  fail "scope read-back: rc=$RC, output=$OUT"
+fi
+
+# Invoke a second real installer from the linked checkout during publication.
+# The fixture callback keeps the first installer paused without a timing race.
+lock_repo="$TMPROOT/lockshare"
+git init -q -b develop "$lock_repo"
+git -C "$lock_repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm base --allow-empty
+lock_wt="$lock_repo/.worktrees/ethan-134"
+git -C "$lock_repo" worktree add -q --detach "$lock_wt"
+lock_hooks="$lock_repo/.git/hooks"
+lock_dir="$lock_repo/.git/.oelite-hooks.lock"
+with_contender() (
+  python3() {
+    if [[ "${4:-}" == "$lock_hooks/pre-push" ]]; then
+      local contender_rc=0 contender_out
+      contender_out=$(install_worktree_hooks "$lock_wt" 2>&1) || contender_rc=$?
+      [[ $contender_rc == 1 && "$contender_out" == *'Cannot acquire hook installer lock'* &&
+         -d "$lock_dir" && -x "$lock_hooks/pre-commit" && ! -e "$lock_hooks/pre-push" ]] || return 1
+      print 'contender refused'
+    fi
+    command python3 "$@"
+  }
+  install_worktree_hooks "$lock_repo"
+)
+RC=0; OUT=$(with_contender 2>&1) || RC=$?
+[[ $RC == 0 && "$OUT" == *'contender refused'* && ! -e "$lock_dir" &&
+   -x "$lock_hooks/pre-commit" && -x "$lock_hooks/pre-push" ]] &&
+  pass 'linked worktree contends during publication; first installer completes' || fail "lock contention: $OUT"
+
+# Isolated config change after the second link: do not claim success, write
+# to the new path, or discard the old path's staging and lock evidence.
+rm -- "$lock_hooks/pre-commit" "$lock_hooks/pre-push"
+with_changed_path() (
+  python3() {
+    command python3 "$@" || return 1
+    if [[ "${4:-}" == "$lock_hooks/pre-push" ]]; then
+      git -C "$lock_repo" config core.hooksPath "$lock_repo/custom-hooks"
+    fi
+  }
+  install_worktree_hooks "$lock_repo"
+)
+RC=0; OUT=$(with_changed_path 2>&1) || RC=$?
+path_residue=("$lock_hooks"/.oelite-hooks.*(N/))
+[[ $RC == 1 && "$OUT" == *'Effective hooks path changed or is unreadable'* &&
+   "$OUT" != *'Hooks: '* && -d "$lock_dir" && ${#path_residue} == 1 &&
+   -x "$lock_hooks/pre-commit" && -x "$lock_hooks/pre-push" && ! -e "$lock_repo/custom-hooks" ]] &&
+  pass 'effective path change retains lock and staging evidence without success' || fail "effective path change: $OUT"
+
+check_hook() {
+  local label="$1" expect="$2" input="$3" rc=0 out
+  out=$(cd "$wt" && printf '%s' "$input" | OELITE_HUMAN=1 "$hooks/pre-push" 2>&1) || rc=$?
+  if [[ -z "$expect" && $rc == 0 || -n "$expect" && $rc == 1 && "$out" == *"$expect"* ]]; then
+    pass "$label"
+  else
+    fail "$label (rc=$rc, output=$out)"
+  fi
+}
+check_hook 'empty input' '' ''
+check_hook 'new feature branch' '' "$feature_tuple $zero_oid"$'\n'
+check_hook 'fast-forward feature update' '' "$feature_tuple $base_oid"$'\n'
+check_hook 'mixed feature update and protected destination rejects the entire batch' "'refs/heads/develop' is protected" \
+  "$feature_tuple $base_oid"$'\n'"HEAD $next_oid refs/heads/develop $base_oid"$'\n'
+check_hook 'feature deletion' '' "(delete) $zero_oid refs/heads/feature/131-test $base_oid"$'\n'
+for protected in develop uat main master; do
+  check_hook "protected destination $protected in a later tuple" 'is protected' \
+    "$feature_tuple $base_oid"$'\n'"HEAD $next_oid refs/heads/$protected $zero_oid"$'\n'
+  check_hook "protected deletion $protected" 'is protected' \
+    "(delete) $zero_oid refs/heads/$protected $base_oid"$'\n'
+done
+check_hook 'non-fast-forward feature update' 'non-fast-forward' \
+  "HEAD $base_oid refs/heads/feature/131-test $next_oid"$'\n'
+check_hook 'malformed later tuple' 'malformed' "$feature_tuple $base_oid"$'\ninvalid\n'
+check_hook 'unrecognized destination' 'unsupported' "HEAD $next_oid refs/notes/unknown $zero_oid"$'\n'
+check_hook 'missing terminator' 'unterminated' "$feature_tuple $base_oid"
 
 # ────────────────────────────────────────────────────────────────────
 # #151 regression tests — job-artifact input validation and
