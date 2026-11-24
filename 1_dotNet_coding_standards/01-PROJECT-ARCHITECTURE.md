@@ -388,6 +388,37 @@ OElite.Servers.{ServerName}/
 └── Dockerfile               # Container configuration
 ```
 
+## Repository Top-Level Layout
+
+New OElite .NET repositories MUST follow this layout. The tree shows where each type of artifact belongs; it does not require an empty directory when there is nothing to put there. Additional repository-level configuration and tooling may remain at the root.
+
+```text
+<repository>/
+├── OElite.<Product>.sln
+├── README.md
+├── src/
+│   └── OElite.<Product>/
+│       └── OElite.<Product>.csproj
+├── tests/
+│   └── OElite.<Product>.UnitTests/
+│       └── OElite.<Product>.UnitTests.csproj
+├── web/
+│   └── dashboard/
+├── docs/
+└── .spec/
+```
+
+- All production .NET projects MUST live under `src/`. The domain and layer structures described above apply inside those project directories.
+- All .NET test projects (unit, integration, and end-to-end) MUST live under `tests/`, not `src/`.
+- Web dashboards and frontend apps MUST each live in a named subdirectory of `web/`, such as `web/dashboard/`. Documentation belongs under `docs/`; planning artifacts belong under `.spec/`.
+- The `.sln` MUST live at the repository root. Its project entries use paths relative to that root (`src/<project>/<project>.csproj` and `tests/<project>/<project>.csproj`). Solution Items for root files such as `NuGet.config` and `global.json` MUST also resolve relative to the root.
+- Production and test projects MUST NOT sit directly at the repository root. Solution project entries and MSBuild `ProjectReference` items MUST NOT point outside the repository (for example, `../core/...` from the solution). Use package dependencies for shared libraries from other repositories. Relative references within the same repository, such as a test project referencing `../../src/...`, are allowed.
+
+### Reference repositories
+
+- [Nexus #59](https://code.phanes.ltd/oelite/helios/nexus/-/issues/59) is the reference for the .NET layout. [Nexus !14](https://code.phanes.ltd/oelite/helios/nexus/-/merge_requests/14) retained the root solution and its Solution Items, separated production projects into `src/` and test projects into `tests/`, and provisioned `web/` beside `docs/` and `.spec/`. Nexus subsequently added `web/dashboard/`.
+- [Kortex](https://code.phanes.ltd/oelite/helios/kortex/-/tree/813ad5c9fd25ef7fecc6e2a19b7bf4e85745e816) is a precedent for the root solution, `src/`, and dashboard subdirectories under `web/`, not for the full layout. At the cited revision there is no top-level `tests/`; `OElite.Tests.Servers.Kortex` is under `src/`, and `OElite.Kortex.sln` still lists projects in sibling repositories. Do not copy those placements or references.
+
 ## Separation of Concerns Principles
 
 ### 1. **Single Responsibility Principle**
