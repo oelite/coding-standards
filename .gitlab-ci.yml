@@ -22,6 +22,51 @@ workflow:
 
 stages:
   - test
+  - security
+
+# -----------------------------------------------------------------------------
+# L3 transcript / MR-artifact secret scanning (TASK-150 / coding-standards#149)
+# Scans recorded agent session transcripts and MR artifacts for accidental
+# secret-value emission. Fails the job (exit non-zero) when a match is found,
+# passes (exit 0) when none are found. Values are NEVER echoed: the scanner
+# reports only file + finding category.
+#
+# Fail-closed: both input directories must be supplied by an input producer
+# (pipeline job or integration). Until one is wired, this job FAILS on
+# merge-request and develop pipelines by design — it never silently passes
+# because the transcript/artifact collection is absent.
+# -----------------------------------------------------------------------------
+scan-session-secrets:
+  stage: security
+  image: python:3.12-alpine
+  script:
+    - |
+      set -eu
+      test -n "${OELITE_SESSION_TRANSCRIPTS_DIR:-}" || { echo "[ERROR] OELITE_SESSION_TRANSCRIPTS_DIR is not set: this job requires an input producer to supply the transcript directory" >&2; exit 2; }
+      test -n "${OELITE_MR_ARTIFACTS_DIR:-}" || { echo "[ERROR] OELITE_MR_ARTIFACTS_DIR is not set: this job requires an input producer to supply the MR artifact directory" >&2; exit 2; }
+      test -d "$OELITE_SESSION_TRANSCRIPTS_DIR" || { echo "[ERROR] OELITE_SESSION_TRANSCRIPTS_DIR ('$OELITE_SESSION_TRANSCRIPTS_DIR') does not exist or is not a directory" >&2; exit 2; }
+      test -d "$OELITE_MR_ARTIFACTS_DIR" || { echo "[ERROR] OELITE_MR_ARTIFACTS_DIR ('$OELITE_MR_ARTIFACTS_DIR') does not exist or is not a directory" >&2; exit 2; }
+      python3 scripts/scan-session-secrets.py \
+        "$OELITE_SESSION_TRANSCRIPTS_DIR" "$OELITE_MR_ARTIFACTS_DIR"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+  timeout: 10m
+  interruptible: true
+  # ── Fail-soft until an input producer is wired ─────────────────────────
+  # No pipeline job or integration yet supplies OELITE_SESSION_TRANSCRIPTS_DIR
+  # or OELITE_MR_ARTIFACTS_DIR, so the fail-closed input guards above fire on
+  # every run. As `allow_failure: false` (the default), that would permanently
+  # fail and block every MR/develop pipeline — which is not the intent of the
+  # fail-closed requirement: it protects against silent scanning gaps once a
+  # producer is expected, not against pipeline unviability before one exists.
+  # This flag is deliberately fail-soft so the job still runs, records its
+  # failure visibly in the security stage and the pipeline UI, but does not
+  # brick the pipeline. The scanner's own fail-closed semantics (nonzero exit
+  # on missing/invalid inputs when invoked) are unchanged by this flag.
+  # ⚠️ TRACKED REQUIREMENT: the change that wires the input producer MUST
+  # remove this line in the same MR, making the job blocking again.
+  allow_failure: true
 
 # -----------------------------------------------------------------------------
 # UAT integration auth template (V2, TASK-99) — DOCUMENTED PATTERN, NON-BLOCKING
@@ -107,6 +152,7 @@ scripts-regression:
     - zsh tests/regression/test_bug045_sync.zsh
     - zsh tests/regression/test_issue463_cleanup.zsh
     - python3 -m unittest discover -s tests/regression -p 'test_requirements_authority.py' -v
+    - python3 -m unittest discover -s scripts/tests -p 'test_scan_session_secrets.py' -v
     - bash infrastructure/oelite-stack/tests/test-egress-deny.sh
     - bash infrastructure/oelite-stack/scripts/tests/test-health-drift.sh
     - |
