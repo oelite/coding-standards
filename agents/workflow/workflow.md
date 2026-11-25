@@ -184,7 +184,7 @@ A handoff that omits dispatch evidence or a checkpoint for unfinished work is in
 ### Identity / Auth Change Triggers (origin-auth / Kortex)
 1. **Emma analyses product change + impact-analysis gate** → **Isabella updates security documentation and API docs** (if reqs changed) BEFORE development → Marcus reviews architecture & tenancy impact.
 2. Daniel implements against established TokenService/crypto patterns.
-3. **Maya MUST review** (mandatory trigger) — JWT/keys/Argon2id/encryption/authorization/secrets.
+3. **Maya MUST review** (mandatory trigger) — JWT, keys, Argon2id, encryption, authorization, secrets.
 4. Olivia validates token issuance/validation/revocation and tenant-scoping via unit/integration tests AND E2E for UI components.
 5. Grace reviews quality; Ethan validates deployment & scan.
 6. **Isabella post-development documentation revisit** — confirms auth flows meet security and business requirements, updates docs to merged behavior, confirms accuracy before Emma closes issue.
