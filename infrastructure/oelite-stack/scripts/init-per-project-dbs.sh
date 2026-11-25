@@ -1,6 +1,16 @@
 #!/bin/bash
 # OElite MongoDB per-project database setup (project-level onboarding).
 # Creates or repairs a database user and verifies the emitted SCRAM connection.
+#
+# FAIL-CLOSED (#193, TASK-186a remediation of the #186 family, Maya 129030):
+# the project password is required from the environment as
+# MONGO_PROJECT_PASSWORD; no derived `<user>_dev` or other default is
+# constructed. When it is absent or empty the script exits 1 with a NAME-ONLY
+# error before any Docker/mongosh call. Every credential reaches `docker exec`
+# through the environment (`-e NAME`, never `-e NAME=value`) and admin auth is
+# performed inside the mongosh script (`db.auth` from `process.env`), so no
+# credential value is placed on any command line. The connection string is
+# never printed; only the database and user names are.
 set -euo pipefail
 
 PROJECT_DB="${1:-}"
@@ -31,29 +41,48 @@ load_env_value() {
 
 load_env_value MONGO_ROOT_USER
 load_env_value MONGO_ROOT_PASSWORD
+load_env_value MONGO_PROJECT_PASSWORD
 MONGO_ROOT_USER="${MONGO_ROOT_USER:-admin}"
 if [ -z "${MONGO_ROOT_PASSWORD:-}" ]; then
   echo "ERROR: MONGO_ROOT_PASSWORD is required; load the shared stack .env first." >&2
   exit 1
 fi
 
+# Fail-closed project credential. Explicit non-empty test (not ${VAR:?}) so the
+# exit status is always 1; a name-only message is printed and NO derived value
+# is constructed for any caller.
+if [ -z "${MONGO_PROJECT_PASSWORD:-}" ]; then
+  echo "ERROR: MONGO_PROJECT_PASSWORD is required for this project (no default is constructed; set it in the shared stack .env)" >&2
+  exit 1
+fi
+
 MONGO_HOST="${OELITE_MONGO_HOST:-localhost}"
 MONGO_PORT="${OELITE_MONGO_PORT:-27017}"
 PROJECT_USER="oelite_${PROJECT_DB}"
-PROJECT_PASS="${PROJECT_USER}_dev"
+PROJECT_PASS="$MONGO_PROJECT_PASSWORD"
+
+# Every credential travels to Docker through the environment. `-e NAME`
+# inherits the exported value, so `docker exec` argv stays value-free.
+export MONGO_ADMIN_USER="$MONGO_ROOT_USER"
+export MONGO_ADMIN_PASS="$MONGO_ROOT_PASSWORD"
+export MONGO_PROJECT_DB="$PROJECT_DB"
+export MONGO_PROJECT_USER="$PROJECT_USER"
+export MONGO_PROJECT_PASS="$PROJECT_PASS"
 
 mongo_exec() {
   docker exec \
-    -e "MONGO_ADMIN_USER=$MONGO_ROOT_USER" \
-    -e "MONGO_ADMIN_PASS=$MONGO_ROOT_PASSWORD" \
-    -e "MONGO_PROJECT_DB=$PROJECT_DB" \
-    -e "MONGO_PROJECT_USER=$PROJECT_USER" \
-    -e "MONGO_PROJECT_PASS=$PROJECT_PASS" \
+    -e MONGO_ADMIN_USER \
+    -e MONGO_ADMIN_PASS \
+    -e MONGO_PROJECT_DB \
+    -e MONGO_PROJECT_USER \
+    -e MONGO_PROJECT_PASS \
     oelite-mongos mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" "$@"
 }
 
+# The admin credential is authenticated inside the mongosh script (from the
+# environment), never via `-u/-p` on the command line.
 mongo_auth_exec() {
-  mongo_exec -u "$MONGO_ROOT_USER" -p "$MONGO_ROOT_PASSWORD" --authenticationDatabase admin "$@"
+  mongo_exec -e MONGO_AUTHENTICATE=1 "$@"
 }
 
 echo "============================================================"
@@ -70,6 +99,10 @@ ensure_project_user() {
   local script
   script=$(cat <<'EOF'
 var adminDb = db.getSiblingDB("admin");
+if (process.env.MONGO_AUTHENTICATE === "1") {
+  try { adminDb.auth(process.env.MONGO_ADMIN_USER, process.env.MONGO_ADMIN_PASS); }
+  catch (authError) { throw new Error("admin authentication failed"); }
+}
 var root = adminDb.getUser(process.env.MONGO_ADMIN_USER);
 if (root) {
   adminDb.updateUser(process.env.MONGO_ADMIN_USER, { pwd: process.env.MONGO_ADMIN_PASS });
@@ -97,17 +130,19 @@ EOF
 
 ensure_project_user
 
-if ! docker exec \
-  -e "MONGO_PROJECT_DB=$PROJECT_DB" \
-  -e "MONGO_PROJECT_USER=$PROJECT_USER" \
-  -e "MONGO_PROJECT_PASS=$PROJECT_PASS" \
-  oelite-mongos mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" \
-  -u "$PROJECT_USER" -p "$PROJECT_PASS" --authenticationDatabase "$PROJECT_DB" \
-  --eval 'var status = db.runCommand({ connectionStatus: 1 }); if (!status.authInfo.authenticatedUsers.some(function (user) { return user.user === process.env.MONGO_PROJECT_USER; })) { throw new Error("project user authentication failed"); } var projectDb = db.getSiblingDB(process.env.MONGO_PROJECT_DB); projectDb.getCollection("_init_marker").findOne();' >/dev/null 2>&1; then
+# Verify the project user can authenticate via SCRAM on the project DB.
+# No connection string is printed; only DB/user names are printed below.
+if ! mongo_exec --eval 'var projectDb = db.getSiblingDB(process.env.MONGO_PROJECT_DB);
+var authResult = projectDb.auth(process.env.MONGO_PROJECT_USER, process.env.MONGO_PROJECT_PASS);
+if (authResult !== 1) {
+  throw new Error("project user authentication failed");
+}
+projectDb.getCollection("_init_marker").findOne();' >/dev/null 2>&1; then
   echo "ERROR: MongoDB project-user SCRAM verification failed; connection string was not emitted." >&2
   exit 1
 fi
 
-echo "Connection string for appsettings:"
-echo "  $PROJECT_DB: mongodb://$PROJECT_USER:$PROJECT_PASS@localhost:27017/$PROJECT_DB?authSource=$PROJECT_DB"
 echo ""
+echo "MongoDB project database provisioned: $PROJECT_DB (user: $PROJECT_USER)"
+echo "Connection string was NOT emitted; build it from MONGO_PROJECT_* in the"
+echo "project's own gitignored secrets. The script never prints a credential."

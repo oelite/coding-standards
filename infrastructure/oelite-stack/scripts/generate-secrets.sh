@@ -67,6 +67,13 @@ ensure_example() {
 MONGO_ROOT_USER=admin
 MONGO_ROOT_PASSWORD=
 
+# Per-project database identity password consumed by
+# scripts/init-per-project-dbs.sh (user oelite_<project-db>).
+# REQUIRED by init-per-project-dbs.sh — no derived default is constructed
+# (fail-closed, #193). After adding/changing the value, re-run
+# ./scripts/init-per-project-dbs.sh <project-db> to re-sync the project user.
+MONGO_PROJECT_PASSWORD=
+
 # ─── ClickHouse ──────────────────────────────────────────────────────────
 # Created by init-clickhouse-users.sh on first init.
 # Has access_management=1 (admin).
@@ -302,6 +309,7 @@ fi
 # Required secret keys
 SECRETS=(
   MONGO_ROOT_PASSWORD
+  MONGO_PROJECT_PASSWORD
   CLICKHOUSE_ADMIN_PASSWORD
   REDIS_PASSWORD
   RABBITMQ_DEFAULT_PASS
