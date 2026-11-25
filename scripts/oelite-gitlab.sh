@@ -2262,6 +2262,10 @@ cmd_mr_comment() {
 #   local_missing_pat        — no PAT for the agent; no request is sent
 #   endpoint_transport       — curl failed before an HTTP response
 #   endpoint_http_401/403/404/… — GitLab rejected the attempt
+#   approval_already_recorded — HTTP 401 with a reviewer approval visible;
+#                              possible duplicate, no exact-head claim or success
+#   endpoint_http_401_approve_anomaly — live token, no recorded approval, and
+#                              the approve endpoint still rejects (issue #162)
 #   approval_not_recorded    — a 2xx POST, but the approvals readback does not
 #                              list the reviewer
 #   approval_readback_unavailable / approval_readback_malformed — the
@@ -2269,7 +2273,8 @@ cmd_mr_comment() {
 #                              obtained; success is never assumed
 # No PAT values, request headers, or response bodies are ever printed.
 mr_approvals_username_recorded() {
-  # stdin: approvals JSON; $1: reviewer username. Prints exactly one verdict:
+  # stdin: approvals JSON; $1: reviewer username; optional $2: require an
+  # explicit approved_by list. Prints exactly one verdict:
   # recorded | absent | malformed. Never echoes body content.
   python3 -c '
 import json, sys
@@ -2285,6 +2290,12 @@ if not isinstance(data, dict):
     raise SystemExit
 approved_by = data.get("approved_by")
 if approved_by is None:
+    # An absent list is only treated as "no approvals" without the strict flag;
+    # strict callers (the #320 401 classifier) must fail closed instead of
+    # inferring absence from an incomplete response.
+    if len(sys.argv) > 2 and sys.argv[2] == "require-list":
+        print("malformed")
+        raise SystemExit
     approved_by = []
 if not isinstance(approved_by, list):
     print("malformed")
@@ -2298,7 +2309,7 @@ for entry in approved_by:
         raise SystemExit
     names.append(name)
 print("recorded" if username in names else "absent")
-' "$1"
+' "$1" "${2:-}"
 }
 
 cmd_mr_approve() {
@@ -2333,28 +2344,48 @@ cmd_mr_approve() {
   case "$status_sent" in
     200|201|204) ;;
     401)
-      # #138 gap 3: distinguish a dead token from the fresh-approve anomaly
-      # diagnosed in issue #162 (a reviewer PAT that passes /user validation
-      # can still receive HTTP 401 from the approve endpoint; transient,
-      # endpoint-level, no approval recorded). A read-only GET /user probe
-      # with the SAME PAT classifies the attempt; no body or secret is
-      # printed and no approval is claimed. A probe that fails before an
-      # HTTP verdict is classified separately (token_probe_unverified):
-      # the token was never rejected, so the token-invalid class would be
-      # dishonest (fail closed, no approval claimed).
+      # #138 gap 3: distinguish a dead token from a live-token endpoint
+      # rejection. A read-only GET /user probe with the SAME PAT classifies
+      # the attempt; a probe that fails before an HTTP verdict is classified
+      # separately (token_probe_unverified): the token was never rejected, so
+      # the token-invalid class would be dishonest (fail closed, no approval
+      # claimed).
       local probe_rc=0
       api_get "/user" "$pat" || probe_rc=$?
       if (( probe_rc != 0 )); then
         echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent: the read-only GET /user probe with the same credential failed before an HTTP response (token_probe_unverified); token validity could not be verified, so the 401 cannot be classified. No approval claimed (fail closed). Retry mr-approve once connectivity is restored." >&2
         return 1
       fi
-      if [[ "$_API_STATUS" == "200" ]]; then
-        echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent (endpoint_http_401_approve_anomaly): the token is live (GET /user verified with the same credential) but the approve endpoint rejected the attempt — the fresh-approve 401 class diagnosed in issue #162. The approvals readback confirms no approval was recorded. Verify the reviewer's project membership and approval eligibility, then retry mr-approve; while the endpoint rejects the attempt, record the exact-head verdict as an mr-comment note instead." >&2
-      else
+      if [[ "$_API_STATUS" != "200" ]]; then
+        # The token itself is rejected: a genuine authorization failure, kept
+        # fail-closed and named as such (no duplicate-approval speculation).
         echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent: the GitLab endpoint rejected the token — invalid, expired, or missing api scope (endpoint_http_401). Run 'oelite-gitlab.sh setup' to verify PAT validity." >&2
+        api_error_hint 401 "$project_path"
+        return 1
       fi
-      api_error_hint 401 "$project_path"
-      return 1 ;;
+      # #320: read back approvals with the same credential. An existing
+      # record is consistent with a duplicate, but does not establish why
+      # GitLab returned 401 or prove the record belongs to the current head.
+      local readback="" readback_rc=0
+      api_get "/projects/$encoded_path/merge_requests/$mr_iid/approvals" "$pat" || readback_rc=$?
+      if (( readback_rc == 0 )) && [[ "$_API_STATUS" == "200" ]]; then
+        readback=$(printf '%s' "$_API_RESPONSE" | mr_approvals_username_recorded "$approver" require-list) || readback=""
+      fi
+      case "$readback" in
+        recorded)
+          echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent ($approver): an approval for this reviewer is already visible on the MR (approval_already_recorded). This is consistent with a duplicate request, but the readback cannot establish the reason for the 401 or bind the recorded approval to the current head. No approval claimed (fail closed)." >&2
+          echo "[HINT] If that approval predates the current head, refresh it:" >&2
+          echo "       oelite-gitlab.sh mr-unapprove $project_path $mr_iid $agent" >&2
+          echo "       oelite-gitlab.sh mr-approve   $project_path $mr_iid $agent" >&2
+          return 1 ;;
+        absent)
+          echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent (endpoint_http_401_approve_anomaly): the token is live (GET /user and the approvals readback both succeeded with the same credential) but the approve endpoint rejected the attempt and no approval is recorded for $approver — the fresh-approve 401 class diagnosed in issue #162, and not a duplicate approval. Verify the reviewer's project membership and approval eligibility, then retry mr-approve; while the endpoint rejects the attempt, record the exact-head verdict as an mr-comment note instead." >&2
+          echo "[HINT] The credential is not rejected by GET /user, so 'run setup' / PAT rotation will not explain this 401." >&2
+          return 1 ;;
+        *)
+          echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent while the token is live, and the approvals readback returned HTTP ${_API_STATUS:-unknown} or unusable JSON (approval_readback_unavailable) — a duplicate approval cannot be ruled out. No approval claimed (fail closed)." >&2
+          return 1 ;;
+      esac ;;
     403)
       echo "[ERROR] MR !$mr_iid approval failed (HTTP 403) for $agent: the token is valid but the user lacks permission — project membership or approval eligibility (endpoint_http_403)." >&2
       api_error_hint 403 "$project_path"

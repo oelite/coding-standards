@@ -112,14 +112,25 @@ if [[ "$OUT" != *'endpoint_http_401'* ]]; then pass 'empty PAT is not misreporte
 if ! grep -q '^POST ' "$CURL_LOG"; then pass 'no request sent for missing PAT'; else fail 'request sent despite missing PAT'; fi
 assert_no_secrets 'missing-PAT diagnostics carry no secrets'
 
-print '\n== #162 defect 1: endpoint 401/403/404 classification =='
+print '\n== #162 defect 1: endpoint 401 classification =='
 PAT_STUB='fixture-reviewer-token'
 POST_BODY='{"message":"401 unauthorized","leak":"PRIVATE-TOKEN: sk-fake-secret-value"}'
 POST_STATUS=401
+# (a) the read-only token probe itself is rejected → dead/invalid token class.
+GET_STATUS=401
 approve_run
 if [[ $RC -ne 0 && "$OUT" == *'endpoint_http_401'* ]]; then pass 'HTTP 401 classified endpoint_http_401'; else fail "endpoint 401 misclassified: $OUT"; fi
-if [[ "$OUT" == *"Run 'oelite-gitlab.sh setup'"* ]]; then pass 'endpoint 401 diagnostic is actionable'; else fail 'endpoint 401 hint missing'; fi
+if [[ "$OUT" == *"Run 'oelite-gitlab.sh setup'"* ]]; then pass 'dead-token 401 diagnostic is actionable'; else fail 'dead-token 401 hint missing'; fi
 assert_no_secrets 'endpoint 401 diagnostics never print the response body or headers'
+# (b) token live, readback lists no approval for the reviewer → #162 anomaly.
+#     The #320 classifier performs the readback instead of asserting it; the
+#     approval-anomaly verdict replaces the misleading PAT hint.
+GET_STATUS=200
+GET_BODY='{"approvals_required":0,"approved_by":[{"user":{"username":"someone.else"}}]}'
+approve_run
+if [[ $RC -ne 0 && "$OUT" == *'endpoint_http_401_approve_anomaly'* ]]; then pass 'live-token 401 without a record classified endpoint_http_401_approve_anomaly'; else fail "live-token 401 misclassified: $OUT"; fi
+if [[ "$OUT" == *'project membership'* && "$OUT" != *'[OK]'* ]]; then pass 'live-token 401 diagnostic is actionable and claims no approval'; else fail 'live-token 401 hint missing or wrongly claimed success'; fi
+assert_no_secrets 'live-token 401 diagnostics never print the response body or headers'
 
 POST_STATUS=403
 approve_run

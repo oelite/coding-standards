@@ -266,13 +266,17 @@ done
 # Gap 3: fresh-approve 401 classification via the /user probe.
 # ────────────────────────────────────────────────────────────────────
 # Probe confirms the token is live: anomaly class, no success claim.
+# (#320: the anomaly class now requires an approvals readback showing no
+# recorded approval for the reviewer; a recorded approval routes to the
+# duplicate-approval classes covered by test_issue320_duplicate_approval.zsh.)
 reset_merge_fixture
 POST_STATUS=401 POST_BODY='{"message":"401 Unauthorized"}'
 GET_USER_STATUS=200 GET_USER_BODY='{"username":"grace.phanes"}'
+GET_APPROVALS_BODY="$APPROVALS_EMPTY"
 rc=0
 out=$(cmd_mr_approve oelite/example 99 grace 2>&1) || rc=$?
 if [[ $rc -ne 0 && "$out" == *'endpoint_http_401_approve_anomaly'* &&
-      "$out" == *'issue #162'* && "$out" == *'no approval was recorded'* ]] &&
+      "$out" == *'issue #162'* && "$out" == *'no approval is recorded'* ]] &&
    [[ $(grep -cE '^GET .*/user$' "$CURL_LOG" || true) -ge 1 ]] &&
    [[ $(grep -cE '^POST ' "$CURL_LOG" || true) -eq 1 ]]; then
   pass 'gap 3: live-token approve 401 classified as the #162 anomaly class'
