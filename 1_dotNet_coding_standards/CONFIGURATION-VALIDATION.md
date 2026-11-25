@@ -19,9 +19,9 @@ Resolution order (most-specific wins; defined in Marcus's final spec on #97):
 | Level | Source | Example |
 |---|---|---|
 | 1 | Per-peer env var | `OELITE_PEERS__ORIGINAUTH__PROFILE=uat-peers` (shorthand value or bare-key forms are rejected — see § 3) |
-| 2 | Per-app appsettings override | `integrationProfile.peers.<peerName>.profile` |
+| 2 | Per-app appsettings override | `oelite.integration.peers.<peerName>.profile` |
 | 3 | Global env var | `OELITE_PROFILE` |
-| 4 | App default | `integrationProfile.defaultProfile` |
+| 4 | App default | `oelite.integration.defaultProfile` |
 | 5 | Platform default | `local-peers` |
 
 Implementation notes:
