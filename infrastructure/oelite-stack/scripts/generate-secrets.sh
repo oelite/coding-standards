@@ -83,6 +83,14 @@ REDIS_PASSWORD=
 RABBITMQ_DEFAULT_USER=oelite
 RABBITMQ_DEFAULT_PASS=
 
+# Per-project broker identity consumed by project test harnesses
+# (origin-auth scripts/test-env.sh maps it to RABBITMQ_PROJECT_*).
+# REQUIRED by init-rabbitmq.sh — no default password is constructed
+# (fail-closed, #186). After adding/changing the value, re-sync the
+# project identity with: ./oelite-stack.sh repair-rabbitmq <project-slug>
+RABBITMQ_PROJECT_USER=oelite_origin-auth
+RABBITMQ_PROJECT_PASSWORD=
+
 # ─── MinIO ───────────────────────────────────────────────────────────────
 # MINIO_ROOT_USER/PASSWORD create the initial superuser.
 # init-minio.sh then creates per-project buckets + service-account keys.
@@ -297,6 +305,7 @@ SECRETS=(
   CLICKHOUSE_ADMIN_PASSWORD
   REDIS_PASSWORD
   RABBITMQ_DEFAULT_PASS
+  RABBITMQ_PROJECT_PASSWORD
   MINIO_ROOT_PASSWORD
   OPENSEARCH_PASSWORD
   MONGODB_ADMIN_ACCESS_KEY
