@@ -206,7 +206,12 @@ case "$cmd" in
     # live stack (silently skipping ClickHouse verification) and interrupting it
     # stopped every running project container. The explicit waits below keep an
     # interrupt scoped to the init polling only.
-    docker compose -f docker-compose.shared.yml --profile init up -d
+    # Issue #183 AC-3: never let an operator interrupt during the detached start
+    # propagate to the compose client — SIGINT/SIGTERM to an attached `up` is
+    # what stopped every project container in the incident. The detached start
+    # is fast and idempotent; the trap keeps an interrupt scoped to the
+    # calling shell instead of the containers.
+    ( trap '' INT TERM HUP; docker compose -f docker-compose.shared.yml --profile init up -d )
     # Wait for the MongoDB sharding one-shots IN ORDER, each gated on the
     # previous one's successful completion; fail closed on error or timeout.
     wait_init_job oelite-csrs-init
