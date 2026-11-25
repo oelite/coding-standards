@@ -34,6 +34,12 @@ PATTERNS = (
     ("credential assignment", re.compile(rb"(?i)(?:password|client_secret|access_token)\s*[:=]\s*[\"']?(?!\$\{?[A-Za-z_][A-Za-z0-9_]*\}?[\"']?(?:\s|$))[^\s\"']{12,}")),
 )
 TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])")
+# Environment/config variable NAMES in SCREAMING_SNAKE_CASE (compose/env files)
+# are not secret material, yet a 32+ char key such as
+# ACTION_SEARCH_FOR_NATIVE_PLUGIN reaches the entropy pass and false-positives
+# (coding-standards #189). Strip the key only when it sits immediately before
+# '=' so the VALUE side is still scanned (a high-entropy value must still fail).
+_ENV_KEY_RE = re.compile(rb"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]{2,})(?==)")
 # Encoded credentials start shorter than raw tokens: the canary encodes to 28
 # characters, so the base64 decode pass accepts runs from 16 characters while
 # the high-entropy pass keeps the 32-character threshold above.
@@ -116,6 +122,11 @@ def _is_path_like_token(token: bytes) -> bool:
 
 
 def has_high_entropy_token(data: bytes) -> bool:
+    # Config/env KEYS are names, not values: drop a SCREAMING_SNAKE key that is
+    # immediately followed by '=' before tokenising, so declarations such as
+    # `ACTION_SEARCH_FOR_NATIVE_PLUGIN=false` no longer false-positive (#189).
+    # Only the key is removed; the value stays in the scanned corpus.
+    data = _ENV_KEY_RE.sub(b"", data)
     for token in TOKEN_RE.findall(data):
         # Structural path test (Maya !211 125972). The earlier blanket skip of
         # any token containing a slash let a slash-bearing base64 secret evade
