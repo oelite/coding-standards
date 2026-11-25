@@ -29,9 +29,21 @@ if [ -z "$PROJECT_NAME" ]; then
   exit 1
 fi
 
-: "${RABBITMQ_DEFAULT_USER:?ERROR: RABBITMQ_DEFAULT_USER is required (no default is constructed; run via ./oelite-stack.sh repair-rabbitmq, which sources the stack .env)}"
-: "${RABBITMQ_DEFAULT_PASS:?ERROR: RABBITMQ_DEFAULT_PASS is required (no default is constructed; run via ./oelite-stack.sh repair-rabbitmq, which sources the stack .env)}"
-: "${RABBITMQ_PROJECT_PASSWORD:?ERROR: RABBITMQ_PROJECT_PASSWORD is required for this project (no default is constructed; export it in the stack .env)}"
+# Fail-closed checks. Explicit non-empty tests (not ${VAR:?}) so the exit
+# status is always 1 across /bin/sh implementations; a name-only message is
+# printed and NO fallback value is constructed for any caller.
+if [ -z "${RABBITMQ_DEFAULT_USER:-}" ]; then
+  echo "ERROR: RABBITMQ_DEFAULT_USER is required (no default is constructed; run via ./oelite-stack.sh repair-rabbitmq, which sources the stack .env)" >&2
+  exit 1
+fi
+if [ -z "${RABBITMQ_DEFAULT_PASS:-}" ]; then
+  echo "ERROR: RABBITMQ_DEFAULT_PASS is required (no default is constructed; run via ./oelite-stack.sh repair-rabbitmq, which sources the stack .env)" >&2
+  exit 1
+fi
+if [ -z "${RABBITMQ_PROJECT_PASSWORD:-}" ]; then
+  echo "ERROR: RABBITMQ_PROJECT_PASSWORD is required for this project (no default is constructed; set it in the stack .env)" >&2
+  exit 1
+fi
 
 RABBIT_HOST="${RABBIT_HOST:-localhost}"
 RABBIT_PORT="${RABBIT_PORT:-15672}"
@@ -63,8 +75,9 @@ USER="oelite_$PROJECT_NAME"
 PASS="$RABBITMQ_PROJECT_PASSWORD"
 VHOST_ENC="$(printf '%s' "$VHOST" | sed 's|/|%2F|g')"
 
-# Create vhost (PUT is idempotent)
-if curl -sf $AUTH -X PUT -H 'content-type:application/json' -d '{}' "$BASE/vhosts/$VHOST_ENC" >/dev/null 2>&1; then
+# Create vhost (PUT is idempotent). Every management-API PUT body travels on
+# stdin via --data-binary @- (no request body on the curl argv).
+if printf '{}' | curl -sf $AUTH -X PUT -H 'content-type:application/json' --data-binary @- "$BASE/vhosts/$VHOST_ENC" >/dev/null 2>&1; then
   echo "  vhost: $VHOST"
 else
   echo "  vhost exists or error: $VHOST"
