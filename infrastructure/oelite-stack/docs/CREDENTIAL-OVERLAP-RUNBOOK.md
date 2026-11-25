@@ -43,6 +43,7 @@ each missing prerequisite when any of the following is absent:
 | 4 | Baseline (pre-change) timestamped health evidence | evidence `prechange-health.txt` |
 | 5 | Service-specific evidence (§4–§9) | evidence dir, per-service files |
 | 6 | Every consumer owner-confirmed | inventory `confirmed=yes` |
+| 7 | Init rehearsal performed with `./oelite-stack.sh init --dry-run` (prints the plan, mutates nothing) before the real window — #182 | this runbook; evidence `init-dryrun.txt` |
 
 The helper never contacts a service, never reads `.env`, and never handles secret
 values; evidence files must never contain secrets either (§10).
