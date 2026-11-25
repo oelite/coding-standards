@@ -94,6 +94,9 @@ onboarding. Run the project-level init scripts from the project's own
 
 ```bash
 # MongoDB — project DB + dedicated user (scoped to that DB only)
+#   ⚠️ Requires MONGO_ROOT_PASSWORD and MONGO_PROJECT_PASSWORD in the
+#      environment (set -a; source .env; set +a). No default or derived
+#      password is constructed (fail-closed, #193).
 ./scripts/init-per-project-dbs.sh origin_auth
 
 # RabbitMQ — vhost + dedicated user
@@ -106,6 +109,8 @@ onboarding. Run the project-level init scripts from the project's own
 ./scripts/init-rabbitmq.sh origin-auth
 
 # MinIO — project bucket + service-account key
+#   ⚠️ Requires MINIO_ROOT_PASSWORD in the environment (load .env first).
+#      No default is constructed (fail-closed, #193).
 ./scripts/init-minio.sh oelite-origin-auth
 ```
 
@@ -117,11 +122,39 @@ historical data only and must not be used by new consumers (#184).
 
 The scripts are idempotent and accept the project slug as the only argument.
 The MongoDB onboarding script reads the shared root credentials, creates or repairs
-the project user, and verifies SCRAM authentication through mongos before it prints
-a connection string. Authentication or provisioning errors stop the script.
-Project credentials are stored in the project's own gitignored secrets
-(`appsettings.init.json`, `.env`, etc.) — **never** in the shared
-`infrastructure/oelite-stack/.env`.
+the project user, and verifies SCRAM authentication through mongos. Authentication
+or provisioning errors stop the script. Project credentials are stored in the
+project's own gitignored secrets (`appsettings.init.json`, `.env`, etc.) —
+**never** in the shared `infrastructure/oelite-stack/.env` — except the
+required per-project password names (`MONGO_PROJECT_PASSWORD`,
+`RABBITMQ_PROJECT_PASSWORD`) that the stack init scripts consume and that are
+never derived from a slug.
+
+#### MongoDB credential mapping rule (no derived password)
+
+The shared `.env` carries the **root** identity (`MONGO_ROOT_USER` /
+`MONGO_ROOT_PASSWORD`) — stack administration only — plus the **per-project**
+password (`MONGO_PROJECT_PASSWORD`). `init-per-project-dbs.sh` requires both
+**non-empty**; it constructs no default and no derived `<user>_dev` value and
+exits non-zero with a name-only error when either is absent (#193). The
+project database user is `oelite_<project-db>` and its credential is the stack
+`.env` `MONGO_PROJECT_PASSWORD` value.
+
+Re-running the script is the idempotent repair path: it re-syncs the project
+user's password to the current `.env` value (no derived value is
+reintroduced). Deployments that were provisioned with the legacy derived
+password must set `MONGO_PROJECT_PASSWORD` to the intended new value, re-run
+`./scripts/init-per-project-dbs.sh <project-db>`, then update the project's own
+secrets. Never point an application at the root identity.
+
+#### MinIO credential mapping rule (no value echo)
+
+The MinIO superuser (`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`) is for bucket
+administration only. `init-minio.sh` requires `MINIO_ROOT_PASSWORD` non-empty
+(no default is constructed; it exits non-zero with a name-only error when
+absent — fail-closed, #193) and never prints the credential. The value travels
+to `mc` through a temporary 0600 config file (`--config-dir`), never on the
+command line or in a URL.
 
 #### RabbitMQ credential mapping rule (avoid ACCESS_REFUSED)
 
@@ -698,7 +731,9 @@ If your repo currently has a per-repo `docker-compose.dev.yml`:
 
 1. **Delete** the file (or move to `archive/` for reference).
 2. **Update** your app's `appsettings.init.json` connection string to use the shared stack.
-3. **Run the project onboarding scripts** to create your database, vhost, bucket:
+3. **Run the project onboarding scripts** to create your database, vhost, bucket
+   (with `set -a; source .env; set +a` first — every required credential name is
+   fail-closed: no default is constructed):
    - MongoDB: `./scripts/init-per-project-dbs.sh your-project`
    - RabbitMQ: `./scripts/init-rabbitmq.sh your-project`
    - MinIO: `./scripts/init-minio.sh oelite-your-project`
