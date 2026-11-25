@@ -4,8 +4,8 @@
 > **Scope**: ALL OElite sub-repositories (normative for every `.gitlab-ci.yml`)
 > **Maintained by**: Ethan (DevOps & Reliability)
 > **Status**: Active
-> **Version**: 1.3.0
-> **Issues**: TASK-102 (#102), TASK-104 (#104), #116 — v1.2.0 amends per stakeholder directive: E2E is developer-local only; all CI/CD E2E execution is prohibited · v1.3.0 adds §3.6 shared build-dir/get_sources serialization (#168)
+> **Version**: 1.4.0
+> **Issues**: TASK-102 (#102), TASK-104 (#104), #116 — v1.2.0 amends per stakeholder directive: E2E is developer-local only; all CI/CD E2E execution is prohibited · v1.3.0 adds §3.6 shared build-dir/get_sources serialization (#168) · v1.4.0 amends §3.6 with the repo-local, NON-normative clone/gc.auto writer-reduction note (!214, #179)
 
 ---
 
@@ -142,6 +142,16 @@ some-job:
 - **Whole-job serialization, not checkout-window serialization.** Same-stage jobs of one pipeline queue behind each other, trading wall-time parallelism for safety. Accepted for short jobs; a repo with genuinely long parallel test jobs may use one resource group PER JOB instead — but per-job groups no longer cover cross-job cross-pipeline collisions (e.g. `job-A` of pipeline 1 vs `job-B` of pipeline 2), so that tradeoff must be justified in a job comment.
 - **Queuing under load.** Concurrent same-group jobs wait (unordered process mode) rather than fail; heavy simultaneous pipeline load can delay later jobs. Acceptable given short job durations.
 - **Runner-host activity is out of scope.** Manual or non-CI git operations on runner hosts are a runner-admin concern (#163 note 122505); this pattern only serializes CI jobs.
+
+**Complementary CI-side writer-reduction (repo-local, NON-normative — coding-standards only; normative disposition tracked under #179):**
+
+The reference implementation's `.gitlab-ci.yml` additionally sets global `GIT_STRATEGY: clone` and `gc.auto 0` (via `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0`) on top of the §3.6 `resource_group` (coding-standards MR !214, mitigation commit d3544257208cf749d0071f36335765a101149ca7). The two measures are complementary, not redundant: the `resource_group` (#168) **serializes** checkouts (removes overlap); the clone/gc variables **reduce writers** (each job's `.git` is freshly initialized instead of fetch-updated, and auto-gc/prune pack writers inside the job repo are removed). Scope and limits, stated honestly:
+
+- **Covers the job-repo surface only.** Stale `.git` lock files under `/builds/<project>` are wiped by each per-job clone, and `gc.auto 0` removes auto-gc writers inside the job repo.
+- **Does NOT cover the runner-side template scratch dir.** The observed exit-255 class (`could not lock config file /builds/<project>.tmp/git-template/config`; pipeline 19581, job 165602) hits the `<project>.tmp/git-template` scratch dir during the runner's prepare step, BEFORE any fetch/clone begins. Template stamping runs for every job regardless of `GIT_STRATEGY`, and `clone` neither cleans nor gates that dir, so the stale-lock class from #179's diagnosis is not addressed by this change.
+- **Destructive-overlap caveat.** Under a `resource_group` bypass (job retry — the collision observed in #179), a clone job `rm -rf`s the shared per-project build dir before re-initializing, whereas a fetch job only writes into it. If a bypassing job overlaps another job's script phase using `/builds/<project>`, clone turns a racy overlap into a destructive removal. Repos adopting this pattern must weigh that against the fetch-strategy status quo.
+- **Cost.** Per-job full clone ≈ seconds on this small repo (get_sources ≈ 3 s in pipeline 19602); the `gc.auto 0` disk-growth implication is effectively moot because each clone job's repo is ephemeral.
+- **Status.** Accepted as repo-local hygiene with residual risk stated — NOT normative for the §5 rollout to the other 22+ repos, which remain on the plain §3.6 `resource_group` pattern until #179 resolves the template-lock class normatively.
 
 ---
 
