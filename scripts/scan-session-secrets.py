@@ -22,16 +22,35 @@ from pathlib import Path
 # job fail on itself. The assembled value is byte-identical at runtime
 # (Maya !211 125972, Emma #173 125969).
 CANARY = b"FAKE" + b"_VALUE" + b"_DO_NOT" + b"_USE"
+
+# RHS shapes that are references to another source, never a literal value.
+# Both are anchored to end the value: a reference that is followed by more
+# characters is no longer "exactly one reference" and keeps matching below.
+_ASSIGN_VALUE_END = rb"[ \t]*(?:\r|\n|$|[#;])"
+_VARIABLE_REFERENCE = rb"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"
+# One balanced command substitution: at most one nesting level, never a
+# newline, and never a quoted literal in the body. A quoted literal is exactly
+# where a hardcoded value would hide, so such a substitution does NOT qualify
+# and stays subject to the credential-assignment finding below. An
+# unterminated "$(" also does not qualify (fail-closed).
+_COMMAND_SUBSTITUTION = rb"\$\([^()\r\n\"']*(?:\([^()\r\n\"']*\)[^()\r\n\"']*)*\)"
+_PURE_RHS_REFERENCE = (
+    rb"(?:" + _VARIABLE_REFERENCE + rb"|" + _COMMAND_SUBSTITUTION + rb")[\"']?"
+    + _ASSIGN_VALUE_END
+)
 PATTERNS = (
     ("GitLab token", re.compile(rb"glpat-[A-Za-z0-9_-]{20,}")),
     ("AWS access key", re.compile(rb"AKIA[0-9A-Z]{16}")),
     ("private key", re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
-    # Precision (#173 scan wiring): a right-hand side that is EXACTLY one
-    # shell variable reference — "$VAR", "${VAR}", optionally quoted — is a
-    # reference, never a literal value, so it cannot be a leaked credential.
-    # Any other shape (literal, mixed reference+suffix, command substitution)
-    # still matches.
-    ("credential assignment", re.compile(rb"(?i)(?:password|client_secret|access_token)\s*[:=]\s*[\"']?(?!\$\{?[A-Za-z_][A-Za-z0-9_]*\}?[\"']?(?:\s|$))[^\s\"']{12,}")),
+    # Precision (#173 scan wiring, extended for #186): a right-hand side that
+    # is EXACTLY one shell variable reference — "$VAR", "${VAR}" — or EXACTLY
+    # one balanced command substitution — "$(reader NAME)" — is a reference to
+    # another source, never a literal value, so it cannot be a leaked
+    # credential. Both are anchored to end the value; anything else (literal,
+    # mixed reference+suffix, substitution followed by more content, or an
+    # unterminated substitution) still matches. Literal material inside a
+    # substitution stays covered by the prefix/entropy/base64 passes.
+    ("credential assignment", re.compile(rb"(?i)(?:password|client_secret|access_token)\s*[:=]\s*[\"']?(?!" + _PURE_RHS_REFERENCE + rb")[^\s\"']{12,}")),
 )
 TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])")
 # Encoded credentials start shorter than raw tokens: the canary encodes to 28
@@ -71,6 +90,8 @@ def collect_files(root: Path) -> set[Path]:
 
 
 _PATH_SEGMENT_RE = re.compile(rb"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
+# Uppercase environment-variable name (the left side of a schema/example row).
+_ENV_ASSIGNMENT_NAME_RE = re.compile(rb"[A-Z][A-Z0-9_]{2,}")
 # Leading path markers that are not identifier segments themselves.
 _PATH_PREFIXES = (b"../", b"./", b"~/", b"/")
 
@@ -115,8 +136,40 @@ def _is_path_like_token(token: bytes) -> bool:
     return all(_PATH_SEGMENT_RE.fullmatch(segment) for segment in segments)
 
 
+def _environment_assignment_value(token: bytes) -> bytes | None:
+    """Return the value half of an uppercase ``NAME=value`` line, else None.
+
+    TOKEN_RE includes ``=`` in its character class, so a schema/example line
+    such as a project-username row is matched as ONE long run even though the
+    value half alone is far below the 32-character token threshold (#186
+    false positive). When the left side of the first ``=`` is an uppercase
+    environment-variable name, splitting restores the correct unit of
+    analysis: the value half is then judged on its own length, entropy and
+    path shape.
+
+    This is precision, not an exemption: a real high-entropy value of token
+    length on the right side is still flagged because it is evaluated exactly
+    like a standalone token. ``=`` cannot occur inside base64 except as
+    trailing padding, so no base64 blob is split here, and a lowercase key is
+    never split (kept conservative).
+    """
+    if b"=" not in token:
+        return None
+    name, _, value = token.partition(b"=")
+    if not value or not _ENV_ASSIGNMENT_NAME_RE.fullmatch(name):
+        return None
+    return value
+
+
 def has_high_entropy_token(data: bytes) -> bool:
     for token in TOKEN_RE.findall(data):
+        assignment_value = _environment_assignment_value(token)
+        if assignment_value is not None:
+            token = assignment_value
+            # The value half is now judged on its own; below token length it
+            # cannot be a token-like literal (TOKEN_RE's own threshold).
+            if len(token) < 32:
+                continue
         # Structural path test (Maya !211 125972). The earlier blanket skip of
         # any token containing a slash let a slash-bearing base64 secret evade
         # the entropy pass entirely (~half of raw base64 contains a slash), and
