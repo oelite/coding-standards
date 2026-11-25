@@ -2352,6 +2352,16 @@ cmd_mr_comment() {
 #   approval_readback_unavailable / approval_readback_malformed — the
 #                              read-only confirmation itself could not be
 #                              obtained; success is never assumed
+# #177 guarded approval (--expect-sha/--sha) adds, in guarded mode only:
+#   identity_probe_unverified / identity_probe_http_<code> /
+#   identity_probe_malformed — the pre-POST GET /user identity binding could
+#                              not be verified; no approval request is sent
+#   identity_mismatch        — the credential authenticates as another user;
+#                              approving as a different reviewer is refused
+#   approval_sha_conflict    — HTTP 409 from the native sha precondition; the
+#                              MR head is not the reviewed SHA; no retry or
+#                              unguarded fallback. Legacy invocations without
+#                              --expect-sha keep every class above unchanged.
 # No PAT values, request headers, or response bodies are ever printed.
 mr_approvals_username_recorded() {
   # stdin: approvals JSON; $1: reviewer username; optional $2: require an
@@ -2398,6 +2408,33 @@ cmd_mr_approve() {
   local mr_iid="$2"
   local agent="$3"
 
+  # #177: optional guarded approval. --expect-sha (alias --sha) sends the
+  # full reviewed SHA as GitLab's native `sha` approval precondition on the
+  # approve POST: GitLab records the approval only while the MR head equals
+  # that SHA and answers 409 otherwise. Flag parsing happens before any
+  # credential or request work, so a malformed SHA is refused client-side.
+  # Unknown options are refused rather than silently degrading to an
+  # unguarded approval. Invocations without --expect-sha keep the exact
+  # legacy behavior below.
+  local expect_sha=""
+  if (( $# > 3 )); then
+    local -a approve_rest=("${@:4}")
+    local -i k=1
+    while (( k <= $#approve_rest )); do
+      case "${approve_rest[k]}" in
+        --expect-sha|--sha)
+          [[ -z "$expect_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha only once" >&2; return 1; }
+          if [[ ! "${approve_rest[k+1]:-}" =~ '^[0-9a-fA-F]{40}$' ]]; then
+            echo "[ERROR] ${approve_rest[k]} must be a full 40-character hexadecimal SHA-1" >&2
+            return 1
+          fi
+          expect_sha="${(L)approve_rest[k+1]}"
+          (( k += 2 )) ;;
+        *) echo "[ERROR] Unknown mr-approve option: ${approve_rest[k]} (guarded approval accepts --expect-sha <full 40-hex SHA>)" >&2; return 1 ;;
+      esac
+    done
+  fi
+
   validate_agent "$agent" || return 1
 
   local encoded_path
@@ -2407,8 +2444,44 @@ cmd_mr_approve() {
   local pat
   pat=$(get_pat "$agent")
 
+  if [[ -n "$expect_sha" ]]; then
+    # #177 guarded mode: bind the acting credential to the declared reviewer
+    # before any approval request. The approval must be recorded under the
+    # reviewer's own authenticated identity; a credential that authenticates
+    # as a different user is refused client-side, and an unverifiable probe
+    # never falls through to an approval attempt.
+    local probe_rc=0
+    api_get "/user" "$pat" || probe_rc=$?
+    if (( probe_rc != 0 )); then
+      echo "[ERROR] MR !$mr_iid guarded approval refused for $agent: the read-only GET /user identity probe with the same credential failed before an HTTP response (identity_probe_unverified); the acting credential could not be bound to the declared reviewer. No approval request sent (fail closed)." >&2
+      return 1
+    fi
+    if [[ "$_API_STATUS" != "200" ]]; then
+      echo "[ERROR] MR !$mr_iid guarded approval refused for $agent: the identity probe returned HTTP ${_API_STATUS:-unknown} (identity_probe_http_${_API_STATUS:-unknown}); the acting credential could not be bound to the declared reviewer. No approval request sent (fail closed)." >&2
+      return 1
+    fi
+    local probe_user
+    probe_user=$(printf '%s' "$_API_RESPONSE" | json_get "username" "")
+    if [[ -z "$probe_user" ]]; then
+      echo "[ERROR] MR !$mr_iid guarded approval refused for $agent: the identity probe response carried no usable username (identity_probe_malformed); the acting credential could not be bound to the declared reviewer. No approval request sent (fail closed)." >&2
+      return 1
+    fi
+    if [[ "$probe_user" != "$approver" ]]; then
+      echo "[ERROR] MR !$mr_iid guarded approval refused for $agent: the acting credential authenticates as '$probe_user', not the declared reviewer '$approver' (identity_mismatch); no agent may approve as another reviewer. No approval request sent (fail closed)." >&2
+      return 1
+    fi
+  fi
+
   local post_rc=0
-  api_post "/projects/$encoded_path/merge_requests/$mr_iid/approve" "$pat" "" || post_rc=$?
+  if [[ -n "$expect_sha" ]]; then
+    # #177: the validated hex SHA needs no JSON escaping. GitLab enforces the
+    # sha precondition server-side; a moved head answers 409 (handled below).
+    local approve_data
+    approve_data=$(printf '{"sha": "%s"}' "$expect_sha")
+    api_post "/projects/$encoded_path/merge_requests/$mr_iid/approve" "$pat" "$approve_data" || post_rc=$?
+  else
+    api_post "/projects/$encoded_path/merge_requests/$mr_iid/approve" "$pat" "" || post_rc=$?
+  fi
 
   if (( post_rc != 0 )); then
     if [[ -n "${_API_LOCAL_REFUSED:-}" ]]; then
@@ -2467,6 +2540,23 @@ cmd_mr_approve() {
           echo "[ERROR] MR !$mr_iid approval failed (HTTP 401) for $agent while the token is live, and the approvals readback returned HTTP ${_API_STATUS:-unknown} or unusable JSON (approval_readback_unavailable) — a duplicate approval cannot be ruled out. No approval claimed (fail closed)." >&2
           return 1 ;;
       esac ;;
+    409)
+      if [[ -z "$expect_sha" ]]; then
+        # Legacy behavior unchanged: a 409 reaches the generic non-2xx path.
+        echo "[ERROR] MR !$mr_iid approval failed (HTTP ${status_sent:-unknown}) for $agent (endpoint_http_${status_sent:-unknown}); no approval claimed (fail closed)." >&2
+        api_error_hint "$status_sent" "$project_path"
+        return 1
+      fi
+      # #177: GitLab rejected the native sha precondition — the MR head is
+      # not the reviewed SHA. Diagnostic head refresh only; never re-POST,
+      # never fall back to an unguarded approval, never claim success.
+      local observed_head=unavailable
+      if api_get "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" && [[ "$_API_STATUS" == "200" ]]; then
+        observed_head=$(printf '%s' "$_API_RESPONSE" | json_get "sha" "") || observed_head=unavailable
+        [[ -n "$observed_head" ]] || observed_head=unavailable
+      fi
+      echo "[ERROR] MR !$mr_iid guarded approval refused (HTTP 409, approval_sha_conflict): GitLab rejected the sha precondition — the MR head is not the reviewed SHA $expect_sha (observed head: $observed_head). No approval was recorded by this attempt; no retry, fallback, or unguarded approval attempted (fail closed)." >&2
+      return 1 ;;
     403)
       echo "[ERROR] MR !$mr_iid approval failed (HTTP 403) for $agent: the token is valid but the user lacks permission — project membership or approval eligibility (endpoint_http_403)." >&2
       api_error_hint 403 "$project_path"
@@ -2500,7 +2590,14 @@ cmd_mr_approve() {
   verdict=$(printf '%s' "$_API_RESPONSE" | mr_approvals_username_recorded "$approver")
   case "$verdict" in
     recorded)
-      echo "[OK] MR !$mr_iid approved by $agent ($approver) — recorded approval verified via readback" ;;
+      if [[ -n "$expect_sha" ]]; then
+        # #177: GitLab accepted the POST carrying the sha precondition, which
+        # it only records while the head equals that SHA; the readback confirms
+        # the reviewer. The claim is bound to POST time, not to any later head.
+        echo "[OK] MR !$mr_iid approved by $agent ($approver) — guarded approval recorded (sha precondition $expect_sha accepted at POST time) and reviewer verified via readback"
+      else
+        echo "[OK] MR !$mr_iid approved by $agent ($approver) — recorded approval verified via readback"
+      fi ;;
     absent)
       echo "[ERROR] MR !$mr_iid approval POST returned HTTP $status_sent for $agent ($approver) but the approvals readback lists no approval for that reviewer (approval_not_recorded); refusing to claim success (fail closed)." >&2
       return 1 ;;
@@ -6935,7 +7032,7 @@ COMMANDS:
     Post a comment on a merge request as the specified agent.
     Example: oelite-gitlab.sh mr-comment uranus/origin-auth 15 grace "Use auto-discovery"
 
-  mr-approve <project-path> <mr-iid> <agent>
+  mr-approve <project-path> <mr-iid> <agent> [--expect-sha <full 40-hex SHA>]
     Approve a merge request as the specified agent.
     Fail-closed diagnostics (#162): a missing PAT, endpoint 401/403/404, or
     transport failure is classified without printing secrets; a 2xx response
@@ -6945,7 +7042,17 @@ COMMANDS:
     class (endpoint_http_401_approve_anomaly) rather than a dead token; a
     probe that fails before an HTTP response is classified as
     token_probe_unverified (fail closed, no approval claimed).
+    Guarded approval (#177): with --expect-sha (alias --sha) the full
+    reviewed SHA is sent as GitLab's native `sha` approval precondition, so
+    GitLab records the approval only while the MR head equals that SHA and
+    answers 409 otherwise (approval_sha_conflict: fail closed, no retry or
+    unguarded fallback). A guarded call first binds the acting credential to
+    the declared reviewer via a read-only GET /user probe and refuses an
+    unverifiable probe (identity_probe_*) or a different authenticated user
+    (identity_mismatch) before any approval request. Invocations without
+    --expect-sha keep the exact unguarded legacy behavior.
     Example: oelite-gitlab.sh mr-approve uranus/origin-auth 15 grace
+    Example: oelite-gitlab.sh mr-approve uranus/origin-auth 15 grace --expect-sha <reviewed-sha>
 
   mr-unapprove <project-path> <mr-iid> <agent>
     Revoke the specified agent's own approval on a merge request.
