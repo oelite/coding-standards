@@ -263,6 +263,15 @@ class ScannerTests(unittest.TestCase):
         self.assertNotIn("allow_failure", block)
         # MR-introduced files are the artifact surface the scan runs on.
         self.assertIn("--diff-filter=d", block)
+        # The only fixture exclusion is the scanner's own source and the
+        # offline suites that intentionally embed synthetic canary/pattern
+        # values (wrapper harness included). The exclusion must stay exact —
+        # no wildcard that could silently exempt broader content.
+        self.assertIn(
+            "scripts/scan-session-secrets.py|scripts/tests/test_scan_session_secrets.py|scripts/tests/run-wrapper-tests.sh) continue",
+            block,
+        )
+        self.assertNotIn("scripts/*", block)
         # The scanner is invoked fail-closed on missing inputs elsewhere; the
         # job-level guards were replaced by the job supplying real directories.
 

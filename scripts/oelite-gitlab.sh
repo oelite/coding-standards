@@ -4825,7 +4825,12 @@ SUPERSEDED_TOKEN = re.compile(r"^\[superseded\][ \t]*[.!]?[ \t]*$", re.I)
 
 def refuse(*parts):
     print("REFUSE", *parts)
-    sys.exit(1)
+    # Classifier convention (mr_merge_gate): exits 0 and prints `REFUSE ...`;
+    # the caller parses the verdict text. Never exit non-zero here: the merge
+    # path assigns this output under `set -euo pipefail`, where a non-zero
+    # status could abort the command before the caller renders the fail-closed
+    # diagnostic (test-verdict-gate.sh documents this contract).
+    sys.exit(0)
 
 
 def note_lines(body):

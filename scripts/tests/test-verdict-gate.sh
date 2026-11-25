@@ -560,6 +560,37 @@ else
   fail "B2 unflagged clear slate got rc=$RC out=$OUT"
 fi
 
+# B2b (Marcus !211 125836 regression): a withholding verdict scoped to the
+# EXACT reviewed head must block a merge whose invocation OMITS --verdict-gate.
+# The evaluation must have actually run (exact transport sequence ends at the
+# notes GET) and the merge PUT must NEVER be sent.
+notes_fixture=$(fixture "$(note 93 2026-11-24T10:00:00Z marcus.phanes "## HOLD at $REVIEWED_SHA")")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+merge_calls="$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$MERGE_CALL_LOG")"
+if [[ $RC -ne 0 && "$OUT" == *'active HOLD verdict from marcus (note 93)'* && "$OUT" == *'No merge sent.'* ]] &&
+   [[ "$merge_calls" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999 GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approvals GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=1&sort=asc&order_by=created_at" ]] &&
+   [[ "$merge_calls" != *'PUT:'* ]]; then
+  pass "B2b unflagged exact-head HOLD: evaluation ran, no merge PUT reachable"
+else
+  fail "B2b got rc=$RC calls=$merge_calls out=$OUT"
+fi
+
+# B2c: the SAME omission is NOT a blanket refusal — a withholding verdict
+# scoped to a DIFFERENT head does not bind the reviewed head, so the unflagged
+# invocation evaluates the notes and proceeds to the merge PUT. This proves the
+# block is bound to the exact head, not merely to flag omission.
+notes_fixture=$(fixture "$(note 94 2026-11-24T10:00:00Z marcus.phanes "## HOLD at $OLD_SHA")")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
+   grep -q 'notes?per_page=100&page=1' "$MERGE_CALL_LOG" &&
+   grep -q 'PUT:/projects/oelite%2Ftest%2Fproject/merge_requests/999/merge' "$MERGE_CALL_LOG"; then
+  pass "B2c unflagged older-head HOLD does not bind: evaluation ran, merge proceeds"
+else
+  fail "B2c got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
 # B3: HOLD then explicit authorization (emma) proceeds through the full command.
 notes_fixture=$(fixture \
   "$(note 11 2026-11-24T10:00:00Z maya.phanes '## HOLD')" \

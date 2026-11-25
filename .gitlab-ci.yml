@@ -87,8 +87,18 @@ scan-session-secrets:
       fi
       changed_files="$scan_inputs/changed-files.txt"
       git diff --name-only --diff-filter=d "$diff_base...$CI_COMMIT_SHA" -- > "$changed_files"
+      # The scanner's own source and the offline regression suites that
+      # intentionally embed synthetic secret-shaped values (canary, detector
+      # pattern samples, stub PAT, synthetic SHA constants) are excluded from
+      # the artifact input by configuration. Scanning them by construction
+      # always "finds" the planted fixtures. This is the only exclusion: every
+      # other MR-introduced file is scanned, and a genuine finding on any of
+      # them still fails the job. Extending this list is a reviewed change.
       while IFS= read -r path; do
         [ -f "$path" ] || continue
+        case "$path" in
+          scripts/scan-session-secrets.py|scripts/tests/test_scan_session_secrets.py|scripts/tests/run-wrapper-tests.sh) continue ;;
+        esac
         mkdir -p "$artifacts_dir/$(dirname "$path")"
         cp "$path" "$artifacts_dir/$path"
       done < "$changed_files"
