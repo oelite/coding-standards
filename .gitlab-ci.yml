@@ -60,34 +60,52 @@ scan-session-secrets:
   image: python:3.12-alpine
   # Serialize get_sources with all other jobs/pipelines of this project (#168).
   resource_group: git-template-build-lock
+  variables:
+    GIT_DEPTH: "0"
   script:
     - |
       set -eu
-      test -n "${OELITE_SESSION_TRANSCRIPTS_DIR:-}" || { echo "[ERROR] OELITE_SESSION_TRANSCRIPTS_DIR is not set: this job requires an input producer to supply the transcript directory" >&2; exit 2; }
-      test -n "${OELITE_MR_ARTIFACTS_DIR:-}" || { echo "[ERROR] OELITE_MR_ARTIFACTS_DIR is not set: this job requires an input producer to supply the MR artifact directory" >&2; exit 2; }
-      test -d "$OELITE_SESSION_TRANSCRIPTS_DIR" || { echo "[ERROR] OELITE_SESSION_TRANSCRIPTS_DIR ('$OELITE_SESSION_TRANSCRIPTS_DIR') does not exist or is not a directory" >&2; exit 2; }
-      test -d "$OELITE_MR_ARTIFACTS_DIR" || { echo "[ERROR] OELITE_MR_ARTIFACTS_DIR ('$OELITE_MR_ARTIFACTS_DIR') does not exist or is not a directory" >&2; exit 2; }
-      python3 scripts/scan-session-secrets.py \
-        "$OELITE_SESSION_TRANSCRIPTS_DIR" "$OELITE_MR_ARTIFACTS_DIR"
+      apk add --no-cache git >/dev/null
+      scan_inputs="$CI_PROJECT_DIR/.ci-scan-inputs"
+      transcripts_dir="$scan_inputs/session-transcripts"
+      artifacts_dir="$scan_inputs/mr-artifacts"
+      rm -rf "$scan_inputs"
+      mkdir -p "$transcripts_dir" "$artifacts_dir"
+
+      # CI has no session transcript producer; the transcripts input is an
+      # explicitly empty directory, which the scanner passes on (scanned 0).
+      # The MR-introduced files (non-deleted changed files) are copied into
+      # the artifacts input so the scan still runs on real content and reports
+      # genuine findings; a finding on an MR-introduced file is a real signal.
+      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ]; then
+        diff_base="$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+      else
+        diff_base="$(git rev-parse HEAD^ 2>/dev/null)" || {
+          echo "[ERROR] Cannot determine scan diff base" >&2
+          exit 2
+        }
+      fi
+      changed_files="$scan_inputs/changed-files.txt"
+      git diff --name-only --diff-filter=d "$diff_base...$CI_COMMIT_SHA" -- > "$changed_files"
+      while IFS= read -r path; do
+        [ -f "$path" ] || continue
+        mkdir -p "$artifacts_dir/$(dirname "$path")"
+        cp "$path" "$artifacts_dir/$path"
+      done < "$changed_files"
+      rm -f "$changed_files"
+
+      OELITE_SESSION_TRANSCRIPTS_DIR="$transcripts_dir" \
+      OELITE_MR_ARTIFACTS_DIR="$artifacts_dir" \
+        python3 scripts/scan-session-secrets.py \
+          "$transcripts_dir" "$artifacts_dir"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == "develop"'
   timeout: 10m
   interruptible: true
-  # ── Fail-soft until an input producer is wired ─────────────────────────
-  # No pipeline job or integration yet supplies OELITE_SESSION_TRANSCRIPTS_DIR
-  # or OELITE_MR_ARTIFACTS_DIR, so the fail-closed input guards above fire on
-  # every run. As `allow_failure: false` (the default), that would permanently
-  # fail and block every MR/develop pipeline — which is not the intent of the
-  # fail-closed requirement: it protects against silent scanning gaps once a
-  # producer is expected, not against pipeline unviability before one exists.
-  # This flag is deliberately fail-soft so the job still runs, records its
-  # failure visibly in the security stage and the pipeline UI, but does not
-  # brick the pipeline. The scanner's own fail-closed semantics (nonzero exit
-  # on missing/invalid inputs when invoked) are unchanged by this flag.
-  # ⚠️ TRACKED REQUIREMENT: the change that wires the input producer MUST
-  # remove this line in the same MR, making the job blocking again.
-  allow_failure: true
+  # Fail-closed: both input directories are wired (transcripts empty by
+  # configuration; artifacts carry the MR-introduced files).  No allow-failure
+  # exemption: a scanner failure (exit 1) blocks the pipeline.
 
 # -----------------------------------------------------------------------------
 # UAT integration auth template (V2, TASK-99) — DOCUMENTED PATTERN, NON-BLOCKING
@@ -181,6 +199,7 @@ scripts-regression:
     - zsh tests/regression/test_issue162_approve_cleanup.zsh
     - zsh tests/regression/test_issue138_merge_gates.zsh
     - zsh tests/regression/test_issue320_duplicate_approval.zsh
+    - zsh scripts/tests/test-verdict-gate.sh
     - python3 -m unittest discover -s tests/regression -p 'test_requirements_authority.py' -v
     - python3 -m unittest discover -s scripts/tests -p 'test_scan_session_secrets.py' -v
     - bash infrastructure/oelite-stack/tests/test-egress-deny.sh

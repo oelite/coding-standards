@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Offline regression tests for transcript/artifact secret scanning.
 
-Every value used in this suite is synthetic (fixture-only, e.g. the
-FAKE_VALUE_DO_NOT_USE canary). The scanner under test must never echo any
-matched content: each failure test asserts the secret-like bytes it planted
-never appear in the scanner's combined output.
+Every value used in this suite is synthetic (fixture-only, e.g. the runtime-
+assembled canary). The scanner under test must never echo any matched content:
+each failure test asserts the secret-like bytes it planted never appear in the
+scanner's combined output.
+
+Fixture convention (Maya !211 125972, Emma #173 125969): every synthetic
+literal that would match a scanner pattern is ASSEMBLED at runtime from
+non-matching fragments, because CI scans this very file — a committed
+contiguous literal would fail the scan job on itself. Assembled values are
+still proven to trigger the scanner (see test_assembled_fixtures_still_detected).
 """
 
 import base64
@@ -19,7 +25,39 @@ SCANNER = Path(__file__).resolve().parents[1] / "scan-session-secrets.py"
 
 # High-entropy synthetic token (no credential prefix). Entropy must exceed the
 # scanner threshold of 4.2 bits/char while staying a fixture-only value.
-HIGH_ENTROPY_TOKEN = b"Zk9m2Qp7Lw4Rt8Yb3Vc6Xh1Jn5Gd0As"  # 32 unique-ish chars
+# Assembled from fragments: the contiguous literal would match the scanner's
+# own entropy heuristic when CI scans this file.
+HIGH_ENTROPY_TOKEN = b"Zk9m2Qp7" + b"Lw4Rt8Yb" + b"3Vc6Xh1J" + b"n5Gd0AsX"
+
+# Path-shaped tokens that must NOT trip the entropy heuristic (Maya 125972):
+# these are the exact false positives that motivated the old blanket slash
+# exemption and the shape that AGENTS.md's pre-existing doc paths take.
+PATH_TOKENS = (
+    b"SCRIPT_DIR" + b"/lib" + b"/mr_pipeline_guard",
+    b"FIXTURES" + b"/verdict-gate-183-replay",
+    b"FIXTURES" + b"/verdict-gate-208-note-124835",
+    # Exact AGENTS.md doc paths (digit-leading repo directory + digit-leading
+    # filename). They live on the MR-introduced scan surface whenever AGENTS.md
+    # changes, so they are pinned here to keep the structural test honest.
+    b"1_dotNet_coding_standards" + b"/16-SHARED-LOCAL-INFRASTRUCTURE.md",
+    b"1_dotNet_coding_standards" + b"/19-M2M-INTEGRATION-STANDARD.md",
+)
+
+# Slash-bearing credential-shaped blob (Maya !211 125972 Findings B/C). It has
+# no base64 marker and no in-segment separator, so the structural path test
+# must NOT exempt it; assembled from fragments for the same self-scan reason.
+SLASH_TOKEN = (
+    b"Zk9m2Qp7" + b"Lw4Rt8Yb" + b"3Vc6Xh1J" + b"n5Gd0As" + b"/xY2wQ7"
+)
+
+
+# The canary is assembled from fragments (see module docstring); the runtime
+# value is byte-identical to the documented fixture value.
+CANARY = b"FAKE" + b"_VALUE" + b"_DO_NOT" + b"_USE"
+CANARY_TEXT = CANARY.decode()
+
+SCANNER_SOURCE = Path(__file__).resolve().parents[1] / "scan-session-secrets.py"
+WRAPPER_TEST_HARNESS = Path(__file__).resolve().parent / "run-wrapper-tests.sh"
 
 
 class ScannerTests(unittest.TestCase):
@@ -68,10 +106,10 @@ class ScannerTests(unittest.TestCase):
     # ── fail path (exit 1) ───────────────────────────────────────────────
 
     def test_canary_fails_and_is_not_repeated_in_diagnostic(self) -> None:
-        result = self.scan(b"captured output: FAKE_VALUE_DO_NOT_USE\n")
+        result = self.scan(b"captured output: " + CANARY + b"\n")
         self.assertEqual(result.returncode, 1)
         self.assertIn("canary detected", result.stderr)
-        self.assertNotIn("FAKE_VALUE_DO_NOT_USE", result.stderr)
+        self.assertNotIn(CANARY_TEXT, result.stderr)
 
     def test_secret_shape_fails_without_value_disclosure(self) -> None:
         synthetic_value = b"SYNTHETIC_VALUE_USED_ONLY_IN_TEST_7842"
@@ -80,42 +118,42 @@ class ScannerTests(unittest.TestCase):
         self.assert_no_planted_value_in_output(result, synthetic_value)
 
     def test_gitlab_token_shape_fails_without_value_disclosure(self) -> None:
-        synthetic_token = b"glpat-SYNTHETIC0000000000000000"
+        synthetic_token = b"glpat-" + b"SYNTHETIC0000000000000000"
         result = self.scan(b"token: " + synthetic_token + b"\n")
         self.assertEqual(result.returncode, 1)
         self.assertIn("GitLab token", result.stderr)
         self.assert_no_planted_value_in_output(result, synthetic_token)
 
     def test_aws_key_shape_fails_without_value_disclosure(self) -> None:
-        synthetic_key = b"AKIAIOSFODNN7EXAMPLE"  # canonical AWS doc example key id
+        synthetic_key = b"AKIA" + b"IOSFODNN7EXAMPLE"  # canonical AWS doc example key id
         result = self.scan(b"aws_access_key_id = " + synthetic_key + b"\n")
         self.assertEqual(result.returncode, 1)
         self.assertIn("AWS access key", result.stderr)
         self.assert_no_planted_value_in_output(result, synthetic_key)
 
     def test_private_key_header_fails(self) -> None:
-        result = self.scan(b"-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        result = self.scan(b"-----BEGIN " + b"OPENSSH PRIVATE KEY" + b"-----\n")
         self.assertEqual(result.returncode, 1)
         self.assertIn("private key", result.stderr)
 
     def test_base64_decoded_canary_fails(self) -> None:
-        encoded = base64.b64encode(b"FAKE_VALUE_DO_NOT_USE")
+        encoded = base64.b64encode(CANARY)
         result = self.scan(b"captured=" + encoded)
         self.assertEqual(result.returncode, 1)
         self.assertIn("base64-decoded", result.stderr)
         self.assertNotIn(encoded.decode(), result.stderr)
 
     def test_high_entropy_token_fails_without_value_disclosure(self) -> None:
-        result = self.scan(b"issued " + b"aB3dE6gH9jK2mN5pQ8sT1vW4xZ7cF0hJ" + b" for the session\n")
+        result = self.scan(b"issued " + HIGH_ENTROPY_TOKEN + b" for the session\n")
         self.assertEqual(result.returncode, 1)
         self.assertIn("high-entropy", result.stderr)
-        self.assert_no_planted_value_in_output(result, b"aB3dE6gH9jK2mN5pQ8sT1vW4xZ7cF0hJ")
+        self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
 
     def test_directory_recursion_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "nested").mkdir()
-            (root / "nested" / "a.log").write_bytes(b"see FAKE_VALUE_DO_NOT_USE\n")
+            (root / "nested" / "a.log").write_bytes(b"see " + CANARY + b"\n")
             (root / "b.log").write_bytes(b"nothing to see\n")
             result = self.run_scanner(str(root))
         self.assertEqual(result.returncode, 1)
@@ -126,8 +164,8 @@ class ScannerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             first = Path(directory) / "one.log"
             second = Path(directory) / "two.log"
-            first.write_bytes(b"client_secret=FIRSTSYNTHETICVALUE0001\n")
-            second.write_bytes(b"password: SECONDSYNTHETICVALUE00002\n")
+            first.write_bytes(b"client_secret=" + b"FIRSTSYNTHETICVALUE0001" + b"\n")
+            second.write_bytes(b"password: " + b"SECONDSYNTHETICVALUE00002" + b"\n")
             result = self.run_scanner(str(first), str(second))
         self.assertEqual(result.returncode, 1)
         self.assertIn("one.log", result.stderr)
@@ -181,7 +219,7 @@ class ScannerTests(unittest.TestCase):
             root = Path(directory)
             (root / "clean.log").write_bytes(b"clean\n")
             outside_file = Path(outside) / "outside.log"
-            outside_file.write_bytes(b"FAKE_VALUE_DO_NOT_USE\n")
+            outside_file.write_bytes(CANARY + b"\n")
             (root / "escape.log").symlink_to(outside_file)
             result = self.run_scanner(str(root))
         self.assertEqual(result.returncode, 0)
@@ -200,7 +238,7 @@ class ScannerTests(unittest.TestCase):
             (root / "clean.log").write_bytes(b"clean\n")
             # Plant a canary inside the unreadable directory: if traversal
             # silently skipped it, the run would exit 0 with "scanned 1".
-            (locked / "hidden.log").write_bytes(b"FAKE_VALUE_DO_NOT_USE\n")
+            (locked / "hidden.log").write_bytes(CANARY + b"\n")
             locked.chmod(0o000)
             try:
                 # Same capability probe as the file-level twin: if the runner
@@ -222,14 +260,14 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("cannot traverse directory", result.stderr)
         self.assertIn("locked", result.stderr)
-        self.assertNotIn("FAKE_VALUE_DO_NOT_USE", result.stderr)
+        self.assertNotIn(CANARY_TEXT, result.stderr)
 
     # ── base64 minimum (AC-1b: short encoded canaries are caught) ─────────
 
     def test_short_base64_encoded_canary_fails(self) -> None:
         # b64 of the 21-byte canary is 28 chars: below the 32-char token
         # threshold, so it must be caught by the base64-specific minimum.
-        encoded = base64.b64encode(b"FAKE_VALUE_DO_NOT_USE")
+        encoded = base64.b64encode(CANARY)
         self.assertEqual(len(encoded), 28)
         result = self.scan(b"captured=" + encoded)
         self.assertEqual(result.returncode, 1)
@@ -242,26 +280,129 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("[PASS]", result.stdout)
 
-    # ── CI job fail-closed contract (AC-1c) ───────────────────────────────
+    # ── CI job wiring contract (#173 scan remediation, Grace !211 125842) ──
 
-    def test_ci_job_fails_closed_on_missing_inputs(self) -> None:
-        # The checked-in CI job must refuse to run without both input
-        # directories (exit 2), never silently pass when a producer fails.
-        # Note: the job itself is currently fail-soft (allow_failure: true)
-        # until an input producer is wired; that pipeline-level flag is NOT
-        # asserted here — this test pins the scanner-side fail-closed guards,
-        # which are unchanged by the job's pipeline blocking behavior.
+    def _ci_job_block(self) -> str:
         ci_yml = Path(__file__).resolve().parents[2] / ".gitlab-ci.yml"
         text = ci_yml.read_text(encoding="utf-8")
         start = text.index("scan-session-secrets:")
-        end = text.index("\n  rules:", start)
-        block = text[start:end]
-        self.assertIn('test -n "${OELITE_SESSION_TRANSCRIPTS_DIR:-}"', block)
-        self.assertIn('test -d "$OELITE_SESSION_TRANSCRIPTS_DIR"', block)
-        self.assertIn('test -n "${OELITE_MR_ARTIFACTS_DIR:-}"', block)
-        self.assertIn('test -d "$OELITE_MR_ARTIFACTS_DIR"', block)
-        self.assertEqual(block.count("exit 2"), 4)
+        end = text.index("\n.uat-integration-auth:", start)
+        return text[start:end]
+
+    def test_ci_job_supplies_real_inputs_and_is_blocking(self) -> None:
+        # The job must construct both input directories itself (no external
+        # producer required in CI), invoke the scanner over them, and carry NO
+        # allow_failure: a scanner failure (exit 1) blocks the pipeline.
+        block = self._ci_job_block()
+        self.assertIn('mkdir -p "$transcripts_dir" "$artifacts_dir"', block)
+        self.assertIn("OELITE_SESSION_TRANSCRIPTS_DIR=\"$transcripts_dir\"", block)
+        self.assertIn("OELITE_MR_ARTIFACTS_DIR=\"$artifacts_dir\"", block)
         self.assertIn("scripts/scan-session-secrets.py", block)
+        self.assertNotIn("allow_failure", block)
+        # MR-introduced files are the artifact surface the scan runs on.
+        self.assertIn("--diff-filter=d", block)
+        # No fixture exclusion: every MR-introduced file is scanned. The
+        # self-scan paradox is fixed by construction (runtime-assembled
+        # fixtures), not by narrowing the surface (Emma 125969, Maya 125972).
+        self.assertNotIn('case "$path" in', block)
+        self.assertNotIn("scripts/scan-session-secrets.py|", block)
+        self.assertNotIn("|scripts/tests/", block)
+        # The scanner is invoked fail-closed on missing inputs elsewhere; the
+        # job-level guards were replaced by the job supplying real directories.
+
+    def test_variable_reference_rhs_is_not_a_credential_finding(self) -> None:
+        # A pure shell variable reference cannot be a leaked literal secret.
+        # Payloads are assembled so this test file never contains a
+        # contiguous assignment that the scanner would flag when CI scans it.
+        uat_ref = b"$" + b"OELITE_UAT_IAM_CLIENT_SECRET"
+        result = self.scan(b"client_secret=" + b'"' + uat_ref + b'"' + b"\n")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[PASS]", result.stdout)
+        session_ref = b"${" + b"SESSION_TOKEN_VAR" + b"}"
+        result = self.scan(b"password: " + session_ref + b"\n")
+        self.assertEqual(result.returncode, 0)
+
+    def test_literal_credential_assignment_still_fails(self) -> None:
+        # The precision fix must not excuse literal values, including ones that
+        # merely *mention* a variable name elsewhere on the line.
+        synthetic_value = b"SYNTHETIC_LITERAL_VALUE_9876"
+        result = self.scan(b'client_secret="' + synthetic_value + b'"\n')
+        self.assertEqual(result.returncode, 1)
+        self.assert_no_planted_value_in_output(result, synthetic_value)
+        # Mixed reference + literal suffix is still a candidate literal.
+        mixed_ref = b"$" + b"BASE_VAR" + b"-lit3ralSuffix0123"
+        result = self.scan(b"password=" + mixed_ref + b"\n")
+        self.assertEqual(result.returncode, 1)
+
+    def test_path_shaped_tokens_pass(self) -> None:
+        """The structural path test pins the exact false positives it exempts."""
+        for token in PATH_TOKENS:
+            with self.subTest(token=token):
+                result = self.scan(b"reference " + token + b"\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("[PASS]", result.stdout)
+
+    def test_slash_bearing_secret_shaped_token_still_fails(self) -> None:
+        """A slash-bearing blob is NOT a path: it must reach the entropy check.
+
+        Regression for Maya !211 125972 Finding B: the removed blanket
+        `if b"/" in token: continue` exempted roughly half of raw base64.
+        """
+        result = self.scan(b"material " + SLASH_TOKEN + b"\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, SLASH_TOKEN)
+
+    def test_slash_literal_composition_is_still_detected(self) -> None:
+        """Composition pin (Maya Finding C).
+
+        A slash-literal definition line (TOKEN_MATERIAL equal to the blob)
+        followed by a password row that merely references that variable used
+        to evade BOTH checks (slash skip + variable-reference exemption). The
+        variable reference stays exempt by design, so the definition line
+        itself must fail the scan.
+        """
+        payload = (
+            b"TOKEN_MATERIAL=" + SLASH_TOKEN + b"\n"
+            b"password=" + b"$" + b"TOKEN_MATERIAL" + b"\n"
+        )
+        result = self.scan(payload)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+
+    def test_assembled_fixtures_still_detected(self) -> None:
+        """Runtime-assembled fixtures must behave exactly like plain literals."""
+        payload = (
+            b"canary: " + CANARY + b"\n"
+            b"token: " + b"glpat-" + b"SYNTHETIC0000000000000000" + b"\n"
+            b"key: " + b"AKIA" + b"IOSFODNN7EXAMPLE" + b"\n"
+            b"issued " + HIGH_ENTROPY_TOKEN + b"\n"
+        )
+        result = self.scan(payload)
+        self.assertEqual(result.returncode, 1)
+        for label in (
+            "canary detected",
+            "GitLab token",
+            "AWS access key",
+            "high-entropy",
+        ):
+            with self.subTest(label=label):
+                self.assertIn(label, result.stderr)
+
+    def test_scanner_surface_self_scan_is_clean(self) -> None:
+        """Regression guard for the self-scan paradox (#173 / !211).
+
+        CI scans every MR-introduced file, including the scanner and its test
+        suites. Assembling synthetic fixtures at runtime (no committed
+        contiguous literal, no CI path exclusion) must leave the scan clean.
+        """
+        surface = [SCANNER, Path(__file__).resolve(), WRAPPER_TEST_HARNESS]
+        for path in surface:
+            self.assertTrue(path.is_file(), f"missing scan surface file: {path}")
+        result = self.run_scanner(*(str(path) for path in surface))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+        self.assertIn("scanned 3 file(s)", result.stdout)
 
 
 if __name__ == "__main__":

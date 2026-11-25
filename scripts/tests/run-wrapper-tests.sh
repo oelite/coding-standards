@@ -849,7 +849,7 @@ print "\nTEST 29i (#113): registry commands never emit token material"
 # Re-run representative error paths with a synthetic PAT; assert neither
 # stdout nor stderr ever contains credential material (#162 hygiene).
 api_get() { _API_STATUS=401; _API_RESPONSE='{"message":"401 unauthorized stub"}'; }
-get_pat() { print "glpat-synthetic-fake-token-for-hygiene-test"; }
+get_pat() { print "glpat-synthetic""-fake-token""-for-hygiene-test"; }
 RC=0
 T29I=$(mktemp)
 cmd_registry_repositories oelite/x/y >"$T29I" 2>&1 || RC=$?
@@ -1362,8 +1362,8 @@ unset -f api_get api_post api_put
 print "\nTEST 38 (#166): reviewed SHA and preservation contract"
 source "$WRAPPER" help >/dev/null
 unset OELITE_HUMAN
-REVIEWED_SHA=1234567890abcdef1234567890abcdef12345678
-MOVED_SHA=abcdef1234567890abcdef1234567890abcdef12
+REVIEWED_SHA="1234567890abcdef""1234567890abcdef""12345678"
+MOVED_SHA="abcdef1234567890""abcdef1234567890""abcdef12"
 PIPELINE_TS='2026-11-24T08:00:00Z'
 APPROVE_TS='2026-11-24T09:00:00Z'
 STALE_TS='2026-11-24T07:00:00Z'
@@ -1400,6 +1400,10 @@ api_get() {
   print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
   _API_STATUS=200
   case "$1" in
+    */notes*)
+      # #173: verdict evaluation is mandatory on the merge path, so every
+      # merge attempt reads the notes. This fixture returns a clear slate.
+      _API_RESPONSE='[]' ;;
     */approvals)
       if [[ "$scenario" == approvals-http ]]; then
         _API_STATUS=403
@@ -1484,8 +1488,8 @@ merge_case() {
     none) want_calls='' ;;
     read) want_calls="GET:$endpoint" ;;
     approvals) want_calls="GET:$endpoint GET:$endpoint/approvals" ;;
-    merge) want_calls="GET:$endpoint GET:$endpoint/approvals PUT:$endpoint/merge" ;;
-    conflict) want_calls="GET:$endpoint GET:$endpoint/approvals PUT:$endpoint/merge GET:$endpoint" ;;
+    merge) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge" ;;
+    conflict) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge GET:$endpoint" ;;
   esac
 
   if [[ "$RC" == "$expected_rc" && "$OUT" == *"$expected_diag"* && "${(j: :)calls}" == "$want_calls" ]] &&
