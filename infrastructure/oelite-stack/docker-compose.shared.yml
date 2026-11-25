@@ -475,7 +475,10 @@ services:
     ports:
       - "5672:5672"
       - "15672:15672"
-    mem_limit: 512m
+    # 512m was OOM-killed (exit 137) under multi-project AMQP connection load
+    # (orion-dev connection storms). Raised 2026-11-22 per Obelisk #342.
+    mem_limit: 2g
+    memswap_limit: 2g
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "check_running"]
       interval: 15s
