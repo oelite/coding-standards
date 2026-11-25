@@ -58,11 +58,64 @@ class PipelineGuardTests(unittest.TestCase):
 
     def test_wrong_or_unknown_pipeline_evidence_fails(self):
         for key, value in (("sha", "b" * 40), ("source", "api"), ("source", None),
-                           ("ref", "refs/merge-requests/1268/merge"), ("status", None), ("id", None)):
+                           ("ref", "refs/merge-requests/1268/merge"),
+                           ("status", None), ("id", None)):
             with self.subTest(key=key, value=value):
                 pipeline = dict(self.pipeline, **{key: value})
                 with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
                     GUARD.validate_pipeline(pipeline, self.sha, 1268)
+
+    def test_project_id_must_be_a_positive_non_bool_int(self):
+        for value in (True, False, 0, -1, None, "102", 102.0):
+            with self.subTest(project_id=value):
+                project = dict(self.project, id=value)
+                with self.assertRaises(ValueError):
+                    GUARD.validate_heads(self.mr, project, 1268, self.refs)
+
+    def test_pipeline_id_must_be_a_positive_non_bool_int(self):
+        for value in (True, False, 0, -42, None, "42", 42.0):
+            with self.subTest(pipeline_id=value):
+                pipeline = dict(self.pipeline, id=value)
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                    GUARD.validate_pipeline(pipeline, self.sha, 1268)
+
+    def test_pipeline_status_must_be_a_known_case_sensitive_value(self):
+        for value in ("success", "running", "created", "waiting_for_resource", "preparing",
+                      "pending", "failed", "canceled", "skipped"):
+            with self.subTest(status=value):
+                pipeline = dict(self.pipeline, status=value)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    GUARD.validate_pipeline(pipeline, self.sha, 1268)
+        for value in ("bogus", "Success", "SUCCESS", "merged", "", None, 42, ["success"]):
+            with self.subTest(invalid_status=value):
+                pipeline = dict(self.pipeline, status=value)
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                    GUARD.validate_pipeline(pipeline, self.sha, 1268)
+
+    def test_trusted_web_url_is_printed(self):
+        web_url = "https://code.phanes.ltd/oelite/coding-standards/-/pipelines/4242"
+        pipeline = dict(self.pipeline, web_url=web_url)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            GUARD.validate_pipeline(pipeline, self.sha, 1268)
+        self.assertIn(web_url, out.getvalue())
+        self.assertNotIn("[redacted]", out.getvalue())
+
+    def test_untrusted_web_url_is_redacted(self):
+        for value in ("http://code.phanes.ltd/oelite/coding-standards/-/pipelines/4242",
+                      "https://evil.example.test/oelite/coding-standards/-/pipelines/4242",
+                      "https://code.phanes.ltd.evil.test/oelite/coding-standards",
+                      "https://code.phanes.ltd/\n[OK] spoofed evidence line",
+                      "https://code.phanes.ltd/ trailing-space",
+                      None, 4242, ["https://code.phanes.ltd/"]):
+            with self.subTest(web_url=value):
+                pipeline = dict(self.pipeline, web_url=value)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    GUARD.validate_pipeline(pipeline, self.sha, 1268)
+                self.assertIn("[redacted]", out.getvalue())
+                if isinstance(value, str):
+                    self.assertNotIn(value, out.getvalue())
 
 
 if __name__ == "__main__":
