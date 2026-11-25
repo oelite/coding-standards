@@ -184,7 +184,7 @@ A handoff that omits dispatch evidence or a checkpoint for unfinished work is in
 ### Identity / Auth Change Triggers (origin-auth / Kortex)
 1. **Emma analyses product change + impact-analysis gate** → **Isabella updates security documentation and API docs** (if reqs changed) BEFORE development → Marcus reviews architecture & tenancy impact.
 2. Daniel implements against established TokenService/crypto patterns.
-3. **Maya MUST review** (mandatory trigger) — JWT/keys/Argon2id/encryption/authorization/secrets.
+3. **Maya MUST review** (mandatory trigger) — JWT, keys, Argon2id, encryption, authorization, secrets.
 4. Olivia validates token issuance/validation/revocation and tenant-scoping via unit/integration tests AND E2E for UI components.
 5. Grace reviews quality; Ethan validates deployment & scan.
 6. **Isabella post-development documentation revisit** — confirms auth flows meet security and business requirements, updates docs to merged behavior, confirms accuracy before Emma closes issue.
@@ -332,6 +332,30 @@ scripts/oelite-gitlab.sh worktree-create daniel feature/US-001-auth
 | `mr-auto-approve <project>` | Auto-approve eligible MRs under Emma's identity via the `emma` PAT |
 | `sync <agent>` | Rebase worktree on latest `origin/develop` |
 | `status` | Show worktree status |
+
+### ✍️ Writing Verdicts the Merge Gate Classifies (#173/#174)
+
+Your MR note is a **consent record**: the mandatory verdict gate (see `GIT-WORKFLOW-STANDARDS.md` §1.9) classifies the latest verdict statement per reviewing agent (grace, maya, olivia, marcus, emma) from the MR's non-system notes and refuses the merge while it withholds consent at the reviewed SHA. Write your review verdict in one of the exact shapes below so the gate can classify it mechanically — refusals on unknown evidence are fail-closed by design.
+
+**Exact shapes the gate accepts:**
+
+| Intent | Write exactly |
+|--------|--------------|
+| Withhold | `## HOLD: <reason>` · `HOLD: <reason>` · `Verdict: HOLD` · `BLOCKED: <reason>` · `CHANGES REQUESTED: <reason>` · a `### Verdict` heading followed by the statement line (reason text after a withholding token is fine) · a prose line containing "approval withheld" / "no approval" / "not approved" / "without approval" (on a line not itself beginning with a verdict token) |
+| Conditional withhold | `## CONDITIONAL: <condition A>; <condition B>` — the trailing text IS the condition list; it stays blocking until an authorization discharges every named condition with evidence |
+| Clear | `## PASS` · `Verdict: APPROVED` · `Verdict: APPROVE` · `Verdict: CLEARED` · `Verdict: RELEASED` — bare and unconditional ONLY: any qualifier, colon text, trailing sentence, or even a bare period (`PASS.`) withholds/refuses as `verdict_ambiguous` |
+| Scope to a head | End the verdict line with ` at <full 40-hex SHA>` or ` at exact head <full 40-hex SHA>`. No scope clause binds EVERY head until superseded or cleared; an abbreviated SHA (`at d8c9f2e`) refuses as `verdict_scope_ambiguous` |
+| Retire your own verdict | Post a fresh verdict (latest wins) — or restate the verdict token and add the marker in the SAME note: `## HOLD: <reason>` + `Superseded: HOLD retired, <reason>` (the `Superseded:` reason must name the retired token, with no negation/retention wording) or a whole-line `[superseded]`. A marker in a standalone note never takes effect — the prior verdict keeps binding. `Durable: yes` / `[durable]` makes a verdict non-withdrawable (a later verdict from you still wins) |
+| Authorize (self-lift or Emma only) | `AUTHORIZATION: clears <reviewer> <VERDICT> note <verdict-note-id> at <40-hex SHA> because <evidence>`; for a CONDITIONAL add `; discharge <condition> => <evidence>` per condition — author must be the withholding reviewer or emma, must postdate the verdict, and must name reviewer + token + note id + SHA exactly |
+
+**What refuses (never write these):**
+
+- A qualified clear: `PASS pending checks`, `Verdict: PASS: pending checks`, `PASS because CI is green` — the bare token is the decision; reasons belong in surrounding prose, not on the verdict line.
+- Two distinct verdict tokens in one note (one verdict per note).
+- A prose line that BEGINS with a bare verdict token — bare, quoted, or code-spanned (`PASS criteria all met.`, `` `PASS` — scan clean. ``). Never open a line with a token; mention tokens mid-sentence inside inline code spans instead. Fenced code blocks are documentation, never evidence.
+- An abbreviated or conflicting SHA scope, or a verdict from an author outside the roster (verdicts by non-roster accounts fail closed as unknown evidence).
+
+**How to clear after changes:** post a NEW note — latest verdict per reviewer wins (`created_at` order, note-id tie-break). A new push voids prior exact-head verdicts (they bind only the SHA in their scope clause); record a fresh verdict at the new head. If a refusal names your note, fix the shape and re-post; never work around the gate. Withholding verdicts MUST be recorded on the MR itself — a HOLD on a linked issue is not yet visible to the gate (known limitation, §1.9.7).
 
 ### Agent Session Protocol (MR-Centric Model)
 
