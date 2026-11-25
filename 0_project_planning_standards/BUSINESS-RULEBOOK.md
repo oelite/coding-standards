@@ -297,7 +297,7 @@ Full normative text: `0_project_planning_standards/rules/BR-DEV-001-local-peer-i
 
 | ID | Workflow | Steps (summary) |
 |----|----------|-----------------|
-| WF-DEV-001 | **Onboard a repo to peer integration** | Add `integrationProfile` block to `appsettings.init.json` (default `local-peers`) → configure per-peer profile if needed → run `peers-health` → record registry MR if the repo is itself a peer. |
+| WF-DEV-001 | **Onboard a repo to peer integration** | Add `oelite.integration` block to `appsettings.init.json` (default `local-peers`) → configure per-peer profile if needed → run `peers-health` → record registry MR if the repo is itself a peer. |
 | WF-DEV-002 | **Run a UAT peer-integration session** | `peers-health` pre-flight → start app with `uat-peers` (opt-in) → work within BR-DEV-005 write patterns → shut down; any dev-created UAT data is identifiable for purge. |
 | WF-DEV-003 | **Respond to UAT peer outage** | App fails fast (BR-DEV-006) → developer checks `peers-health` and the UAT availability channel → escalation to Ethan (recovery SLO above) → resume after health check passes. |
 

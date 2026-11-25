@@ -25,9 +25,9 @@ The central registry is `infrastructure/oelite-stack/config/peer-registry.yml` �
 Resolution is **most-specific wins**, evaluated top-down; the first hit wins:
 
 1. **Per-peer env var**: `OELITE_PEERS__<PEERNAME>__PROFILE` (e.g. `OELITE_PEERS__ORIGINAUTH__PROFILE=uat-peers`, `OELITE_PEERS__NEXUS__PROFILE=local-peers` — full values only; shorthand forms fail fast per `CONFIGURATION-VALIDATION.md` § 3) — supports hybrid composition (app is a UAT consumer for one peer and a local provider for another).
-2. **Per-app appsettings override**: `integrationProfile.peers.<peerName>.profile`
+2. **Per-app appsettings override**: `oelite.integration.peers.<peerName>.profile`
 3. **Global env var**: `OELITE_PROFILE`
-4. **App default**: `integrationProfile.defaultProfile`
+4. **App default**: `oelite.integration.defaultProfile`
 5. **Platform default**: `local-peers`
 
 Constraints enforced at resolution time:
@@ -166,7 +166,7 @@ Result: Origin Auth resolves to `https://origin-auth.uat.phanes.ltd` from the re
 
 ## Migration / Backward Compatibility
 
-- Existing repos with hardcoded localhost peer URLs keep working: `mock-peers`/`local-peers` resolve to the same endpoints. Adoption is opt-in via the `integrationProfile` block.
+- Existing repos with hardcoded localhost peer URLs keep working: `mock-peers`/`local-peers` resolve to the same endpoints. Adoption is opt-in via the `oelite.integration` block.
 - Adding a repo's peer to the registry = MR to `peer-registry.yml` + `peers-health` registration check. No code change in consuming apps. Register a peer only once it exposes a UAT-facing service other repos consume; consumer-only repos never register (see the UAT-AVAILABILITY-RUNBOOK § 8 onboarding checklist).
 - Deprecation: hardcoded peer URLs in appsettings produce a startup warning during a deprecation window, then become validation errors (same fail-fast path).
 

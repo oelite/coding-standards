@@ -59,9 +59,9 @@ Local development reaches **UAT peer services** ONLY through the explicit `uat-p
 Peer endpoints MUST resolve from the **central versioned registry** (`peer-registry.yml`, reviewed via MR; one review point, one drift source). Profile resolution follows this fixed precedence:
 
 1. Per-peer environment variable: `OELITE_PEERS__<PEERNAME>__PROFILE` (e.g. `OELITE_PEERS__NEXUS__PROFILE=local-peers` while `OELITE_PEERS__ORIGINAUTH__PROFILE=uat-peers`). Shorthand values (`local` / `uat` / `mock`) and the bare key form `OELITE_PEERS__<PEERNAME>` are NOT part of the vocabulary and fail fast at startup (no silent alias mapping).
-2. Per-app appsettings: `integrationProfile.peers.<peerName>.profile`
+2. Per-app appsettings: `oelite.integration.peers.<peerName>.profile`
 3. Global environment variable: `OELITE_PROFILE`
-4. App default: `integrationProfile.defaultProfile`
+4. App default: `oelite.integration.defaultProfile`
 5. Platform default: `local-peers`
 
 The resolver MUST reject (fail fast at startup) any profile value outside the allowed set, and any resolved endpoint that does not match the allow-list patterns (`*.uat.phanes.ltd`, `localhost`). Production endpoints are **not fields in the registry schema** — production deploys read endpoints from CI variables, so there is nothing to guard against by construction.
@@ -130,7 +130,7 @@ Integration-category CI jobs that touch UAT peers use **pipeline-scoped per-proj
 
 | # | Step | Owner | Outcome |
 |---|------|-------|---------|
-| 1 | Add the `integrationProfile` block to the app's `appsettings.init.json` (`defaultProfile: local-peers`) | Developer (per Daniel's pattern) | App declares its peer needs explicitly |
+| 1 | Add the `oelite.integration` block to the app's `appsettings.init.json` (`defaultProfile: local-peers`) | Developer (per Daniel's pattern) | App declares its peer needs explicitly |
 | 2 | Configure per-peer profiles if the repo consumes peers differentially | Developer | Resolution order per BR-DEV-003 |
 | 3 | Run `peers-health` | Developer | All declared peers reachable (or a deliberate mock/local posture confirmed) |
 | 4 | If the repo IS itself a peer service: MR to add it to `peer-registry.yml` | Developer → Ethan review | Registry entry with schema fields; versioned and reviewed |
