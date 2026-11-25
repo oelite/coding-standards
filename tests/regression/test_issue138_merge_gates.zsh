@@ -55,7 +55,12 @@ get_pat() { print -r -- "$PAT_STUB"; }
 # Endpoint-keyed GET responses; PUT/POST share per-method status/body.
 GET_MR_STATUS=200 GET_MR_BODY=''
 GET_APPROVALS_STATUS=200 GET_APPROVALS_BODY=''
-GET_USER_STATUS=200 GET_USER_BODY='' GET_USER_RC=0
+# #172 identity binding: the merge path probes GET /user under the caller's PAT
+# and fails closed without a usable username. Every merge-path case here
+# simulates emma (non-emma callers refuse at the #138 gate before any request),
+# so the default probe response must authenticate as emma.phanes. Gap-3 cases
+# override this stub explicitly for their own /user probes.
+GET_USER_STATUS=200 GET_USER_BODY='{"username":"emma.phanes"}' GET_USER_RC=0
 PUT_STATUS=200 PUT_BODY='' PUT_RC=0
 POST_STATUS=201 POST_BODY='' POST_RC=0
 
@@ -119,7 +124,7 @@ reset_merge_fixture() {
   : > "$CURL_LOG"
   GET_MR_STATUS=200 GET_MR_BODY="$MR_JSON"
   GET_APPROVALS_STATUS=200 GET_APPROVALS_BODY="$APPROVALS_JSON"
-  GET_USER_STATUS=200 GET_USER_BODY='' GET_USER_RC=0
+  GET_USER_STATUS=200 GET_USER_BODY='{"username":"emma.phanes"}' GET_USER_RC=0
   PUT_STATUS=200 PUT_BODY="$MERGED_JSON" PUT_RC=0
   POST_STATUS=201 POST_BODY='' POST_RC=0
 }
