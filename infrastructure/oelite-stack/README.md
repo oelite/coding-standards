@@ -181,7 +181,10 @@ curl -sf -u "$RABBITMQ_DEFAULT_USER:$RABBITMQ_DEFAULT_PASS" \
 The shared `.env` provides `CLICKHOUSE_ADMIN_USER` and `CLICKHOUSE_ADMIN_PASSWORD`.
 Compose passes these to the container as `CLICKHOUSE_USER` and
 `CLICKHOUSE_PASSWORD`. With `CLICKHOUSE_SKIP_USER_SETUP=1`, these variables
-supply client credentials but do not provision the SQL user. Run
+supply client credentials but do not provision the SQL user. On an empty data
+volume they also authenticate the entrypoint's initdb client, which cannot
+succeed until the SQL user is seeded — see the fresh-first-init bootstrap pass
+under § ClickHouse admin user storage migration below. Run
 `./scripts/init-clickhouse-users.sh` during stack initialization to verify the
 configured credentials. Existing stacks with
 conflicting legacy ClickHouse user storage must be repaired through the approved
@@ -306,9 +309,68 @@ Migration procedure for an existing stack (operator window, ~5 minutes):
    copy is verified, then resolve the duplicate through a recreate rather
    than in-place edits.
 
-Fresh first-init under the flag needs no special path: `default` (loopback,
-`access_management=1`) is the bootstrap account — create `oelite` from the
-`.env` value with the step-3 statements, verify, done.
+**Which path applies when** (26.5 entrypoint, verified for #37 Phase 3
+review F1 / MR !206): the initdb phase — which runs only when
+`/var/lib/clickhouse/data` is absent, i.e. an **empty data volume** — executes
+the `/docker-entrypoint-initdb.d` scripts and the `CLICKHOUSE_DB` create
+through `clickhouse-client -u "$CLICKHOUSE_USER" --password
+"$CLICKHOUSE_PASSWORD"`. Compose resolves that to
+`oelite`/`$CLICKHOUSE_ADMIN_PASSWORD`, which does not exist in
+`local_directory` access data on an empty volume: client auth failure → the
+entrypoint aborts (`set -e`) → the container exits before the server starts →
+`./oelite-stack.sh init` fails inside `./scripts/init-clickhouse-users.sh`
+(a `docker exec` into the now-dead container). **Fresh first-init under the
+flag therefore requires a bootstrap pass (below).** An **existing data
+volume** (`/var/lib/clickhouse/data` present → `DATABASE_ALREADY_EXISTS`) is
+unaffected: initdb is skipped entirely, no entrypoint client call is made,
+and every later start just works. (Without the skip flag, a fresh init seeds
+the XML `oelite` user normally and can then be migrated via the procedure
+above.)
+
+Fresh-first-init bootstrap pass for an empty data volume (placeholders only —
+no secret values on a command line; `.env` must already exist, i.e.
+`./scripts/generate-secrets.sh` has run; a crashed `oelite-clickhouse` from a
+failed first `up` does not block this — the one-off shares only the volume):
+
+1. Start a one-off bootstrap container with the client credentials emptied so
+   the initdb client authenticates as the stock `default` bootstrap account
+   (loopback-only via the mounted `98-default-loopback.xml`, empty password,
+   `access_management=1` — the entrypoint falls back to `-u default` when
+   `CLICKHOUSE_USER` is empty). `docker compose run` reuses the service's
+   volume, mounts and `CLICKHOUSE_SKIP_USER_SETUP=1`, does not publish ports,
+   and `--name` keeps it distinct from the real container:
+   ```bash
+   docker compose -f docker-compose.shared.yml run --rm -d \
+     -e CLICKHOUSE_USER= -e CLICKHOUSE_PASSWORD= -e CLICKHOUSE_DB= \
+     --name oelite-clickhouse-bootstrap oelite-clickhouse
+   ```
+2. Seed `oelite` from the `.env` value via the loopback `default` account —
+   the same statements as migration step 3; derive the digest from stdin and
+   type the raw password only at a non-echoing prompt:
+   ```bash
+   read -rs CLICKHOUSE_PW   # paste the .env CLICKHOUSE_ADMIN_PASSWORD; not echoed
+   DIGEST=$(printf '%s' "$CLICKHOUSE_PW" | \
+     docker exec -i oelite-clickhouse-bootstrap sha256sum | cut -d' ' -f1)
+   unset CLICKHOUSE_PW
+   docker exec oelite-clickhouse-bootstrap clickhouse-client --user default \
+     --query "CREATE USER oelite IDENTIFIED WITH sha256_hash BY '$DIGEST'"
+   docker exec oelite-clickhouse-bootstrap clickhouse-client --user default \
+     --multiquery --query "
+     GRANT CURRENT GRANTS ON *.* TO oelite WITH GRANT OPTION;
+     GRANT CREATE USER, ALTER USER, DROP USER, CREATE ROLE, ALTER ROLE, DROP ROLE, IMPERSONATE ON * TO oelite WITH GRANT OPTION;
+     GRANT ACCESS MANAGEMENT ON *.* TO oelite;"
+   unset DIGEST
+   ```
+3. Stop the bootstrap container (`--rm` removes it; the seeded access data
+   persists on the `oelite-clickhouse-data` volume), then run the stack
+   normally — the data directory now exists, the entrypoint logs
+   `ClickHouse Database directory appears to contain a database; Skipping
+   initialization`, and init succeeds:
+   ```bash
+   docker stop oelite-clickhouse-bootstrap
+   ./oelite-stack.sh init    # ./scripts/init-clickhouse-users.sh → green
+   ./oelite-stack.sh health
+   ```
 
 ## Debug / Monitoring UIs
 
