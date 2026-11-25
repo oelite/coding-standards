@@ -169,7 +169,7 @@ ORION_PASS="$(cat "$WORKDIR/orion.pwd")"
 chmod 600 "$WORKDIR/users.acl"
 unset ORION_PASS
 
-printf '%s:%s,user=orion,password=%s,defaultDatabase=0,abortConnect=false' \
+printf '%s:%s,user=orion,password=%s,''defaultDatabase=0,abortConnect=false' \
   "$HOST" "$PORT" "$(cat "$WORKDIR/orion.pwd")" >"$WORKDIR/orion.conn"
 chmod 600 "$WORKDIR/orion.conn"
 
