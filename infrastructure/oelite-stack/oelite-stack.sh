@@ -89,6 +89,8 @@ case "$cmd" in
     echo "See scripts/init-per-project-dbs.sh, init-rabbitmq.sh, and init-minio.sh."
     echo "If a project's RabbitMQ auth fails (ACCESS_REFUSED), repair it with:"
     echo "  ./oelite-stack.sh repair-rabbitmq <project-slug>"
+    echo "The repair requires RABBITMQ_PROJECT_PASSWORD in the stack .env —"
+    echo "no default password is constructed (fail-closed; #186)."
     ;;
 
   repair-rabbitmq)
@@ -104,7 +106,8 @@ case "$cmd" in
     fi
     echo "Repairing RabbitMQ vhost/user/permissions for project: $1"
     echo "(Idempotent — recreates the vhost, re-syncs the per-project user password"
-    echo " to the canonical onboarding value, and re-grants vhost permissions.)"
+    echo " to the stack .env RABBITMQ_PROJECT_PASSWORD value, and re-grants vhost"
+    echo " permissions. Fails closed when RABBITMQ_PROJECT_PASSWORD is absent.)"
     echo ""
     set -a
     . ./.env
