@@ -149,6 +149,34 @@ class ScannerTests(unittest.TestCase):
         self.assertIn("high-entropy", result.stderr)
         self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
 
+    def test_screaming_snake_env_keys_do_not_trip_entropy(self) -> None:
+        # coding-standards #189: compose/env KEYS are names, not values. These
+        # exact lines false-positived MR !227 and blocked every compose MR.
+        payload = (
+            b"    environment:\n"
+            b"      - ACTION_SEARCH_FOR_NATIVE_PLUGIN=false\n"
+            b"      - OPENSEARCH_SSL_VERIFICATIONMODE=none\n"
+        )
+        result = self.scan(payload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
+    def test_env_key_does_not_hide_a_high_entropy_value(self) -> None:
+        # The key is exempt, but the VALUE side must still be scanned.
+        result = self.scan(b"TOKENIZER=" + HIGH_ENTROPY_TOKEN + b"\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
+
+    def test_uppercase_run_without_underscore_is_not_exempted_as_a_key(self) -> None:
+        # Exemption requires an env-key shape (>=1 underscore). An all-caps
+        # high-entropy run before '=' must still be reported.
+        literal = b"XKCDP" + b"VBNMQ" + b"WRTYZA" + b"BCDEFG" + b"HIJKLM" + b"NOPQRS"
+        result = self.scan(literal + b"=1\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, literal)
+
     def test_directory_recursion_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
