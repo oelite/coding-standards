@@ -100,8 +100,14 @@ def collect_files(root: Path) -> set[Path]:
 
 
 _PATH_SEGMENT_RE = re.compile(rb"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
-# Uppercase environment-variable name (the left side of a schema/example row).
-_ENV_ASSIGNMENT_NAME_RE = re.compile(rb"[A-Z][A-Z0-9_]{2,}")
+# Uppercase SCREAMING_SNAKE environment-variable name (the left side of a
+# schema/example row). The name MUST contain an underscore: a bare ALL-CAPS
+# run is exactly the high-entropy-secret shape the scanner has to report, and
+# #189 narrowed the env-key exemption to require a real SCREAMING_SNAKE key.
+# Matching a bare uppercase run here would split ``ALLCAPSKEY=value``, judge
+# only the (short) value half and drop the key side — the false negative that
+# blocked !242 (maya 129743, coding-standards #199).
+_ENV_ASSIGNMENT_NAME_RE = re.compile(rb"[A-Z][A-Z0-9]*_[A-Z0-9_]+")
 # Leading path markers that are not identifier segments themselves.
 _PATH_PREFIXES = (b"../", b"./", b"~/", b"/")
 
@@ -160,8 +166,12 @@ def _environment_assignment_value(token: bytes) -> bytes | None:
     This is precision, not an exemption: a real high-entropy value of token
     length on the right side is still flagged because it is evaluated exactly
     like a standalone token. ``=`` cannot occur inside base64 except as
-    trailing padding, so no base64 blob is split here, and a lowercase key is
-    never split (kept conservative).
+    trailing padding, so no base64 blob is split here. A lowercase key is
+    never split, and neither is a bare ALL-CAPS name: the env-key shape
+    requires a SCREAMING_SNAKE key (at least one underscore). Loosening that
+    to any uppercase name would reopen the #189 exemption for
+    ``ALLCAPSKEY=value`` and discard the key side, hiding an all-caps
+    high-entropy literal (maya 129743 on !242, coding-standards #199).
     """
     if b"=" not in token:
         return None
