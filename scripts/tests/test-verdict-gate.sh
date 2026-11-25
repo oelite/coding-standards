@@ -687,6 +687,15 @@ F=$(fixture "$(note 100 2026-11-24T10:00:00Z marcus.phanes "$B10BODY")")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "B10 title-style clearing note parses as exactly one clean scoped verdict"
 
+# B15: the SECOND published clearing shape (note 125843: em-dash embedded
+# label in the title, APPROVED verdict line) must also parse as exactly ONE
+# clean scoped verdict. Completes pin (1) of Grace 126119: BOTH published
+# house-style clearing notes proceed.
+B15BODY=$'## Backend review verdict — exact-head scope\n\nVerdict: APPROVED at exact head '"$REVIEWED_SHA"
+F=$(fixture "$(note 104 2026-11-24T10:00:00Z grace.phanes "$B15BODY")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B15 em-dash title-style clearing note (125843 shape) parses as one clean scoped verdict"
+
 # B11: an embedded label whose tail DOES begin with a recognised token stays a
 # real (quoted, never-clearing) withholding statement with its scoped token.
 F=$(fixture "$(note 101 2026-11-24T10:00:00Z maya.phanes "Reviewing the verdict: HOLD at $REVIEWED_SHA")")
