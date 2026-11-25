@@ -341,11 +341,11 @@ Your MR note is a **consent record**: the mandatory verdict gate (see `GIT-WORKF
 
 | Intent | Write exactly |
 |--------|--------------|
-| Withhold | `## HOLD: <reason>` · `HOLD: <reason>` · `Verdict: HOLD` · `BLOCKED: <reason>` · `CHANGES REQUESTED: <reason>` · a `### Verdict` heading followed by the statement line (reason text after a withholding token is fine) |
+| Withhold | `## HOLD: <reason>` · `HOLD: <reason>` · `Verdict: HOLD` · `BLOCKED: <reason>` · `CHANGES REQUESTED: <reason>` · a `### Verdict` heading followed by the statement line (reason text after a withholding token is fine) · a prose line containing "approval withheld" / "no approval" / "not approved" / "without approval" (on a line not itself beginning with a verdict token) |
 | Conditional withhold | `## CONDITIONAL: <condition A>; <condition B>` — the trailing text IS the condition list; it stays blocking until an authorization discharges every named condition with evidence |
 | Clear | `## PASS` · `Verdict: APPROVED` · `Verdict: APPROVE` · `Verdict: CLEARED` · `Verdict: RELEASED` — bare and unconditional ONLY: any qualifier, colon text, trailing sentence, or even a bare period (`PASS.`) withholds/refuses as `verdict_ambiguous` |
 | Scope to a head | End the verdict line with ` at <full 40-hex SHA>` or ` at exact head <full 40-hex SHA>`. No scope clause binds EVERY head until superseded or cleared; an abbreviated SHA (`at d8c9f2e`) refuses as `verdict_scope_ambiguous` |
-| Retire your own verdict | `Superseded: <reason>` (line-anchored) or a whole-line `[superseded]`; `Durable: yes` / `[durable]` makes a verdict non-withdrawable (a later verdict from you still wins) |
+| Retire your own verdict | Post a fresh verdict (latest wins) — or restate the verdict token and add the marker in the SAME note: `## HOLD: <reason>` + `Superseded: HOLD retired, <reason>` (the `Superseded:` reason must name the retired token, with no negation/retention wording) or a whole-line `[superseded]`. A marker in a standalone note never takes effect — the prior verdict keeps binding. `Durable: yes` / `[durable]` makes a verdict non-withdrawable (a later verdict from you still wins) |
 | Authorize (self-lift or Emma only) | `AUTHORIZATION: clears <reviewer> <VERDICT> note <verdict-note-id> at <40-hex SHA> because <evidence>`; for a CONDITIONAL add `; discharge <condition> => <evidence>` per condition — author must be the withholding reviewer or emma, must postdate the verdict, and must name reviewer + token + note id + SHA exactly |
 
 **What refuses (never write these):**

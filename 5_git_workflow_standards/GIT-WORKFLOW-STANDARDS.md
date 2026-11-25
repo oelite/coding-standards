@@ -200,9 +200,9 @@ Detection is anchored, not prose NLP. A verdict is stated ONLY by one of these f
 
 | Intent | Accepted forms |
 |--------|----------------|
-| Withhold | `## HOLD: <reason>` · `HOLD: <reason>` · `Verdict: HOLD` · `BLOCKED: <reason>` · `CHANGES REQUESTED: <reason>` · `### Verdict` heading followed by the statement line · a prose line containing "approval withheld" / "no approval" / "not approved" / "without approval" (classified as HOLD wherever it appears) |
+| Withhold | `## HOLD: <reason>` · `HOLD: <reason>` · `Verdict: HOLD` · `BLOCKED: <reason>` · `CHANGES REQUESTED: <reason>` · `### Verdict` heading followed by the statement line · a prose line containing "approval withheld" / "no approval" / "not approved" / "without approval" (classified as HOLD on any line that does not itself begin with a verdict token) |
 | Conditional withhold | `## CONDITIONAL: <condition A>; <condition B>` — the trailing text after the colon IS the condition list (semicolon-separated); it is parsed and an authorization must discharge every condition |
-| Clear | `## PASS` · `PASS` · `Verdict: APPROVED` · `Verdict: APPROVE` · `Verdict: CLEARED` · `Verdict: RELEASED` — a clearing token clears ONLY as a bare, unquoted, unconditional statement, optionally followed by the scope clause of §1.9.2 (`PASS at <sha>`, `PASS at <sha>: <text>`) |
+| Clear | `## PASS` · `PASS` · `Verdict: APPROVED` · `Verdict: APPROVE` · `Verdict: CLEARED` · `Verdict: RELEASED` — a clearing token clears ONLY as a bare, unquoted, unconditional statement, optionally followed by the scope clause of §1.9.2 (`PASS at <sha>`). Nothing else may follow the scope clause on a clear — not even a period; colon text after a scope clause is CONDITIONAL-only, where it parses as the condition list (§1.9.4) |
 
 Rules that make a clearing statement non-clearing (it withholds or refuses instead — fail closed):
 
@@ -219,10 +219,11 @@ Rules that make a clearing statement non-clearing (it withholds or refuses inste
 - A scope-like fragment that is not a full 40-hex SHA (`at d8c9f2e`, `at 0123...`) refuses as `verdict_scope_ambiguous` rather than guessing; two distinct SHAs in one note's records also refuse.
 - A verdict scoped to an older head does not bind a new head. A new push therefore voids prior exact-head verdicts — reviewers must record fresh verdicts at the new head.
 - A note whose every statement is scoped to a different head does not bind the current head (older-head verdict).
+- On a clearing token, nothing may follow the scope clause — not even a period (`PASS at <sha>.` refuses as `verdict_ambiguous`). Colon text after a scope clause is meaningful only for `CONDITIONAL`, where it parses as the condition list (`CONDITIONAL at <sha>: <conditions>`).
 
 ### 1.9.3 Supersession & durability
 
-- `Superseded: <reason>` (line-anchored, naming a recognised verdict token, no negation or retention wording) or a whole-line `[superseded]` marker makes that note's verdict non-binding. A prose mention of a supersession marker never withdraws.
+- `Superseded: <reason>` (line-anchored, no negation or retention wording) or a whole-line `[superseded]` marker makes **that note's** verdict non-binding — the marker must share the note with the verdict it retires. The `Superseded:` line form additionally requires its reason to name the retired verdict token (e.g. `Superseded: HOLD retired, fix landed`); a tokenless reason does not withdraw. A prose mention of a supersession marker never withdraws, and a marker in a note without a verdict statement has no effect (such a note never becomes the reviewer's latest verdict, so the prior verdict keeps binding).
 - `Durable: yes` or a whole-line `[durable]` makes a verdict non-withdrawable by a superseded marker; a later verdict from the same reviewer still wins (latest wins: `created_at` order, note-id tie-break).
 
 ### 1.9.4 Authorization records (clearing a withholding verdict)
@@ -252,7 +253,7 @@ AUTHORIZATION: clears <reviewer> <VERDICT> note <verdict-note-id> at <40-hex rev
 
 - **Never begin a prose line with a bare verdict token** — bare, quoted, or code-spanned: `PASS criteria all met.`, `` `PASS` — scan clean. `` and `` `PASS`. `` at line start all refuse as `verdict_ambiguous` (a line-initial token is a verdict position).
 - Mention tokens mid-sentence inside inline code spans — e.g. write "the scan result is `PASS` for this MR" — mid-line code spans are documentation, not decisions.
-- Post ONE verdict per note; state your scope clause deliberately (§1.9.2); when retiring your own verdict, add the supersession marker to a NEW note or rely on latest-wins with a fresh verdict at the current head.
+- Post ONE verdict per note; state your scope clause deliberately (§1.9.2). To retire your own withholding verdict, post a FRESH verdict note (latest wins) — or restate the verdict token and add the line-anchored supersession marker in that SAME note (`## HOLD: <reason>` + `Superseded: HOLD retired, <reason>`, or a whole-line `[superseded]`). A marker in a separate note never takes effect, and the `Superseded:` reason must name the retired token (§1.9.3).
 - The API-reported note id is what an authorization must cite — quote it from `mr-notes` output.
 
 ### 1.9.7 Known limitations (residual trust boundaries — tracked follow-ups on #173)
