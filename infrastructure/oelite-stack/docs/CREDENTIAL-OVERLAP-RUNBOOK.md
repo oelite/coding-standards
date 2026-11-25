@@ -217,7 +217,11 @@ re-point affected consumers; record evidence. No clean/reset.
 
 Applies to per-project users + vhosts created by `scripts/init-rabbitmq.sh`
 (`oelite_<project>` on vhost `/oelite/<project>`). The shared superuser
-(`RABBITMQ_DEFAULT_*`) is bootstrap-only.
+(`RABBITMQ_DEFAULT_*`) is bootstrap-only. `<project>` is a template: pass the
+project's canonical slug through as-is and never normalize, re-hyphenate or
+underscore it (the canonical origin-auth identity is `oelite_origin-auth` on
+vhost `/oelite/origin-auth`; the legacy `/oelite/origin_auth` vhost is retained
+untouched and is not for new consumers).
 
 **Superuser case routed:** replacing the shared superuser credential is **not** a
 §7 project rotation — follow §7.1 (recorded deviation class).

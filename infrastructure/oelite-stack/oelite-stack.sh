@@ -235,6 +235,8 @@ case "$cmd" in
     echo "See scripts/init-per-project-dbs.sh, init-rabbitmq.sh, and init-minio.sh."
     echo "If a project's RabbitMQ auth fails (ACCESS_REFUSED), repair it with:"
     echo "  ./oelite-stack.sh repair-rabbitmq <project-slug>"
+    echo "The repair requires RABBITMQ_PROJECT_PASSWORD in the stack .env —"
+    echo "no default password is constructed (fail-closed; #186)."
     ;;
 
   repair-rabbitmq)
@@ -250,11 +252,31 @@ case "$cmd" in
     fi
     echo "Repairing RabbitMQ vhost/user/permissions for project: $1"
     echo "(Idempotent — recreates the vhost, re-syncs the per-project user password"
-    echo " to the canonical onboarding value, and re-grants vhost permissions.)"
+    echo " to the stack .env RABBITMQ_PROJECT_PASSWORD value, and re-grants vhost"
+    echo " permissions. Fails closed when RABBITMQ_PROJECT_PASSWORD is absent.)"
     echo ""
-    set -a
-    . ./.env
-    set +a
+    # Read ONLY the required names from the stack .env with anchored,
+    # single-name reads; the whole file is not sourced and no value is ever
+    # printed. Absent/empty names are reported by NAME only (fail-closed, #186).
+    env_read() {
+      grep -E "^$1=" ./.env | head -n 1 | cut -d= -f2-
+    }
+    RABBITMQ_DEFAULT_USER="$(env_read RABBITMQ_DEFAULT_USER)"
+    RABBITMQ_DEFAULT_PASS="$(env_read RABBITMQ_DEFAULT_PASS)"
+    RABBITMQ_PROJECT_PASSWORD="$(env_read RABBITMQ_PROJECT_PASSWORD)"
+    export RABBITMQ_DEFAULT_USER RABBITMQ_DEFAULT_PASS RABBITMQ_PROJECT_PASSWORD
+    if [ -z "$RABBITMQ_DEFAULT_USER" ]; then
+      echo "ERROR: RABBITMQ_DEFAULT_USER is required in the stack .env (no default is constructed; #186)" >&2
+      exit 1
+    fi
+    if [ -z "$RABBITMQ_DEFAULT_PASS" ]; then
+      echo "ERROR: RABBITMQ_DEFAULT_PASS is required in the stack .env (no default is constructed; #186)" >&2
+      exit 1
+    fi
+    if [ -z "$RABBITMQ_PROJECT_PASSWORD" ]; then
+      echo "ERROR: RABBITMQ_PROJECT_PASSWORD is required in the stack .env (no default is constructed; #186)" >&2
+      exit 1
+    fi
     RABBIT_HOST="${RABBIT_HOST:-localhost}" ./scripts/init-rabbitmq.sh "$1"
     echo "Repair complete. Re-authentication as oelite_$1 should now succeed."
     ;;
