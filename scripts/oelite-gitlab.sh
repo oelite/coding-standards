@@ -2487,6 +2487,42 @@ cmd_mr_comment() {
   fi
 }
 
+cmd_mr_note_edit() {
+  # Author-only note edit (sanctioned extension): PUT replaces the note body.
+  # GitLab enforces that only the note's own author may edit it, so using the
+  # agent's PAT fail-closes on any attempt to alter another author's note.
+  # Intended for governance corrections such as reclassifying a formal
+  # verdict statement posted by a non-roster author (see verdict gate #173).
+  local project_path="$1"
+  local mr_iid="$2"
+  local agent="$3"
+  local note_id="$4"
+  local message="$5"
+
+  validate_agent "$agent" || return 1
+  [[ "$note_id" =~ ^[1-9][0-9]*$ ]] || { echo "[ERROR] note id must be a positive integer" >&2; return 1; }
+  [[ -n "$message" ]] || { echo "[ERROR] replacement body required" >&2; return 1; }
+
+  local encoded_path
+  encoded_path=$(url_encode_path "$project_path")
+
+  local data
+  data=$(python3 -c "import json; print(json.dumps({'body': $(json_encode_value "$message")}))")
+
+  local pat
+  pat=$(get_pat "$agent")
+  api_put "/projects/$encoded_path/merge_requests/$mr_iid/notes/$note_id" "$pat" "$data"
+
+  if [[ "$_API_STATUS" == "200" ]]; then
+    echo "[OK] Note $note_id edited on MR !$mr_iid by $agent"
+  else
+    echo "[ERROR] Failed to edit note (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    echo "$_API_RESPONSE" >&2
+    return 1
+  fi
+}
+
 # #162 (BUG-INFRA-APPROVAL-CLEANUP): approval attempts are classified and
 # verified before any success claim. Classification vocabulary mirrors the
 # #165 gate's fail-closed style:
@@ -7188,6 +7224,13 @@ COMMANDS:
     Post a comment on a merge request as the specified agent.
     Example: oelite-gitlab.sh mr-comment uranus/origin-auth 15 grace "Use auto-discovery"
 
+  mr-note-edit <project-path> <mr-iid> <agent> <note-id> <message>
+    Author-only replacement of a merge-request note body (extended operation).
+    GitLab enforces that only the note's author may edit it; agent PATs bind
+    to the acting identity so any cross-author edit is refused fail-closed.
+    Restricted to governance corrections of the poster's own verdict statement.
+    Example: oelite-gitlab.sh mr-note-edit uranus/origin-auth 15 emma 999 "Engineering assessment only — no formal verdict recorded."
+
   mr-approve <project-path> <mr-iid> <agent> [--expect-sha <full 40-hex SHA>]
     Approve a merge request as the specified agent.
     Fail-closed diagnostics (#162): a missing PAT, endpoint 401/403/404, or
@@ -7583,6 +7626,7 @@ case "$command" in
   mr-create)      cmd_mr_create "$@" ;;
   mr-list)        cmd_mr_list "$@" ;;
   mr-comment)     cmd_mr_comment "$@" ;;
+  mr-note-edit)   cmd_mr_note_edit "$@" ;;
   mr-approve)     cmd_mr_approve "$@" ;;
   mr-unapprove)   cmd_mr_unapprove "$@" ;;
   mr-update)      cmd_mr_update "$@" ;;
