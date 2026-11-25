@@ -4947,7 +4947,15 @@ def verdicts_in(lines):
         label = LABEL.search(visible)
         if label:
             statement = label[1]
-            # A label embedded in prose may flag a verdict but cannot clear it.
+            # Grace !211 126119: an embedded label (label.start() != 0)
+            # whose tail does not BEGIN with a recognised verdict token is
+            # prose about a verdict, not a verdict statement — its tail used
+            # to record a spurious verdict_ambiguous that made a note carrying
+            # a valid verdict line multi-distinct. Ignore it. When the tail
+            # DOES begin with a recognised token, keep the quoted treatment:
+            # an embedded statement can withhold but never clear.
+            if label.start() != 0 and not LEADING.match(statement):
+                continue
             quoted |= label.start() != 0
         elif pending or LEADING.match(visible):
             statement = visible
@@ -5279,6 +5287,16 @@ cmd_mr_merge() {
     fi
     printf '%s' "$_API_RESPONSE" > "$gate_notes_file"
     page_count=$(mr_merge_verdict_gate --page-count "$gate_notes_file" 2>/dev/null) || page_count=0
+    # Grace !211 126119 (secondary): the probe prints its refusal text with
+    # exit 0, so a malformed notes body surfaced here as a non-numeric token;
+    # the unguarded arithmetic emitted a zsh bad-math error, skipped the loop
+    # break, fetched all ten pages and misreported the cause as the 1000-note
+    # cap. Validate the token numerically and fail closed with the accurate
+    # malformed-evidence diagnostic before any arithmetic.
+    if [[ ! "$page_count" =~ ^[0-9]+$ ]]; then
+      echo "[ERROR] MR !$mr_iid verdict notes page probe returned malformed evidence (verdict_notes_malformed); consent cannot be verified (fail closed). No merge sent." >&2
+      trap - EXIT; rm -rf "$gate_notes_dir"; return 1
+    fi
     if (( page_count < 100 )); then
       break
     fi

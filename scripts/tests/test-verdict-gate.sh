@@ -675,6 +675,52 @@ else
   fail "B9 got rc=$RC out=$OUT"
 fi
 
+print "\nPart B2 — post-126119 regression pins (classifier + probe diagnostic)"
+
+# B10: the published title-style clearing shape (note 125813) must parse as
+# exactly ONE clean scoped verdict. Its title line embeds a `verdict:` label
+# with an unrecognised tail ("exact-head scope"); that tail is prose ABOUT a
+# verdict and is ignored after Grace !211 126119 — it used to record a
+# verdict_ambiguous and make the note multi-distinct and un-clearable.
+B10BODY=$'## Architecture verdict: exact-head scope\n\nVerdict: APPROVE at exact head '"$REVIEWED_SHA"
+F=$(fixture "$(note 100 2026-11-24T10:00:00Z marcus.phanes "$B10BODY")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B10 title-style clearing note parses as exactly one clean scoped verdict"
+
+# B11: an embedded label whose tail DOES begin with a recognised token stays a
+# real (quoted, never-clearing) withholding statement with its scoped token.
+F=$(fixture "$(note 101 2026-11-24T10:00:00Z maya.phanes "Reviewing the verdict: HOLD at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 101 maya HOLD' \
+  "B11 embedded withholding label still refuses with the scoped token"
+
+# B12: two recognised-token statements in one note remain multi-distinct
+# (one verdict per note); the ambiguity guard is unchanged by the B10 fix.
+B12BODY=$'## PASS at '"$REVIEWED_SHA"$'\n\nEmbedded verdict: HOLD at '"$REVIEWED_SHA"
+F=$(fixture "$(note 102 2026-11-24T10:00:00Z grace.phanes "$B12BODY")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 102' \
+  "B12 multi-distinct still refuses when both tails are recognised tokens"
+
+# B13: the durable conditional shape rejects as conditional-undischarged
+# (not as multi-distinct) — the Durable marker is not verdict evidence.
+B13BODY=$'Durable: yes\n\nVerdict: CONDITIONAL at '"$REVIEWED_SHA"$': merge only after E2E evidence'
+F=$(fixture "$(note 103 2026-11-24T10:00:00Z olivia.phanes "$B13BODY")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_conditional_undischarged 103 olivia' \
+  "B13 durable conditional shape rejects as conditional-undischarged"
+
+# B14: a 200 response carrying a malformed notes body must fail closed with the
+# ACCURATE malformed-evidence diagnostic after a single page (no bad-math
+# noise, no ten-page crawl, no misleading 1000-note-cap message, no PUT).
+print -r -- 'NOT_JSON_AT_ALL' > "$TMPROOT/malformed-page.json"
+notes_fixture="$TMPROOT/malformed-page.json"; notes_page2=""; notes_full=0; notes_http=200
+merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
+notes_fixture="$TMPROOT/none.json"
+if [[ $RC -ne 0 && "$OUT" == *'verdict notes page probe returned malformed evidence'* && "$OUT" == *'verdict_notes_malformed'* ]] &&
+   [[ "$(grep -c 'notes?per_page=100&page=' "$MERGE_CALL_LOG")" -eq 1 ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B14 200 + malformed notes body fails closed with the accurate diagnostic (one page, no PUT)"
+else
+  fail "B14 got rc=$RC pages=$(grep -c 'notes?per_page=100&page=' "$MERGE_CALL_LOG") out=$OUT"
+fi
+
 print ""
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
