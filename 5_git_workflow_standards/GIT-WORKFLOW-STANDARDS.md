@@ -188,6 +188,87 @@ scripts/oelite-gitlab.sh worktree-create <agent> <branch> --issue <iid>
 
 ---
 
+## 1.9 Merge Authorization & Verdicts (Hard Gate — #173/#174)
+
+SHA binding (#166) and the exact-head approval check (#165) prove **identity**; they do not prove **consent**. The verdict gate (`mr_merge_verdict_gate` in `scripts/oelite-gitlab.sh`, introduced by #173, normative contract here) closes that gap: immediately before the preservation-only merge PUT it fetches the MR's non-system notes and classifies the **latest verdict statement per reviewing agent**, refusing the merge while any roster reviewer's latest verdict withholds consent at the reviewed SHA.
+
+**Enforcement status (rollout note).** The gate first shipped opt-in (`--verdict-gate`, MR !208). Governance acceptance on #173 (Emma) conditioned promotion to enforced on making evaluation unconditional — Marcus's blocker 125836 — and on this written standard. The successor MR !211 merged the mandatory gate: **evaluation is unconditional on the governed merge path; `--verdict-gate` is accepted solely as a compatibility no-op and omission of the flag can never bypass the gate.** There is no opt-in and no opt-out. Two rollout residuals remain: the notes read and the merge PUT are not atomic (a verdict recorded in that window is invisible to the read), so **manual consent verification remains in force during rollout** (Emma's pre-PUT authorization note pattern); and the limitations in §1.9.7 are open follow-ups.
+
+### 1.9.1 The verdict grammar (exact shapes)
+
+Detection is anchored, not prose NLP. A verdict is stated ONLY by one of these forms (case-insensitive; leading markdown decoration — headings, blockquotes, list markers, bold — is stripped before classification):
+
+| Intent | Accepted forms |
+|--------|----------------|
+| Withhold | `## HOLD: <reason>` · `HOLD: <reason>` · `Verdict: HOLD` · `BLOCKED: <reason>` · `CHANGES REQUESTED: <reason>` · `### Verdict` heading followed by the statement line · a prose line containing "approval withheld" / "no approval" / "not approved" / "without approval" (classified as HOLD wherever it appears) |
+| Conditional withhold | `## CONDITIONAL: <condition A>; <condition B>` — the trailing text after the colon IS the condition list (semicolon-separated); it is parsed and an authorization must discharge every condition |
+| Clear | `## PASS` · `PASS` · `Verdict: APPROVED` · `Verdict: APPROVE` · `Verdict: CLEARED` · `Verdict: RELEASED` — a clearing token clears ONLY as a bare, unquoted, unconditional statement, optionally followed by the scope clause of §1.9.2 (`PASS at <sha>`, `PASS at <sha>: <text>`) |
+
+Rules that make a clearing statement non-clearing (it withholds or refuses instead — fail closed):
+
+- Any qualifier: `PASS pending checks`, `Verdict: PASS: pending checks`, `PASS because ...` → `verdict_ambiguous`.
+- Any trailing text at all on a clear, **including a bare period** (`## PASS.` → `verdict_ambiguous`).
+- Quoted, indented, or backticked verdict statements never clear; an embedded `verdict:` label in prose whose tail begins with a recognised token keeps quoted treatment (it can withhold, never clear); an embedded label whose tail does not begin with a recognised token is prose ABOUT a verdict and is ignored.
+- Out-of-vocabulary explicit verdict labels (`Verdict: LGTM`) refuse as `verdict_ambiguous`; an unrecognized bare leading word (e.g. `PASSED`, `LGTM` at line start) is not a verdict at all and neither clears nor withholds.
+
+### 1.9.2 Verdict scope & freshness (SHA binding)
+
+- Verdict scope binds ONLY through the closing clause on the verdict line itself: `... at <full 40-hex SHA>` or `... at exact head <full 40-hex SHA>`. A backticked full SHA in that clause still counts.
+- SHAs anywhere else in the note are incidental and never set scope.
+- A verdict with NO scope clause binds **every head** until superseded or cleared (the original #173 contract). State a scope deliberately.
+- A scope-like fragment that is not a full 40-hex SHA (`at d8c9f2e`, `at 0123...`) refuses as `verdict_scope_ambiguous` rather than guessing; two distinct SHAs in one note's records also refuse.
+- A verdict scoped to an older head does not bind a new head. A new push therefore voids prior exact-head verdicts — reviewers must record fresh verdicts at the new head.
+- A note whose every statement is scoped to a different head does not bind the current head (older-head verdict).
+
+### 1.9.3 Supersession & durability
+
+- `Superseded: <reason>` (line-anchored, naming a recognised verdict token, no negation or retention wording) or a whole-line `[superseded]` marker makes that note's verdict non-binding. A prose mention of a supersession marker never withdraws.
+- `Durable: yes` or a whole-line `[durable]` makes a verdict non-withdrawable by a superseded marker; a later verdict from the same reviewer still wins (latest wins: `created_at` order, note-id tie-break).
+
+### 1.9.4 Authorization records (clearing a withholding verdict)
+
+An explicit, line-anchored `AUTHORIZATION:` note clears a withholding verdict only when ALL of the following hold; anything else refuses:
+
+```
+AUTHORIZATION: clears <reviewer> <VERDICT> note <verdict-note-id> at <40-hex reviewed SHA> because <evidence>
+```
+
+- It **postdates** the verdict note and names the reviewer, the exact verdict token, the exact verdict note id, and the exact reviewed SHA (this discharges that specific withholding record, not any matching verdict).
+- Its author is the **withholding reviewer (self-lift) or emma** — no other author is trusted; anything else refuses as `verdict_authorization_untrusted`. Never inferred from approvals, pipeline state, or a later PASS by an unrelated reviewer.
+- It is affirmative: negation wording (`do NOT clear ...`) never clears; quoted or fenced examples never match.
+- For a `CONDITIONAL` verdict, the authorization must additionally name EVERY condition parsed from the conditional statement with per-condition discharge evidence:
+  `AUTHORIZATION: clears <reviewer> CONDITIONAL note <id> at <40-hex SHA>; discharge <condition> => <evidence>[; discharge <condition> => <evidence> ...]`
+  A generic authorization can never clear an unevidenced conditional (`verdict_conditional_undischarged` otherwise, naming the note and reviewer).
+
+### 1.9.5 Reviewer roster & fail-closed classification
+
+- Roster: **grace, maya, olivia, marcus, emma** (GitLab usernames such as `grace.phanes` normalise to the role). A verdict statement posted by any other author is unknown evidence and refuses (`verdict_unknown_reviewer`, naming the note and author).
+- One verdict per note: a note carrying more than one distinct verdict token (or inconsistent scope/conditions across records) is ambiguous and refuses (`verdict_ambiguous`).
+- System notes are ignored entirely. Fenced code blocks are never verdict or authorization evidence; inline code spans are documentation (a backticked token can never clear).
+- Notes evidence is fetched with pagination, bounded at 1000 notes / 10 pages; unavailable (HTTP failure), malformed, or truncated (beyond the cap) evidence fails closed (`verdict_notes_*`). An MR with no verdict statements has no contradicting verdict and proceeds.
+- Every refusal names the blocking note id and, where applicable, the reviewer, the verdict and the reviewed SHA. Refusals are fail-closed by design — fix the note (post a correctly-formed new one), never work around the gate.
+
+### 1.9.6 Note hygiene (mandatory for agents and reviewers)
+
+- **Never begin a prose line with a bare verdict token** — bare, quoted, or code-spanned: `PASS criteria all met.`, `` `PASS` — scan clean. `` and `` `PASS`. `` at line start all refuse as `verdict_ambiguous` (a line-initial token is a verdict position).
+- Mention tokens mid-sentence inside inline code spans — e.g. write "the scan result is `PASS` for this MR" — mid-line code spans are documentation, not decisions.
+- Post ONE verdict per note; state your scope clause deliberately (§1.9.2); when retiring your own verdict, add the supersession marker to a NEW note or rely on latest-wins with a fresh verdict at the current head.
+- The API-reported note id is what an authorization must cite — quote it from `mr-notes` output.
+
+### 1.9.7 Known limitations (residual trust boundaries — tracked follow-ups on #173)
+
+| Limitation | Consequence | Interim control |
+|-----------|-------------|-----------------|
+| MR notes are editable post-hoc | Verdict ordering rests on `created_at`/note-id, which an edit can misrepresent | Emma's pre-PUT read-back of the verdict slate (manual consent verification) remains in force |
+| Note authorship is trusted only as the API-reported username | No note-level PAT/identity binding (the #172 axis binds the merge credential, not note authors); a coordinated-identity post could misattribute a verdict | Reviewers record verdicts under their own identity; provenance deviations are disclosed in the merge record (see !211 note 126336 precedent) |
+| Linked-issue verdicts are not yet visible | A HOLD recorded on a linked issue (the origin-auth#1934 pattern) is invisible to the MR-notes-only read | Withholding verdicts MUST be recorded on the MR itself; issue-level holds do not stop the gate until the follow-up lands |
+
+These limitations do not weaken the fail-closed direction: unknown evidence refuses; the residual risk is limited to evidence that looks valid but is not trustworthy in origin — which is exactly what the manual consent-verification step covers.
+
+**Cross-references:** CLI row `mr-merge` in `AGENTS.md`; reviewer how-to in `agents/workflow/workflow.md` ("Writing Verdicts the Merge Gate Classifies"); refusal diagnostics and test matrix in `scripts/oelite-gitlab.sh` (`mr_merge_verdict_gate`) and `scripts/tests/test-verdict-gate.sh`.
+
+---
+
 ## 2. Team Identity Registry
 
 Every team member has a unique GitLab identity. AI agents commit under the team member's GitLab identity configured in their worktree — **never under the AI executor's own name**. All GitLab operations (comments, MRs, approvals) use the configured team member's personal access token (PAT).
