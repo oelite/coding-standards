@@ -5216,6 +5216,17 @@ HEX_SHA = r"[0-9a-f]{40}"
 SCOPE = re.compile(r"^ at (?:exact head )?(?P<sha>" + HEX_SHA + r")(?P<tail>\.?|:.*)$", re.I)
 SCOPE_START = re.compile(r"^ at (?:exact head\b|[0-9a-f]{7,}\b)", re.I)
 WITHHELD_PHRASE = re.compile(r"\b(?:withheld|no approval|not approved|without approval)\b", re.I)
+# #188: an MR author's own "no approval or merge action taken" is a statement of
+# non-action, not a consent-withholding verdict. It otherwise matches
+# WITHHELD_PHRASE ("no approval"), yields HOLD, and — because the author is
+# outside the reviewer roster — triggers an unconditional verdict_unknown_reviewer
+# refusal that no flag can clear. Keep the idiom narrow: it must describe an
+# absent action, not a judgement.
+NON_ACTION_PHRASE = re.compile(
+    r"\bno (?:approval|approvals|merge|merges)(?: or (?:approval|approvals|merge|merges))? "
+    r"action (?:was |were )?(?:taken|performed|attempted)\b",
+    re.I,
+)
 NEGATION = re.compile(
     r"(?i)\b(?:not|no|never|cannot|can't|don't|doesn't|didn't|won't|wouldn't|isn't"
     r"|aren't|wasn't|weren't|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|deny|denies"
@@ -5373,6 +5384,11 @@ def verdicts_in(lines):
             # "approval withheld" is an unambiguous consent-withholding phrase
             # even when it is not in the canonical verdict position (house
             # style: "*OFFLINE PASS; approval withheld on CI.*"). Fail closed.
+            # Exception (#188): the "no approval or merge action taken" idiom
+            # reports the writer's OWN inaction (typically the MR author), not
+            # a withheld consent; it is prose, not a verdict.
+            if NON_ACTION_PHRASE.search(text):
+                continue
             yield "HOLD", None, None, None
             continue
         else:

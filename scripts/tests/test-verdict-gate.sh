@@ -218,6 +218,38 @@ Durable: yes')" \
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "A19 durable HOLD cleared by later PASS from same reviewer (no deadlock)"
 
+# A20 (#188): the MR author's own "No approval or merge action taken." is a
+# statement of non-action, NOT a withheld-consent verdict. It used to classify
+# HOLD and, for a non-roster author, refuse verdict_unknown_reviewer with no
+# authorization path (blocked origin-auth !1448).
+F=$(fixture "$(note 140 2026-11-24T10:00:00Z daniel.phanes 'CI is green (pipeline 1 success). Requesting fresh reviews.
+No approval or merge action taken.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A20 author non-action note is prose, not a verdict (no unknown-reviewer refusal)"
+
+F=$(fixture "$(note 141 2026-11-24T10:00:00Z daniel.phanes 'No approval or merge action was taken.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A20b 'was taken' form is also non-action prose"
+
+# A reviewer's real verdict is unaffected when the same idiom follows it.
+F=$(fixture "$(note 142 2026-11-24T10:00:00Z grace.phanes '## PASS
+No approval or merge action taken by me.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A20c non-action line inside a reviewer PASS does not disturb the clear"
+
+# Control: genuine withholding phrases must still block (exclusion is narrow).
+F=$(fixture "$(note 143 2026-11-24T10:00:00Z grace.phanes 'Offline PASS; approval withheld on CI.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 143 grace HOLD' \
+  "A20d genuine 'approval withheld' still withholds (exclusion is narrow)"
+F=$(fixture "$(note 144 2026-11-24T10:00:00Z maya.phanes 'The request was not approved.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 144 maya HOLD' \
+  "A20e 'not approved' prose still withholds"
+# Control: the idiom must describe an ACTION; "no approval or merge" alone is
+# still treated as withholding by the existing classifier contract.
+F=$(fixture "$(note 145 2026-11-24T10:00:00Z maya.phanes 'No approval or merge.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 145 maya HOLD' \
+  "A20f 'No approval or merge.' (no action clause) still withholds"
+
 # ────────────────────────────────────────────────────────────────────
 print "\nPart A2 — B1: real !183 house-style verdict notes (verbatim replay)"
 
