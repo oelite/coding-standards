@@ -103,11 +103,17 @@ onboarding. Run the project-level init scripts from the project's own
 #    'oelite-rabbitmq' hostname, override it explicitly:
 #      set -a; source .env; set +a
 #      RABBIT_HOST=localhost ./scripts/init-rabbitmq.sh <project-slug>
-./scripts/init-rabbitmq.sh origin_auth
+./scripts/init-rabbitmq.sh origin-auth
 
 # MinIO — project bucket + service-account key
 ./scripts/init-minio.sh oelite-origin-auth
 ```
+
+**Canonical RabbitMQ slug.** The canonical identity pair is the hyphen pair:
+project user `oelite_origin-auth` on vhost `/oelite/origin-auth` — that is what
+`init-rabbitmq.sh` actually provisions, so docs are corrected to the code, never
+the reverse. The legacy vhost `/oelite/origin_auth` is retained untouched for
+historical data only and must not be used by new consumers (#184).
 
 The scripts are idempotent and accept the project slug as the only argument.
 The MongoDB onboarding script reads the shared root credentials, creates or repairs

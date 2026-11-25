@@ -4,7 +4,7 @@
 #
 # This is NOT run by `oelite-stack.sh init`. Each project invokes it during its
 # own onboarding, passing its project slug:
-#   ./scripts/init-rabbitmq.sh origin_auth
+#   ./scripts/init-rabbitmq.sh origin-auth
 # or via the stack manager repair path (same script, host-reachable by default):
 #   ./oelite-stack.sh repair-rabbitmq <project-slug>
 #
@@ -17,7 +17,7 @@ set -eu
 PROJECT_NAME="${1:-}"
 if [ -z "$PROJECT_NAME" ]; then
   echo "ERROR: project slug required"
-  echo "Usage: $0 <project-slug>   e.g. $0 origin_auth"
+  echo "Usage: $0 <project-slug>   e.g. $0 origin-auth"
   exit 1
 fi
 
