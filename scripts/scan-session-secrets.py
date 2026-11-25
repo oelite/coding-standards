@@ -16,7 +16,12 @@ import stat
 import sys
 from pathlib import Path
 
-CANARY = b"FAKE_VALUE_DO_NOT_USE"
+# The canary value is assembled from fragments so the contiguous literal never
+# appears in this file: the scanner scans its own source in CI (the artifact
+# surface is every MR-introduced file), so a committed literal would make the
+# job fail on itself. The assembled value is byte-identical at runtime
+# (Maya !211 125972, Emma #173 125969).
+CANARY = b"FAKE" + b"_VALUE" + b"_DO_NOT" + b"_USE"
 PATTERNS = (
     ("GitLab token", re.compile(rb"glpat-[A-Za-z0-9_-]{20,}")),
     ("AWS access key", re.compile(rb"AKIA[0-9A-Z]{16}")),
@@ -65,14 +70,56 @@ def collect_files(root: Path) -> set[Path]:
     return files
 
 
+_PATH_SEGMENT_RE = re.compile(rb"[A-Za-z_][A-Za-z0-9_.\-]*")
+# Leading path markers that are not identifier segments themselves.
+_PATH_PREFIXES = (b"../", b"./", b"~/", b"/")
+
+
+def _is_path_like_token(token: bytes) -> bool:
+    """True only for structurally path-shaped slash-bearing runs.
+
+    Exempts repository path/symbol references (for example SCRIPT_DIR/lib/x or
+    FIXTURES/name-123) from the high-entropy heuristic while leaving a random
+    slash-bearing blob — a base64 secret — subject to it (Maya !211 125972).
+
+    A run qualifies as a path only when it has a slash, carries no base64
+    marker (``+``/``=``), carries an in-segment word separator (``-``/``_``),
+    and splits into at least two identifier-shaped segments after stripping a
+    leading absolute/relative marker. Everything else — including a slash-
+    bearing base64 blob — still reaches the entropy check.
+    """
+    if b"/" not in token:
+        return False
+    if b"+" in token or b"=" in token:
+        # base64 markers: a credential blob, not a path.
+        return False
+    if b"-" not in token and b"_" not in token:
+        # a path/identifier carries a word separator inside a segment; a raw
+        # credential run normally does not.
+        return False
+    stripped = token
+    for prefix in _PATH_PREFIXES:
+        if stripped.startswith(prefix):
+            stripped = stripped[len(prefix):]
+            break
+    segments = [segment for segment in stripped.split(b"/") if segment]
+    if len(segments) < 2:
+        return False
+    return all(_PATH_SEGMENT_RE.fullmatch(segment) for segment in segments)
+
+
 def has_high_entropy_token(data: bytes) -> bool:
     for token in TOKEN_RE.findall(data):
-        # Precision (#173 scan wiring): runs containing a POSIX path
-        # separator are identifier/path strings, not credential-shaped random
-        # values. Only the entropy heuristic skips them; the explicit
-        # credential patterns and the base64 decode pass still inspect the
-        # same bytes (so an encoded secret containing "/" is still caught).
-        if b"/" in token:
+        # Structural path test (Maya !211 125972). The earlier blanket skip of
+        # any token containing a slash let a slash-bearing base64 secret evade
+        # the entropy pass entirely (~half of raw base64 contains a slash), and
+        # composed with the variable-reference RHS exemption into a full
+        # evasion (Finding B/C). A slash-bearing run is treated as a
+        # path/symbol reference only when it is structurally a path: at least
+        # two identifier-shaped segments, no base64 marker, and at least one
+        # in-segment word separator. Anything else — including random
+        # slash-bearing literals — still reaches the entropy check below.
+        if _is_path_like_token(token):
             continue
         if len(set(token)) < 12:
             continue
