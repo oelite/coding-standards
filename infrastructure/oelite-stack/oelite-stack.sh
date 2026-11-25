@@ -23,6 +23,16 @@ done
 # Generate the keyfile for MongoDB if not present
 ensure_keyfile() {
   if [ ! -f .mongo.key ]; then
+    # Fail-closed containment (#183 validation incident): a missing keyfile in
+    # a directory whose shared containers already exist would produce a NEW
+    # keyfile and silently alter the cluster's internal auth. Refuse instead.
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'oelite-mongos'; then
+      echo "ERROR: .mongo.key is missing but the shared stack containers already exist." >&2
+      echo "Generating a new keyfile would recreate the cluster with different" >&2
+      echo "credential material. Restore the canonical keyfile from the main" >&2
+      echo "checkout; do not create a new one." >&2
+      return 1
+    fi
     echo "[keyfile] Generating MongoDB cluster keyfile..."
     openssl rand -base64 756 > .mongo.key
     chmod 400 .mongo.key
@@ -32,6 +42,16 @@ ensure_keyfile() {
 # Ensure .env exists with random credentials (first run only)
 ensure_secrets() {
   if [ ! -f .env ] || [ ! -s .env ]; then
+    # Fail-closed containment (#183 validation incident): generating a fresh
+    # .env while the shared containers already exist recreates them with NEW
+    # random credentials and invalidates every consumer's rotated credentials.
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'oelite-mongos'; then
+      echo "ERROR: .env is missing but the shared stack containers already exist." >&2
+      echo "Generating new credentials would recreate them with different secrets" >&2
+      echo "and break every consumer. Restore the canonical .env (e.g. from the" >&2
+      echo "main checkout) instead of creating a new one." >&2
+      return 1
+    fi
     echo "[secrets] Generating .env with random credentials..."
     ./scripts/generate-secrets.sh
   fi
@@ -43,6 +63,84 @@ compose_profile_args() {
     echo "--profile ui"
   fi
 }
+
+# Wait (read-only polling) for one MongoDB init one-shot container to finish.
+# Never attaches, never stops anything: an operator interrupt during a wait
+# cannot take down a running project container (issue #183). Fails closed on a
+# non-zero exit code, an unexpected state, a missing container, or a timeout.
+wait_init_job() {
+  local name="$1" timeout="${2:-300}" interval=2
+  local waited=0 state exit_code
+  while :; do
+    if state="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)"; then
+      case "$state" in
+        exited|dead)
+          exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$name" 2>/dev/null || echo 1)"
+          if [ "$exit_code" = "0" ]; then
+            echo "[init] $name completed OK"
+            return 0
+          fi
+          echo "ERROR: init job $name exited with code $exit_code (fail closed)." >&2
+          docker logs --tail 20 "$name" >&2 2>/dev/null || true
+          return 1
+          ;;
+        running|created)
+          ;;
+        *)
+          echo "ERROR: init job $name is in unexpected state '$state' (fail closed)." >&2
+          return 1
+          ;;
+      esac
+    else
+      echo "ERROR: init job container $name not found — the detached init start did not create it (fail closed)." >&2
+      return 1
+    fi
+    if [ "$waited" -ge "$timeout" ]; then
+      echo "ERROR: init job $name did not complete within ${timeout}s (fail closed)." >&2
+      return 1
+    fi
+    sleep "$interval"
+    waited=$((waited + interval))
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Canonical-checkout guard (#183 validation incident, 2026-11-26).
+# A linked git worktree shares this directory's Docker Compose project name but
+# does NOT carry the gitignored .env / .mongo.key. Running a stack-mutating
+# command from a worktree therefore generated fresh random credentials and
+# recreated EVERY shared container with them — silently invalidating the live
+# stack's rotated credentials and breaking all consumers. Refuse up front;
+# read-only commands (health/status/logs) remain allowed anywhere.
+# ---------------------------------------------------------------------------
+canonical_checkout_guard() {
+  local git_dir common_dir
+  git_dir="$(git rev-parse --git-dir 2>/dev/null)" || return 0
+  common_dir="$(git rev-parse --git-common-dir 2>/dev/null)" || return 0
+  [ -n "$git_dir" ] && [ -n "$common_dir" ] || return 0
+  if [ "$(cd "$git_dir" 2>/dev/null && pwd -P)" != "$(cd "$common_dir" 2>/dev/null && pwd -P)" ]; then
+    echo "ERROR: refusing to run '$cmd' from a git worktree." >&2
+    echo "The shared stack is a single Docker Compose project; a worktree has no" >&2
+    echo "gitignored .env/.mongo.key, so running this here would regenerate" >&2
+    echo "credentials and recreate the shared containers, breaking the live stack." >&2
+    echo "Run it from the canonical checkout instead:" >&2
+    echo "  (cd <main-checkout>/infrastructure/oelite-stack && ./oelite-stack.sh $cmd ...)" >&2
+    exit 1
+  fi
+}
+
+case "$cmd" in
+  up|down|clean|secrets|repair-rabbitmq)
+    canonical_checkout_guard
+    ;;
+  init)
+    # Dry-run is non-mutating and allowed anywhere; a real init is not.
+    case " $* " in
+      *" --dry-run "*|*" -d "*) ;;
+      *) canonical_checkout_guard ;;
+    esac
+    ;;
+esac
 
 case "$cmd" in
   egress-deny)
@@ -76,12 +174,55 @@ case "$cmd" in
     ;;
 
   init)
+    # Issue #182: --dry-run|-d rehearses the init plan without executing or
+    # mutating anything (fail-closed pre-window gate for rotation runbooks).
+    DRY_RUN=0
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --dry-run|-d) DRY_RUN=1 ;;
+        *)
+          echo "ERROR: unknown init flag: $1 (supported: --dry-run | -d)" >&2
+          exit 2
+          ;;
+      esac
+      shift
+    done
+    if [ "$DRY_RUN" -eq 1 ]; then
+      # Value-free: names/commands only, never env or credential material.
+      # Deliberately BEFORE ensure_keyfile/ensure_secrets so a rehearsal cannot
+      # create .mongo.key or .env (nothing is mutated at all, per #182 AC-2).
+      echo "[dry-run] init plan — nothing is executed, nothing is mutated:"
+      echo "[dry-run]   1. docker compose -f docker-compose.shared.yml --profile init up -d"
+      echo "[dry-run]      then wait (in order) for: csrs-init -> shard-init -> add-shard-init"
+      echo "[dry-run]   2. ./scripts/init-clickhouse-users.sh   (fail-closed: non-zero exit aborts init)"
+      echo "[dry-run]   3. no container is stopped; no volume or credential material is touched"
+      exit 0
+    fi
     ensure_keyfile
     ensure_secrets
     echo "Running one-time init (MongoDB CSRS → shard → add-shard)..."
-    docker compose -f docker-compose.shared.yml --profile init up
+    # Issue #183: start DETACHED. The previous attached `up` never returned on a
+    # live stack (silently skipping ClickHouse verification) and interrupting it
+    # stopped every running project container. The explicit waits below keep an
+    # interrupt scoped to the init polling only.
+    docker compose -f docker-compose.shared.yml --profile init up -d
+    # Wait for the MongoDB sharding one-shots IN ORDER, each gated on the
+    # previous one's successful completion; fail closed on error or timeout.
+    wait_init_job oelite-csrs-init
+    wait_init_job oelite-shard-init
+    wait_init_job oelite-add-shard-init
     echo ""
-    ./scripts/init-clickhouse-users.sh
+    # Issue #183: run unconditionally and fail closed with a printed reason —
+    # never a silent skip of ClickHouse credential provisioning/verification.
+    if ! ./scripts/init-clickhouse-users.sh; then
+      echo "" >&2
+      echo "ERROR: ClickHouse user provisioning/verification FAILED (non-zero exit)." >&2
+      echo "Init aborts here: the admin credential is NOT verified and project users" >&2
+      echo "may be unprovisioned. Resolve the reported cause, then re-run" >&2
+      echo "'./oelite-stack.sh init'." >&2
+      exit 1
+    fi
     echo ""
     echo "Init complete. Run './oelite-stack.sh health' to verify."
     echo ""
@@ -244,6 +385,7 @@ OElite Shared Local Infrastructure Manager
 Usage:
   ./oelite-stack.sh up        Start all services (generates .env if missing)
   ./oelite-stack.sh init      Initialize DBs, users, vhosts, buckets (read-only-safe)
+                              Add --dry-run (or -d) to print the plan without executing
   ./oelite-stack.sh repair-rabbitmq <project-slug>
                               Idempotently repair a project's RabbitMQ vhost, user,
                               and permissions (fixes ACCESS_REFUSED after drift)
