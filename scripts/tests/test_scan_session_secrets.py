@@ -177,6 +177,39 @@ class ScannerTests(unittest.TestCase):
         self.assertIn("high-entropy", result.stderr)
         self.assert_no_planted_value_in_output(result, literal)
 
+    def test_bare_allcaps_key_with_token_length_value_still_fails(self) -> None:
+        # #199 root-cause pin: a bare ALL-CAPS name is not a SCREAMING_SNAKE
+        # env key, so it must never route the run into the #186 value-only
+        # split. The token-length high-entropy RHS stays flagged either way.
+        bare_key = b"SYNTHETICKEY" + b"WITHNOUNDERSCORE"
+        result = self.scan(bare_key + b"=" + HIGH_ENTROPY_TOKEN + b"\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
+
+    def test_bare_allcaps_key_with_short_value_is_not_split_into_value_only(self) -> None:
+        # #199 precise root cause: the #186 splitter used to accept ANY
+        # uppercase name, so `ALLCAPSKEY=<short>` was split, only the short
+        # value was judged, and the key side (the actual high-entropy run)
+        # was discarded. The split now requires a SCREAMING_SNAKE key.
+        bare_key = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # 26 capital letters, no '_'
+        result = self.scan(bare_key + b"=none1\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+
+    def test_regression_199_legit_exemptions_still_hold(self) -> None:
+        # Negative controls pinned with the fix: tightening the splitter must
+        # not over-correct. A SCREAMING_SNAKE env key, a schema/username row
+        # and a pure command-substitution reference all stay exempt.
+        payload = (
+            b"SCREAMING" + b"_SNAKE_ENV_KEY=false\n"
+            b"SCHEMA" + b"_PROJECT_USER" + b"=oelite" + b"-origin-auth\n"
+            b"CURRENT_OS" + b"_PASSWORD" + b'="' + b"$(" + b"read_value OPENSEARCH_PASSWORD" + b')"' + b"\n"
+        )
+        result = self.scan(payload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
     def test_directory_recursion_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
