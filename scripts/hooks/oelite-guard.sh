@@ -172,10 +172,41 @@ is_compose_filename() {
   [[ "$n" == *compose*.yml || "$n" == *compose*.yaml ]]
 }
 
+# True if the `image:` token on a line names a monitoring exporter sidecar
+# (issue #61 note 124233: kortex deployment/prometheus). Images such as
+# oliver006/redis_exporter and percona/mongodb_exporter CONTAIN a shared-service
+# name but are NOT shared-service instances — they scrape app-external
+# endpoints. An image repository ending in -exporter/_exporter is therefore
+# exempt from the compose matcher. Bare service images (mongo:8.0, redis:7)
+# do NOT end in the exporter suffix and remain blocked, so the fail-closed
+# direction is preserved.
+compose_image_is_exporter() {
+  local line="$1" img
+  img="${line#"${line%%[![:space:]]*}"}"    # leading whitespace
+  img="${img#[Ii][Mm][Aa][Gg][Ee]:}"        # image: prefix (any case, like grep -i)
+  img="${img#"${img%%[![:space:]]*}"}"      # whitespace after the colon
+  img="${img#[\"\']}"                       # optional opening quote
+  img="${img%%[[:space:]]*}"                # first token (drops trailing comment)
+  img="${img%\"}"                           # optional trailing quote
+  img="${img%\'}"
+  img="${img%%:*}"                          # strip :tag
+  img="${img%%@*}"                          # strip @digest
+  img="$(printf '%s' "$img" | tr '[:upper:]' '[:lower:]')"
+  case "$img" in
+    *-exporter | *_exporter) return 0 ;;
+  esac
+  return 1
+}
+
 # True if compose content declares a shared-stack service on an `image:` line.
 # Anchored to `image:` so a mention in a comment or a service NAME does not match.
 compose_declares_shared_infra() {
-  grep -Eqi '^[[:space:]]*image:[[:space:]]*["'"'"']?[^[:space:]"'"'"']*(mongo|redis|rabbitmq|minio|clickhouse|opensearch|cp-kafka|mailpit)' <<<"$1"
+  local line
+  while IFS= read -r line; do
+    grep -Eqi '^[[:space:]]*image:[[:space:]]*["'"'"']?[^[:space:]"'"'"']*(mongo|redis|rabbitmq|minio|clickhouse|opensearch|cp-kafka|mailpit)' <<<"$line" || continue
+    compose_image_is_exporter "$line" || return 0
+  done <<<"$1"
+  return 1
 }
 
 # True if a docker CLI invocation names a shared-stack service image.
