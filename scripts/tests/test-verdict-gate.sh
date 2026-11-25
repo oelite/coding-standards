@@ -458,6 +458,7 @@ gate_refuses "$(gate d8c9f2e6a56b67f26753c415f629b9aa15dbf7ab "$FIXTURES/verdict
 print "\nPart B — command integration (cmd_mr_merge, stubbed transport, no network)"
 
 MERGE_CALL_LOG="$TMPROOT/calls.log"
+MERGE_IDENTITY_LOG="$TMPROOT/identity.log"
 MERGE_PAYLOAD_LOG="$TMPROOT/payload.log"
 server_sha="$REVIEWED_SHA"
 pipeline_status=success
@@ -469,6 +470,18 @@ notes_http=200
 notes_page=0
 
 api_get() {
+  # #172 identity binding: the merge path probes GET /user under the caller's
+  # PAT and fails closed without a usable username. The probe is recorded in
+  # its own log, separate from the MR transport sequence, so the pre-existing
+  # call-order assertions (B1/B2b) stay intact. The stub always authenticates
+  # as emma.phanes — the agent every emma merge-path case here simulates;
+  # non-emma callers (B5) refuse at the emma-only gate before any request.
+  if [[ "$1" == "/user" ]]; then
+    print -r -- "GET:/user" >> "$MERGE_IDENTITY_LOG"
+    _API_STATUS=200
+    _API_RESPONSE='{"username":"emma.phanes","id":7}'
+    return 0
+  fi
   print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
   case "$1" in
     */approvals)
@@ -504,10 +517,11 @@ get_pat() { print -r -- 'stub-token'; }
 get_gitlab_project_path() { print -r -- oelite/test/project; }
 
 print -r -- '[]' > "$TMPROOT/none.json"
-: > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"
+: > "$MERGE_CALL_LOG"; : > "$MERGE_IDENTITY_LOG"; : > "$MERGE_PAYLOAD_LOG"
 
 merge_run() {
   : > "$MERGE_CALL_LOG"
+  : > "$MERGE_IDENTITY_LOG"
   notes_page=0
   RC=0
   OUT=$(cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
@@ -613,8 +627,10 @@ else
 fi
 
 # B5: non-emma identity refused before any request (unchanged by the gate).
+# #172 reworded the emma-only refusal; the semantic assertion (refusal text +
+# zero MR requests) is unchanged.
 merge_run grace --sha "$REVIEWED_SHA" --verdict-gate
-if [[ $RC -ne 0 && "$OUT" == *"the 'grace' identity cannot merge"* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+if [[ $RC -ne 0 && "$OUT" == *"'grace' cannot merge"* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
   pass "B5 non-emma identity refused before any API request"
 else
   fail "B5 got rc=$RC out=$OUT"
