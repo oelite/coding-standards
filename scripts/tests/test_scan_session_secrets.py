@@ -410,6 +410,26 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("scanned 2 file(s)", result.stdout)
 
+    def test_variable_reference_rhs_with_line_continuation_passes(self) -> None:
+        # Env-prefixed commands continued with "\" are still a pure reference
+        # on that line (the false positive the CI surface exposed on !230).
+        key = b"RABBIT" + b"MQ_PROJECT_PASSWORD"
+        reference = b"$" + b"SYNTHETIC_PROJECT_PASSWORD"
+        result = self.scan(key + b'="' + reference + b'" \\' + b"\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
+    def test_reference_rhs_with_trailing_content_still_fails(self) -> None:
+        # A backslash that is NOT a line continuation adds content: the RHS is
+        # no longer a pure reference and stays a credential-assignment finding.
+        key = b"RABBIT" + b"MQ_PROJECT_PASSWORD"
+        reference = b"$" + b"SYNTHETIC_PROJECT_PASSWORD"
+        result = self.scan(
+            key + b'="' + reference + b'" \\' + b"literalSuffix0123456" + b"\n"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("credential assignment", result.stderr)
+
     def test_path_shaped_tokens_pass(self) -> None:
         """The structural path test pins the exact false positives it exempts."""
         for token in PATH_TOKENS:

@@ -26,7 +26,11 @@ CANARY = b"FAKE" + b"_VALUE" + b"_DO_NOT" + b"_USE"
 # RHS shapes that are references to another source, never a literal value.
 # Both are anchored to end the value: a reference that is followed by more
 # characters is no longer "exactly one reference" and keeps matching below.
-_ASSIGN_VALUE_END = rb"[ \t]*(?:\r|\n|$|[#;])"
+# A trailing line continuation ("\" then end of line) still counts as the end
+# of the value, because it does not add content — e.g. an env-prefixed command
+# continued onto the next line. A backslash followed by anything else does NOT
+# qualify (fail-closed).
+_ASSIGN_VALUE_END = rb"[ \t]*(?:(?:\r|\n|$|[#;])|\\[ \t]*(?:\r|\n|$))"
 _VARIABLE_REFERENCE = rb"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"
 # One balanced command substitution: at most one nesting level, never a
 # newline, and never a quoted literal in the body. A quoted literal is exactly
