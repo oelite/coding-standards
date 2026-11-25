@@ -341,7 +341,7 @@ Your MR note is a **consent record**: the mandatory verdict gate (see `GIT-WORKF
 
 | Intent | Write exactly |
 |--------|--------------|
-| Withhold | `## HOLD: <reason>` · `HOLD: <reason>` · `Verdict: HOLD` · `BLOCKED: <reason>` · `CHANGES REQUESTED: <reason>` · a `### Verdict` heading followed by the statement line (reason text after a withholding token is fine) · a prose line containing "approval withheld" / "no approval" / "not approved" / "without approval" (on a line not itself beginning with a verdict token) |
+| Withhold | `## HOLD: <reason>` · `HOLD: <reason>` · `Verdict: HOLD` · `BLOCKED: <reason>` · `CHANGES REQUESTED: <reason>` · a `### Verdict` heading followed by the statement line (reason text after a withholding token is fine) · a prose line containing "approval withheld" / "no approval" / "not approved" / "without approval" (on a line not itself beginning with a verdict token; MR-author status prose is exempt — see below) |
 | Conditional withhold | `## CONDITIONAL: <condition A>; <condition B>` — the trailing text IS the condition list; it stays blocking until an authorization discharges every named condition with evidence |
 | Clear | `## PASS` · `Verdict: APPROVED` · `Verdict: APPROVE` · `Verdict: CLEARED` · `Verdict: RELEASED` — bare and unconditional ONLY: any qualifier, colon text, trailing sentence, or even a bare period (`PASS.`) withholds/refuses as `verdict_ambiguous` |
 | Scope to a head | End the verdict line with ` at <full 40-hex SHA>` or ` at exact head <full 40-hex SHA>`. No scope clause binds EVERY head until superseded or cleared; an abbreviated SHA (`at d8c9f2e`) refuses as `verdict_scope_ambiguous` |
@@ -356,6 +356,8 @@ Your MR note is a **consent record**: the mandatory verdict gate (see `GIT-WORKF
 - An abbreviated or conflicting SHA scope, or a verdict from an author outside the roster (verdicts by non-roster accounts fail closed as unknown evidence).
 
 **How to clear after changes:** post a NEW note — latest verdict per reviewer wins (`created_at` order, note-id tie-break). A new push voids prior exact-head verdicts (they bind only the SHA in their scope clause); record a fresh verdict at the new head. If a refusal names your note, fix the shape and re-post; never work around the gate. Withholding verdicts MUST be recorded on the MR itself — a HOLD on a linked issue is not yet visible to the gate (known limitation, §1.9.7).
+
+**MR authors (not reviewers):** status notes are not verdicts. A note written by the MR's own author that classifies only through withheld-phrase prose — a sentence like "No approval or merge action taken." — creates no verdict record (#188): the author cannot approve their own MR, so there is no consent to withhold. This is not a vote and not a bypass: the author's bare `HOLD`/`BLOCKED`/`CHANGES REQUESTED`/`CONDITIONAL` line, any `Verdict: <token>` statement, or any scoped verdict still fails closed as unknown evidence, and every non-author note is classified exactly as before.
 
 ### Agent Session Protocol (MR-Centric Model)
 

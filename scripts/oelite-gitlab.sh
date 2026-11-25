@@ -4904,6 +4904,29 @@ print(sha.lower())
 }
 
 # ---------------------------------------------------------------------------
+# #188: MR author username, read from the same MR JSON the merge path already
+# fetched. Used ONLY to exempt the author's own status notes from the
+# withheld-phrase prose branch of the verdict classifier (authors cannot
+# approve their own MR, so nothing consent-bearing is lost). Prints nothing
+# when the author is missing or malformed — the exemption is then inert and
+# the strict classification applies (fail closed).
+# ---------------------------------------------------------------------------
+mr_merge_author_username() {
+  python3 -c '
+import json, sys
+
+try:
+    response = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+author = response.get("author") if isinstance(response, dict) else None
+username = author.get("username") if isinstance(author, dict) else None
+if isinstance(username, str) and username.strip():
+    sys.stdout.write(username.strip().lower())
+'
+}
+
+# ---------------------------------------------------------------------------
 # #165 (TASK-49-GATE): fail-closed merge preflight gate.
 #
 # Immediately before the merge PUT the wrapper verifies, live:
@@ -5162,6 +5185,18 @@ reject_merge_deletion() {
 #   * Reviewer roster: grace, maya, olivia, marcus, emma (GitLab usernames such
 #     as grace.phanes normalise to grace). A verdict posted by any other author
 #     is unknown evidence and fails closed.
+#   * MR-author status prose (#188, precision fix): when the caller supplies
+#     the MR author via `--mr-author <username>`, a statement whose ONLY
+#     verdict property is a consent-withholding phrase in prose (no leading
+#     verdict token, no scope) is NOT a verdict record — it is the author's
+#     own honest status report ("No approval or merge action taken."). Authors
+#     cannot approve their own MR, so nothing consent-bearing is lost. This
+#     exempts ONLY the WITHHELD_PHRASE prose branch: a bare HOLD/BLOCKED/
+#     CHANGES REQUESTED/CONDITIONAL line, a `Verdict:` statement, or any
+#     scoped verdict from the MR author still classifies and fails closed, and
+#     every other author is classified exactly as before. Without the flag
+#     (or with an unparseable author) the exemption is inert: the strict
+#     pre-#188 classification applies.
 #   * Latest note wins per reviewer (created_at, note-id tie-break); a mixed
 #     note (several distinct verdict tokens, or several records with
 #     inconsistent conditions/scope) is ambiguous and fails closed. Per-note
@@ -5182,6 +5217,10 @@ reject_merge_deletion() {
 #     the PUT and a verdict recorded in that window is invisible to this
 #     read; --expect-sha still binds the PUT to the reviewed head. Manual
 #     consent verification remains in force during rollout.
+#
+# Inputs: `mr_merge_verdict_gate <expected-40-hex-sha> [--mr-author <username>]
+# <page1.json> [page2.json ...]`. `--mr-author` is the MR's API-reported author
+# username (the merge path already fetched it); see the #188 bullet above.
 #
 # Output: `PROCEED`, or `REFUSE verdict <note-id> <reviewer> <verdict>` /
 # `REFUSE verdict_ambiguous <note-id>` / `REFUSE verdict_scope_ambiguous
@@ -5324,12 +5363,27 @@ def parse_ts(value):
     return ts if ts.tzinfo is not None else None
 
 
-def verdicts_in(lines):
+def withheld_prose(statement):
+    """#188: True only when the statement's ONLY verdict property is a
+    consent-withholding phrase in prose — no leading verdict token, hence no
+    token or scope of its own. classify_statement() classifies exactly these
+    as HOLD; for the MR author they are honest status prose ("No approval or
+    merge action taken.", "approval withheld on CI"), not a reviewer's consent
+    record. Token-led statements (`## HOLD`, `Verdict: BLOCKED`) and scoped
+    verdicts are never matched here, so the exemption cannot hide them."""
+    return LEADING.match(statement) is None and WITHHELD_PHRASE.search(statement) is not None
+
+
+def verdicts_in(lines, author_is_mr_author=False):
     """Yield (token, sha, conditions, refusal) per verdict statement found in
     the note's (line, fenced) pairs. Bare `Verdict` labels consume the next
     non-empty line as the statement; inline code spans are masked with a
     sentinel so a backticked `PASS` can never clear; a label embedded in prose
-    (label.start() != 0) marks the statement quoted, so it can never clear."""
+    (label.start() != 0) marks the statement quoted, so it can never clear.
+
+    #188: when `author_is_mr_author` is set, the WITHHELD_PHRASE prose branch
+    yields no record (the MR author's own status prose is not reviewer
+    consent). Every other branch is unchanged."""
     pending = False
     for raw, fenced in lines:
         if fenced:
@@ -5373,11 +5427,24 @@ def verdicts_in(lines):
             # "approval withheld" is an unambiguous consent-withholding phrase
             # even when it is not in the canonical verdict position (house
             # style: "*OFFLINE PASS; approval withheld on CI.*"). Fail closed.
-            yield "HOLD", None, None, None
+            # #188: the MR author's own status prose ("No approval or merge
+            # action taken.") is NOT a consent record — an author cannot
+            # approve their own MR, so nothing consent-bearing is lost by
+            # skipping this prose-only branch for that author. Any token-led
+            # or scoped verdict from the author still reaches the classifier
+            # and refuses exactly as before.
+            if not author_is_mr_author:
+                yield "HOLD", None, None, None
             continue
         else:
             continue
         pending = False
+        # #188: the same withheld-phrase prose exemption for statements that
+        # arrive via the `Verdict:`/bare-label path — classify_statement()
+        # would classify these as HOLD only because WITHHELD_PHRASE matched
+        # (no leading token, no scope). Token/scoped statements are untouched.
+        if author_is_mr_author and withheld_prose(statement):
+            continue
         yield classify_statement(statement, quoted)
     if pending:
         yield None, None, None, "verdict_ambiguous"
@@ -5453,12 +5520,19 @@ def durable(body):
     return False
 
 
-def author_of(note):
-    author = note.get("author") if isinstance(note, dict) else None
-    username = author.get("username") if isinstance(author, dict) else None
+def normalize_username(username):
+    """GitLab username -> role name (grace.phanes / grace@phanes.ltd -> grace).
+    Used for note authors AND for the --mr-author input, so both sides of the
+    #188 author comparison normalise identically."""
     if not isinstance(username, str) or not username:
         return None
     return username.lower().split("@")[0].removesuffix(".phanes")
+
+
+def author_of(note):
+    author = note.get("author") if isinstance(note, dict) else None
+    username = author.get("username") if isinstance(author, dict) else None
+    return normalize_username(username)
 
 
 def page_count(path):
@@ -5479,7 +5553,25 @@ def main():
         return
     if len(args) < 2:
         refuse("verdict_notes_malformed")
-    expected_sha, page_paths = args[0].lower(), args[1:]
+    expected_sha = args[0].lower()
+    # #188: optional --mr-author <username>. The merge path passes the MR's
+    # API-reported author; only that author's WITHHELD_PHRASE prose is
+    # exempted from verdict classification (see withheld_prose()). Absent or
+    # unparseable -> None -> the strict pre-#188 classification applies.
+    mr_author = None
+    page_paths = []
+    index = 1
+    while index < len(args):
+        if args[index] == "--mr-author":
+            if index + 1 >= len(args):
+                refuse("verdict_notes_malformed")
+            mr_author = normalize_username(args[index + 1])
+            index += 2
+            continue
+        page_paths.append(args[index])
+        index += 1
+    if not page_paths:
+        refuse("verdict_notes_malformed")
     notes = []
     for path in page_paths:
         try:
@@ -5509,7 +5601,11 @@ def main():
 
     latest = {}
     for created, note_id, lines, reviewer in ordered:
-        records = list(verdicts_in(lines))
+        # #188: only the MR author's own withheld-phrase prose is exempt; every
+        # other author (including a note author that cannot be resolved) is
+        # classified strictly.
+        author_is_mr_author = mr_author is not None and reviewer == mr_author
+        records = list(verdicts_in(lines, author_is_mr_author))
         if not records:
             continue
         scopes = {sha for _t, sha, _c, _r in records}
@@ -5639,6 +5735,12 @@ cmd_mr_merge() {
   gate_mr_file=$(mktemp) || return 1
   gate_approvals_file=$(mktemp) || return 1
   printf '%s' "$mr_json" > "$gate_mr_file"
+  # #188: the MR author's own status notes are status prose, not reviewer
+  # consent — pass the author down so the verdict classifier can exempt ONLY
+  # that author's withheld-phrase prose. An empty result (missing/malformed
+  # author) leaves the exemption inert (strict classification, fail closed).
+  local gate_mr_author
+  gate_mr_author=$(printf '%s' "$mr_json" | mr_merge_author_username) || gate_mr_author=""
 
   if [[ $allow_failed_pipeline -eq 1 ]]; then
     pipeline_override_arg="allow_failed_pipeline"
@@ -5704,7 +5806,7 @@ cmd_mr_merge() {
     fi
     page=$((page + 1))
   done
-  verdict_verdict=$(mr_merge_verdict_gate "$expected_sha" "$gate_notes_dir"/page-*.json)
+  verdict_verdict=$(mr_merge_verdict_gate "$expected_sha" --mr-author "$gate_mr_author" "$gate_notes_dir"/page-*.json)
   trap - EXIT
   rm -rf "$gate_notes_dir"
   if [[ "$verdict_verdict" != PROCEED ]]; then
