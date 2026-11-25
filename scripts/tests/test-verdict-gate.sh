@@ -603,6 +603,13 @@ notes_page2=""
 notes_full=0
 notes_http=200
 notes_page=0
+# #190c stubs: the reviewer-coverage gate reads the MR diff. Defaults describe
+# a NON-security path with two distinct non-author approvals (grace + felix, no
+# maya) — proving the security-reviewer rule does not fire without cause.
+approvals_fixture=""
+changes_fixture=""
+changes_http=200
+mr_author_fixture=""
 
 api_get() {
   # #172 identity binding: the merge path probes GET /user under the caller's
@@ -621,7 +628,19 @@ api_get() {
   case "$1" in
     */approvals)
       _API_STATUS=200
-      _API_RESPONSE='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+      if [[ -n "$approvals_fixture" ]]; then
+        _API_RESPONSE="$approvals_fixture"
+      else
+        _API_RESPONSE='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+      fi
+      return 0 ;;
+    */changes)
+      _API_STATUS="${changes_http:-200}"
+      if [[ -n "${changes_fixture:-}" ]]; then
+        _API_RESPONSE="$changes_fixture"
+      else
+        _API_RESPONSE='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}'
+      fi
       return 0 ;;
     */notes*)
       notes_page=$((notes_page + 1))
@@ -642,7 +661,7 @@ PY
       return 0 ;;
     *)
       _API_STATUS=200
-      _API_RESPONSE="{\"sha\": \"$server_sha\", \"head_pipeline\": {\"status\": \"$pipeline_status\", \"sha\": \"$pipeline_sha\", \"created_at\": \"2026-11-24T12:00:00Z\"}, \"author\": {\"username\": \"daniel.phanes\"}, \"diff_refs\": {\"head_sha\": \"$server_sha\"}}"
+      _API_RESPONSE="{\"sha\": \"$server_sha\", \"head_pipeline\": {\"status\": \"$pipeline_status\", \"sha\": \"$pipeline_sha\", \"created_at\": \"2026-11-24T12:00:00Z\"}, \"author\": {\"username\": \"${mr_author_fixture:-daniel.phanes}\"}, \"diff_refs\": {\"head_sha\": \"$server_sha\"}}"
       return 0 ;;
   esac
 }
@@ -667,7 +686,7 @@ notes_fixture=$(fixture "$(note 11 2026-11-24T10:00:00Z maya.phanes '## HOLD')")
 notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
 if [[ $RC -ne 0 && "$OUT" == *'active HOLD verdict from maya (note 11)'* && "$OUT" == *'No merge sent.'* ]] &&
-   [[ "$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$MERGE_CALL_LOG")" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999 GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approvals GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=1&sort=asc&order_by=created_at" ]]; then
+   [[ "$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$MERGE_CALL_LOG")" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999 GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approvals GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/changes GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=1&sort=asc&order_by=created_at" ]]; then
   pass "B1 HOLD blocks before the merge PUT (transport sequence exact, no PUT)"
 else
   fail "B1 got rc=$RC calls=$(cat "$MERGE_CALL_LOG") out=$OUT"
@@ -718,7 +737,7 @@ notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA"
 merge_calls="$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$MERGE_CALL_LOG")"
 if [[ $RC -ne 0 && "$OUT" == *'active HOLD verdict from marcus (note 93)'* && "$OUT" == *'No merge sent.'* ]] &&
-   [[ "$merge_calls" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999 GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approvals GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=1&sort=asc&order_by=created_at" ]] &&
+   [[ "$merge_calls" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999 GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approvals GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/changes GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=1&sort=asc&order_by=created_at" ]] &&
    [[ "$merge_calls" != *'PUT:'* ]]; then
   pass "B2b unflagged exact-head HOLD: evaluation ran, no merge PUT reachable"
 else
@@ -938,6 +957,299 @@ for cp in 200b 200c 200d 2060 feff; do
   gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
     "B20 U+$cp leading codepoint does not defeat a scoped PASS"
 done
+
+print ""
+
+# ────────────────────────────────────────────────────────────────────
+# Part B4 — #190/#196: verdict-anchoring, self-author, reviewer coverage
+# ────────────────────────────────────────────────────────────────────
+print "\nPart B4 — #190/#196: verdict anchoring, self-author, coverage pins"
+
+# B21 (#190a, !243 note 130017 EXACT shape): a `Verdict: PASS at <sha>` line
+# followed by a trailing "Approved at the head SHA." prose sentence — the
+# trailing clearing restatement must NOT record a second (ambiguous) verdict.
+F=$(fixture "$(note 130017 2026-11-25T21:28:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA
+
+Reviewed the regex tightening. Root cause verified.
+
+No fail-open introduced:
+- Legitimate keys still pass.
+
+Tests: 43/43 pass. Branch hygiene: single commit.
+
+Approved at the head SHA. No merge, no close.")")
+gate_allows "$(gate_author "$REVIEWED_SHA" ethan.phanes "$F")" \
+  "B21 #190a PASS verdict + trailing 'Approved at the head SHA.' prose proceeds"
+
+# B22 (#190a): an embedded CLEARING restatement after an explicit clean clear
+# (`Verdict: PASS ...` then a later `Verdict: PASS was recorded ...` line) is
+# prose restatement, never a second verdict. Embedded WITHHOLDING tokens (B11)
+# still refuse.
+F=$(fixture "$(note 130075 2026-11-25T21:43:47Z maya.phanes "Verdict: PASS at $REVIEWED_SHA
+
+1. Regression closed.
+
+Verdict: PASS was recorded earlier in this thread.")")
+gate_allows "$(gate_author "$REVIEWED_SHA" ethan.phanes "$F")" \
+  "B22 #190a embedded clearing restatement after a clean clear is prose"
+
+# B23 (#190a guard): a WITHHOLDING token on its own line after a clean clear is
+# NEVER suppressed — the note is still multi-distinct and fails closed.
+F=$(fixture "$(note 220 2026-11-25T21:50:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA
+
+## HOLD pending the runner post-mortem.")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 220' \
+  "B23 #190a trailing HOLD after PASS still fails closed (multi-distinct)"
+
+# B24 (#190b, apex !648 note 129980 shape): after an explicit verdict, a
+# withheld-phrase prose line scoped to a pipeline-pending qualifier is CI
+# commentary, not a second HOLD.
+F=$(fixture "$(note 129980 2026-11-25T21:20:41Z maya.phanes "Verdict: PASS at $REVIEWED_SHA
+
+Mechanical strict PASS. Security disposition only: head pipeline 19879 remains failed at this SHA (runner_system_failure on build jobs), so no approval is cast at this head and this note is not a merge-readiness signal.")")
+gate_allows "$(gate_author "$REVIEWED_SHA" ethan.phanes "$F")" \
+  "B24 #190b pipeline-scoped withhold prose after a verdict is CI commentary"
+
+# B25 (#190b guard): the same withheld phrase WITHOUT a pipeline-pending scope
+# still fails closed after an explicit verdict.
+F=$(fixture "$(note 221 2026-11-25T21:51:00Z maya.phanes "Verdict: PASS at $REVIEWED_SHA
+
+Approval withheld until the security addendum lands.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "B25 #190b unscoped withhold prose after a verdict still fails closed"
+
+# B26 (#190b guard): a note that LEADS with the withheld phrase still
+# withholds exactly as before — the scoping fix only applies after an
+# explicit verdict statement.
+F=$(fixture "$(note 222 2026-11-25T21:52:00Z grace.phanes "Approval withheld on CI: pipeline pending.")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 222 grace HOLD' \
+  "B26 #190b lead withhold phrase unchanged"
+
+# B27 (#196): a roster-member MR author's own verdict statement is excluded
+# from the consent set and surfaced as a SELF_VERDICT record; it neither
+# clears nor blocks. The classifier's first line PROCEEDs (no verdict record)
+# and a SELF_VERDICT marker line names the author's note.
+F=$(fixture "$(note 230 2026-11-25T22:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+OUT27=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT27" == PROCEED* && "$OUT27" == *'SELF_VERDICT 230 grace PASS'* ]]; then
+  pass "B27 #196 roster-author self-PASS is excluded from consent and surfaced as SELF_VERDICT"
+else
+  fail "B27 #196 got: $OUT27"
+fi
+
+# B28 (#196 AC4): the author's own HOLD is likewise excluded — it can neither
+# clear nor BLOCK; it is surfaced as a SELF_VERDICT so the attempt is visible.
+# Independent consent is enforced structurally by the reviewer-coverage gate.
+F=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')")
+OUT28=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT28" == PROCEED* && "$OUT28" == *'SELF_VERDICT 231 grace HOLD'* ]]; then
+  pass "B28 #196 roster-author HOLD is excluded (neither clears nor blocks) and surfaced"
+else
+  fail "B28 #196 got: $OUT28"
+fi
+
+# B29 (#196): a non-author roster verdict is untouched — same note, different
+# author proceeds normally.
+F=$(fixture "$(note 232 2026-11-25T22:02:00Z maya.phanes "Verdict: PASS at $REVIEWED_SHA")")
+gate_allows "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  "B29 #196 non-author reviewer verdict unaffected by the self-author rule"
+
+# B30 (#190c, command-level): exactly ONE distinct non-author approval refuses
+# with approvals_coverage; approvals_required=0 is not sufficient.
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$TMPROOT/none.json"; notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B30 #190c single distinct exact-head approval refuses approvals_coverage (no PUT)"
+else
+  fail "B30 got rc=$RC out=$OUT"
+fi
+
+# B31 (#190c): two approvals where one is the MR author still refuse — the
+# author's own approval does not count toward independent coverage.
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "daniel.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B31 #190c author approval does not satisfy reviewer coverage"
+else
+  fail "B31 got rc=$RC out=$OUT"
+fi
+
+# B32 (#190c): a security-relevant diff path requires the security reviewer
+# among the exact-head approvals.
+changes_fixture='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
+approvals_fixture=""
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *"diff touches the security-relevant path"* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B32 #190c security path without the security reviewer refuses"
+else
+  fail "B32 got rc=$RC out=$OUT"
+fi
+
+# B33 (#190c): the same security path WITH maya among the approvers proceeds.
+changes_fixture='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "maya.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] && grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B33 #190c security path with maya among exact-head approvals proceeds"
+else
+  fail "B33 got rc=$RC out=$OUT"
+fi
+
+# B34 (#190c): unavailable or malformed diff evidence fails closed.
+changes_http=500
+changes_fixture=""
+approvals_fixture=""
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'changed-path evidence unavailable'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B34 #190c changes HTTP failure refuses fail-closed"
+else
+  fail "B34 got rc=$RC out=$OUT"
+fi
+changes_http=200
+changes_fixture='{"changes": "not-a-list"}'
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'changed-path evidence is missing, empty or malformed'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B34 #190c malformed changes payload refuses fail-closed"
+else
+  fail "B34b got rc=$RC out=$OUT"
+fi
+changes_fixture=""
+
+# B35 (#190d): transposed arguments produce the argument-order diagnostic.
+approvals_fixture=""
+OUT=$(cmd_mr_merge 999 grace 2>&1) || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *'[ERROR] argument order: use mr-merge <project> <iid> [agent]'* ]]; then
+  pass "B35 #190d transposed mr-merge args produce the argument-order diagnostic"
+else
+  fail "B35 got rc=$RC out=$OUT"
+fi
+
+# B36 (#190e): the verdict refusal carries the prose-remedy HINT.
+notes_fixture=$(fixture "$(note 240 2026-11-25T22:10:00Z maya.phanes '## HOLD')")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *"prose update does NOT clear a machine-readable verdict"* &&
+      "$OUT" == *"Verdict: PASS at $REVIEWED_SHA"* ]]; then
+  pass "B36 #190e verdict refusal names the bare-restate remedy in the HINT"
+else
+  fail "B36 got rc=$RC out=$OUT"
+fi
+
+# B37 (#196, end-to-end): a roster-member author's self-PASS note is excluded
+# from consent and surfaced as a WARN; with two independent non-author
+# approvals the merge proceeds and the warning is visible.
+mr_author_fixture=grace.phanes
+notes_fixture=$(fixture "$(note 250 2026-11-25T22:20:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+notes_page2=""; notes_full=0
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+merge_run emma --sha "$REVIEWED_SHA"
+mr_author_fixture=""
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
+      "$OUT" == *'verdict_self_author'* && "$OUT" == *'note 250 by grace'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B37 #196 author self-verdict surfaced as WARN; merge proceeds on independent approvals"
+else
+  fail "B37 got rc=$RC out=$OUT"
+fi
+
+# B38 (#197): mr-undraft clears the draft flag with a draft:false PUT and no
+# head change; the response readback confirms draft=false at the same SHA.
+undraft_mr='{"iid":"888","state":"opened","draft":true,"title":"Draft: wrapper verdict gate bundle","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
+undraft_undrafted='{"iid":"888","state":"opened","draft":false,"title":"Draft: wrapper verdict gate bundle","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
+undraft_merged=${undraft_undrafted/'"state":"opened"'/'"state":"merged"'}
+undraft_undraft_log="$TMPROOT/undraft-put.log"
+api_get() {
+  if [[ "$1" == "/user" ]]; then
+    _API_STATUS=200; _API_RESPONSE='{"username":"emma.phanes","id":7}'; return 0
+  fi
+  _API_STATUS=200
+  case "$1" in
+    */merge_requests/888) _API_RESPONSE="$UNDRAFT_MR_STATE" ;;
+    *) _API_RESPONSE="$undraft_mr" ;;
+  esac
+  return 0
+}
+api_put() {
+  if [[ "$1" == */merge_requests/888 ]]; then
+    print -r -- "$3" > "$undraft_undraft_log"
+    _API_STATUS=200
+    _API_RESPONSE="$undraft_undrafted"
+    return 0
+  fi
+  _API_STATUS=500; _API_RESPONSE='{}'; return 0
+}
+UNDRAFT_MR_STATE="$undraft_mr"
+RC=0
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma --expect-sha "$REVIEWED_SHA" 2>&1) || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *'draft flag cleared'* ]] &&
+   [[ "$(cat "$undraft_undraft_log" 2>/dev/null)" == '{"draft": false}' ]]; then
+  pass "B38 #197 mr-undraft sends a draft:false PUT and confirms the readback"
+else
+  fail "B38 got rc=$RC out=$OUT payload=$(cat "$undraft_undraft_log" 2>/dev/null)"
+fi
+
+# B39 (#197): already un-drafted is an idempotent no-op success with NO write.
+UNDRAFT_MR_STATE="$undraft_undrafted"
+: > "$undraft_undraft_log"
+RC=0
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma 2>&1) || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *'already un-drafted'* && ! -s "$undraft_undraft_log" ]]; then
+  pass "B39 #197 already un-drafted is an idempotent success with no PUT"
+else
+  fail "B39 got rc=$RC out=$OUT"
+fi
+
+# B40 (#197): a merged MR refuses naming the state; no PUT.
+UNDRAFT_MR_STATE="$undraft_merged"
+RC=0
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma 2>&1) || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *'is merged; the draft flag cannot be cleared'* ]] && ! -s "$undraft_undraft_log"; then
+  pass "B40 #197 merged MR refuses"
+else
+  fail "B40 got rc=$RC out=$OUT"
+fi
+
+# B41 (#197): head-SHA mismatch refuses fail-closed.
+UNDRAFT_MR_STATE="$undraft_mr"
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma --expect-sha "$OLD_SHA" 2>&1) || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *'head SHA mismatch'* ]] && ! -s "$undraft_undraft_log"; then
+  pass "B41 #197 expect-sha mismatch refuses with no change sent"
+else
+  fail "B41 got rc=$RC out=$OUT"
+fi
+
+# B42 (#197): a caller that is neither the author nor an authorized role
+# refuses before any write.
+OUT=$(cmd_mr_undraft oelite/test/project 888 felix --expect-sha "$REVIEWED_SHA" 2>&1) || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *'neither the MR author'* ]] && ! -s "$undraft_undraft_log"; then
+  pass "B42 #197 unauthorized caller refuses"
+else
+  fail "B42 got rc=$RC out=$OUT"
+fi
+
+# B43 (#197): the MR author (non-emma) is authorized — role name matches the
+# GitLab username after normalization.
+UNDRAFT_MR_STATE="$undraft_mr"
+RC=0
+OUT=$(cmd_mr_undraft oelite/test/project 888 ethan 2>&1) || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *'draft flag cleared'* ]]; then
+  pass "B43 #197 the MR author may clear their own draft flag"
+else
+  fail "B43 got rc=$RC out=$OUT"
+fi
+
+# B44 (#197): --normalize-title strips a GitLab draft prefix in the same PUT.
+undraft_normalize_log="$TMPROOT/undraft-normalize.log"
+UNDRAFT_MR_STATE="$undraft_mr"
+RC=0
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma --normalize-title 2>&1) || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *'draft flag cleared'* ]] &&
+   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("title","").startswith("wrapper verdict") else 1)' "$undraft_undraft_log" 2>/dev/null; then
+  pass "B44 #197 --normalize-title strips the Draft: prefix in the same PUT"
+else
+  fail "B44 got rc=$RC out=$OUT payload=$(cat "$undraft_undraft_log" 2>/dev/null)"
+fi
 
 print ""
 print "Results: $PASS passed, $FAIL failed"

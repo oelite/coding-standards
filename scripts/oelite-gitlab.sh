@@ -77,6 +77,13 @@ mr_merge_validate_agent() {
 }
 
 # Refuse unauthorized declarations before the loader can make startup requests.
+# #190d: argument-order disambiguation. `mr-merge <iid> <agent> ...` puts an
+# integer IID in the project slot and a known agent name in the IID slot; report
+# the correct order instead of a misleading "Unknown agent" diagnostic.
+if [[ "${1:-}" == mr-merge && "${2:-}" =~ ^[1-9][0-9]*$ && -n "${AGENT_IDS[${3:-}]:-}" ]]; then
+  echo "[ERROR] argument order: use mr-merge <project> <iid> [agent]" >&2
+  exit 1
+fi
 if [[ "${1:-}" == mr-merge && -n "${4:-}" && "${4:-}" != -* ]]; then
   mr_merge_validate_agent "$4" "$3" || exit 1
 fi
@@ -3360,6 +3367,195 @@ print(json.dumps(payload))
   fi
 }
 
+# ---------------------------------------------------------------------------
+# #197: sanctioned Draft-flag clear.
+#
+# `mr-update` only sets title/description/target_branch; it never touches the
+# GitLab draft flag, so a fully dispositioned MR could neither be un-drafted
+# through the wrapper nor merged (apex !648). This operation clears ONLY the
+# draft flag: no commit, no new head, no pipeline re-run, so exact-head
+# dispositions and approvals stay valid.
+#
+# Authorization: the caller must be the MR author or an authorized role (emma).
+# The MR state must be open; merged/closed MRs refuse naming the state. An
+# optional --expect-sha guard refuses when the current head differs, failing
+# closed. An MR that is already un-drafted is an idempotent success with a
+# readback and NO write. The title is never rewritten by default (clearing the
+# flag must not disturb the reviewed head's metadata); pass --normalize-title
+# only to strip a GitLab-recognized draft title prefix in the same PUT.
+# ---------------------------------------------------------------------------
+cmd_mr_undraft() {
+  if [[ $# -lt 2 ]]; then
+    echo "[ERROR] usage: mr-undraft <project-path> <mr-iid> [agent] [--expect-sha <full 40-hex SHA>] [--normalize-title]" >&2
+    return 1
+  fi
+  local project_path="$1" mr_iid="$2"
+  shift 2
+  local agent="" expected_sha="" normalize_title=0
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    agent="$1"
+    shift
+  fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --expect-sha|--sha)
+        [[ -z "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha only once" >&2; return 1; }
+        if [[ ! "${2:-}" =~ '^[0-9a-fA-F]{40}$' ]]; then
+          echo "[ERROR] $1 must be a full 40-character hexadecimal SHA-1" >&2
+          return 1
+        fi
+        expected_sha="${2:l}"
+        shift 2 ;;
+      --normalize-title)
+        normalize_title=1
+        shift ;;
+      *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
+    esac
+  done
+  [[ -n "$agent" ]] || agent=emma
+  validate_agent "$agent" || return 1
+  if [[ ! "$mr_iid" =~ '^[1-9][0-9]*$' ]]; then
+    echo "[ERROR] MR IID must be a positive integer" >&2
+    return 1
+  fi
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path") || return 1
+  pat=$(get_pat "$agent") || return 1
+
+  if ! api_get "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
+    echo "[ERROR] MR !$mr_iid could not be fetched (HTTP ${_API_STATUS:-unknown}); the draft state is unverifiable, refusing (fail closed). No change sent." >&2
+    return 1
+  fi
+  local mr_json="$_API_RESPONSE" state author_username draft title head_sha
+  state=$(printf '%s' "$mr_json" | json_scalar state '')
+  author_username=$(printf '%s' "$mr_json" | mr_merge_author_username) || author_username=""
+  draft=$(printf '%s' "$mr_json" | python3 -c '
+import json, sys
+try:
+    mr = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+if not isinstance(mr, dict):
+    sys.exit(0)
+value = mr.get("draft")
+if value is None:
+    value = mr.get("work_in_progress")
+print("true" if value is True else "false" if value is False else "unknown")
+') || draft="unknown"
+  title=$(printf '%s' "$mr_json" | python3 -c '
+import json, sys
+try:
+    mr = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+if isinstance(mr, dict) and isinstance(mr.get("title"), str):
+    sys.stdout.write(mr["title"])
+') || title=""
+  if ! head_sha=$(printf '%s' "$mr_json" | mr_merge_response_sha); then
+    echo "[ERROR] MR !$mr_iid head SHA could not be verified; draft-state readback is untrustworthy (fail closed). No change sent." >&2
+    return 1
+  fi
+
+  case "$state" in
+    opened) : ;;
+    merged|closed)
+      echo "[ERROR] MR !$mr_iid is $state; the draft flag cannot be cleared. No change sent." >&2
+      return 1 ;;
+    *)
+      echo "[ERROR] MR !$mr_iid state is unverifiable ('${state:-unknown}'); refusing (fail closed). No change sent." >&2
+      return 1 ;;
+  esac
+
+  if [[ -z "$author_username" ]]; then
+    echo "[ERROR] MR !$mr_iid author identity is unavailable; authorization cannot be verified (fail closed). No change sent." >&2
+    return 1
+  fi
+  # The agent is a role name (ethan); the MR author is a GitLab username
+  # (ethan.phanes / ethan@phanes.ltd). Normalize the author to the role name
+  # before comparing, mirroring the classifier's normalize_username.
+  local author_role="${author_username%%@*}"
+  author_role="${author_role%.phanes}"
+  if [[ "$agent" != emma && "${author_role:l}" != "$agent" ]]; then
+    echo "[ERROR] mr-undraft refuses: caller $agent is neither the MR author ($author_username) nor an authorized role (emma). No change sent." >&2
+    return 1
+  fi
+
+  if [[ -n "$expected_sha" && "$head_sha" != "$expected_sha" ]]; then
+    echo "[ERROR] MR !$mr_iid head SHA mismatch: expected $expected_sha; observed $head_sha. No change sent (fail closed; no retry, no fallback)." >&2
+    return 1
+  fi
+
+  if [[ "$draft" == "false" ]]; then
+    echo "[OK] MR !$mr_iid is already un-drafted (no state change; idempotent no-op) by $agent"
+    echo "  Draft:      false"
+    echo "  Source SHA: $head_sha"
+    echo "  Title:      $title"
+    return 0
+  fi
+  if [[ "$draft" != "true" ]]; then
+    echo "[ERROR] MR !$mr_iid draft state is unreadable ($draft); refusing (fail closed). No change sent." >&2
+    return 1
+  fi
+
+  local data new_title=""
+  if [[ "$normalize_title" == 1 ]]; then
+    new_title=$(printf '%s' "$title" | python3 -c '
+import re, sys
+title = sys.stdin.read()
+stripped = re.sub(r"^(?:draft[ \t]*[:\-][ \t]*|\[draft\][ \t]*|\(draft\)[ \t]*|wip[ \t]*:[ \t]*|\[wip\][ \t]*)", "", title, flags=re.I)
+sys.stdout.write(stripped if stripped.strip() else title)
+') || new_title="$title"
+    data=$(python3 -c 'import json, sys; print(json.dumps({"draft": False, "title": sys.argv[1]}))' "$new_title")
+  else
+    data='{"draft": false}'
+  fi
+
+  api_put "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" "$data"
+  if [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
+    echo "[ERROR] Failed to clear the draft flag on MR !$mr_iid (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    echo "$_API_RESPONSE" >&2
+    return 1
+  fi
+
+  local rb_draft rb_sha rb_title
+  rb_draft=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    mr = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(mr, dict):
+    sys.exit(1)
+value = mr.get("draft")
+if value is None:
+    value = mr.get("work_in_progress")
+if value is not False:
+    sys.exit(1)
+print("false")
+') || rb_draft="unknown"
+  rb_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || rb_sha=""
+  rb_title=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    mr = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+if isinstance(mr, dict) and isinstance(mr.get("title"), str):
+    sys.stdout.write(mr["title"])
+') || rb_title=""
+  if [[ "$rb_draft" != false || -z "$rb_sha" || "$rb_sha" != "$head_sha" ]]; then
+    echo "[ERROR] MR !$mr_iid draft clear was not confirmed (draft=$rb_draft, head=$rb_sha, expected head=$head_sha); the head must be unchanged. Check mr-status; no retry attempted." >&2
+    return 1
+  fi
+  echo "[OK] MR !$mr_iid draft flag cleared by $agent"
+  echo "  Draft:      false"
+  echo "  Source SHA: $rb_sha"
+  echo "  Title:      ${rb_title:-$title}"
+  return 0
+}
+
 # Resolve open-MR pipeline evidence: the list endpoint on this instance does NOT
 # serialize head_pipeline, so eligibility verdicts come from per-MR GETs. Prints
 # newline-delimited single-MR JSON (JSONL) to stdout; returns 1 on any fetch failure.
@@ -4956,7 +5152,7 @@ if isinstance(username, str) and username.strip():
 # ---------------------------------------------------------------------------
 mr_merge_gate() {
   python3 - "$@" <<'PYGATE'
-import json, re, sys
+import json, os, fnmatch, re, sys
 from datetime import datetime
 
 
@@ -4985,6 +5181,67 @@ def parse_ts(value):
     except ValueError:
         return None
     return None if ts.tzinfo is None else ts
+
+
+def normalize_roster(username):
+    """Approval usernames -> role name, mirroring the verdict gate's
+    normalize_username (maya.phanes / maya@phanes.ltd -> maya) so configured
+    security reviewers compare identically to note authors."""
+    if not isinstance(username, str) or not username:
+        return ""
+    return username.strip().lower().split("@")[0].removesuffix(".phanes")
+
+
+# #190c: security-relevant diff paths. Configurable so a repo can widen the
+# surface without a wrapper change; defaults cover credentials, auth, scanner
+# tooling and the shared-stack scripts.
+DEFAULT_SECURITY_PATTERNS = (
+    "*secret*", "*auth*", "*credential*", "*scanner*",
+    "infrastructure/oelite-stack/scripts/*",
+)
+
+
+def security_patterns():
+    raw = os.environ.get("OELITE_SECURITY_PATH_PATTERNS", "")
+    patterns = [part.strip() for part in re.split(r"[,\n]", raw) if part.strip()]
+    return tuple(patterns) if patterns else DEFAULT_SECURITY_PATTERNS
+
+
+def security_reviewers():
+    raw = os.environ.get("OELITE_SECURITY_REVIEWERS", "maya")
+    reviewers = [normalize_roster(part.strip()) for part in re.split(r"[,\n]", raw)]
+    reviewers = [name for name in reviewers if name]
+    return tuple(reviewers) if reviewers else ("maya",)
+
+
+def changed_paths(changes):
+    """Extract the changed paths from the /changes payload. Both new_path and
+    old_path are checked so a rename away from a security path is still caught.
+    Malformed or empty evidence fails closed."""
+    if not isinstance(changes, dict):
+        refuse("changes_malformed")
+    items = changes.get("changes")
+    if not isinstance(items, list) or not items:
+        refuse("changes_empty" if isinstance(items, list) else "changes_malformed")
+    paths = []
+    for item in items:
+        if not isinstance(item, dict):
+            refuse("changes_malformed")
+        for key in ("new_path", "old_path"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value:
+                refuse("changes_malformed")
+            paths.append(value)
+    return paths
+
+
+def matching_security_path(paths):
+    for path in paths:
+        lowered = path.lower()
+        for pattern in security_patterns():
+            if fnmatch.fnmatch(lowered, pattern.lower()):
+                return path
+    return None
 
 
 def main():
@@ -5067,6 +5324,22 @@ def main():
             "approved_at=" + (approved_at.isoformat() if approved_at else "unknown"),
             "head_pipeline_created_at=" + pipeline_created.isoformat(),
         )
+    # #190c reviewer-coverage gate. approvals_required is never sufficient: the
+    # contract requires at least TWO DISTINCT non-author approvals bound to the
+    # exact head, and — when the MR diff touches a security-relevant path — the
+    # configured security reviewer among those approvals. Paths/patterns and the
+    # reviewer are configurable so a repo can widen the security surface without
+    # a wrapper change (OELITE_SECURITY_PATH_PATTERNS, OELITE_SECURITY_REVIEWERS).
+    fresh_names = sorted({normalize_roster(name) for name, _ts in fresh})
+    if len(fresh_names) < 2:
+        refuse("approvals_coverage", str(len(fresh_names)),
+               ",".join(fresh_names) if fresh_names else "none")
+    changes = load(sys.argv[4])
+    matched = matching_security_path(changed_paths(changes))
+    if matched is not None:
+        reviewers = security_reviewers()
+        if not (set(fresh_names) & set(reviewers)):
+            refuse("approvals_security_reviewer", matched, ",".join(reviewers))
     print("PROCEED")
 
 
@@ -5120,6 +5393,25 @@ mr_merge_gate_refuse() {
       echo "[HINT] The approver must re-approve the current head: oelite-gitlab.sh mr-unapprove <project-path> $mr_iid <agent> && oelite-gitlab.sh mr-approve <project-path> $mr_iid <agent>" >&2 ;;
     REFUSE\ author_unknown)
       echo "[ERROR] MR !$mr_iid author identity is unavailable; approver independence cannot be verified (fail closed). No merge sent." >&2 ;;
+    REFUSE\ changes_http*)
+      echo "[ERROR] MR !$mr_iid changed-path evidence unavailable ${verdict#REFUSE changes_http}; the security-path coverage requirement cannot be evaluated (fail closed). No merge sent." >&2
+      echo "[HINT] Check mr-status; if the MR diff remains unreadable the merge cannot proceed." >&2 ;;
+    REFUSE\ changes_malformed|REFUSE\ changes_empty)
+      echo "[ERROR] MR !$mr_iid changed-path evidence is missing, empty or malformed (${verdict#REFUSE }); reviewer coverage cannot be verified (fail closed). No merge sent." >&2 ;;
+    REFUSE\ approvals_coverage\ *)
+      local coverage_detail covered approvers
+      coverage_detail="${verdict#REFUSE approvals_coverage }"
+      covered="${coverage_detail%% *}"
+      approvers="${coverage_detail#* }"
+      echo "[ERROR] MR !$mr_iid has only $covered distinct exact-head non-author approval(s) (${approvers:-none}); the merge gate requires >= 2 distinct non-author approvals bound to the reviewed SHA $expected_sha (#190). approvals_required=0 is not sufficient. No merge sent." >&2
+      echo "[HINT] Record a second independent exact-head approval: oelite-gitlab.sh mr-approve <project-path> $mr_iid <agent>" >&2 ;;
+    REFUSE\ approvals_security_reviewer\ *)
+      local security_detail security_path required_reviewers
+      security_detail="${verdict#REFUSE approvals_security_reviewer }"
+      security_path="${security_detail%% *}"
+      required_reviewers="${security_detail#* }"
+      echo "[ERROR] MR !$mr_iid diff touches the security-relevant path '$security_path'; the security reviewer (${required_reviewers:-maya}) must be among the exact-head approvals (#190). No merge sent." >&2
+      echo "[HINT] Have the security reviewer approve the current head: oelite-gitlab.sh mr-approve <project-path> $mr_iid ${required_reviewers%%,*}" >&2 ;;
     *)
       echo "[ERROR] MR !$mr_iid merge preflight could not be evaluated ($verdict); refusing (fail closed). No merge sent." >&2 ;;
   esac
@@ -5210,6 +5502,28 @@ reject_merge_deletion() {
 #     multi-verdict resolution: ANY multi-distinct-verdict note is ambiguous ->
 #     refuse (chosen over per-reviewer latest-wins-within-one-note; reviewers
 #     must post ONE verdict per note, per the #174 hygiene rule).
+#   * Line anchoring (#190a). Verdict detection is anchored on the
+#     statement-leading position. Once a note has produced an explicit clean
+#     clearing statement, a later clearing-token line — whether line-initial
+#     ("Approved at the head SHA.") or embedded in a `Verdict:` label — is
+#     prose restatement, not a second verdict. This is the !243 note
+#     130017/130075 shape: a `Verdict: PASS at <sha>` line followed by a
+#     trailing "Approved at the head SHA. No merge, no close." sentence used to
+#     record a second, ambiguous record and made the note un-clearable. A
+#     later WITHHOLDING token is never suppressed, so a PASS/HOLD mix still
+#     fails closed as multi-distinct.
+#   * Pipeline-pending withhold scoping (#190b). Once a note has produced an
+#     explicit verdict statement, a withheld-phrase prose line that is
+#     explicitly scoped to a pipeline-pending qualifier ("... head pipeline
+#     remains failed ... so no approval is cast at this head", apex !648 note
+#     129980) is commentary on CI state, not a second HOLD. A note that LEADS
+#     with a withhold phrase still withholds.
+#   * Self-author refusal (#196). A roster member who authored the MR cannot
+#     be the consenting reviewer for their own MR: their verdict statements are
+#     excluded from the reviewer verdict set (they neither clear nor withhold)
+#     and surfaced as `SELF_VERDICT <note-id> <reviewer> <token>` records. The
+#     reviewer-coverage gate (#190) independently requires distinct non-author
+#     exact-head approvals, so a self-verdict can never satisfy consent.
 #   * `Superseded:` / `[superseded]` withdraw only as affirmative, line-anchored
 #     markers (B4 unchanged); `Durable: yes` / `[durable]` makes a verdict
 #     non-withdrawable by a superseded marker (W6, unchanged); a later verdict
@@ -5229,7 +5543,9 @@ reject_merge_deletion() {
 # <page1.json> [page2.json ...]`. `--mr-author` is the MR's API-reported author
 # username (the merge path already fetched it); see the #188 bullet above.
 #
-# Output: `PROCEED`, or `REFUSE verdict <note-id> <reviewer> <verdict>` /
+# Output: `PROCEED` (optionally followed by one `SELF_VERDICT <note-id>
+# <reviewer> <token>` line per excluded self-author verdict, #196), or
+# `REFUSE verdict <note-id> <reviewer> <verdict>` /
 # `REFUSE verdict_ambiguous <note-id>` / `REFUSE verdict_scope_ambiguous
 # <note-id>` / `REFUSE verdict_conditional_undischarged <note-id> <reviewer>` /
 # `REFUSE verdict_unknown_reviewer <note-id> <reviewer>` /
@@ -5262,6 +5578,17 @@ HEX_SHA = r"[0-9a-f]{40}"
 SCOPE = re.compile(r"^ at (?:exact head )?(?P<sha>" + HEX_SHA + r")(?P<tail>\.?|:.*)$", re.I)
 SCOPE_START = re.compile(r"^ at (?:exact head\b|[0-9a-f]{7,}\b)", re.I)
 WITHHELD_PHRASE = re.compile(r"\b(?:withheld|no approval|not approved|without approval)\b", re.I)
+# #190b: a consent-withholding phrase that is explicitly scoped to a
+# pipeline-pending qualifier (a red/queued/unfinished pipeline) is a statement
+# about CI state, not a second verdict. Only consulted AFTER the note has
+# already produced an explicit verdict statement, so a note that LEADS with a
+# withhold phrase still withholds exactly as before.
+PIPELINE_PENDING = re.compile(
+    r"(?i)(?:\b(?:pipeline|ci)\b[^.\n]{0,200}?\b(?:fail(?:ed|ing|s)?|red|pending|running|awaiting"
+    r"|not[ \t]+(?:green|successful|passed))\b"
+    r"|\b(?:fail(?:ed|ing|s)?|red|pending|running)\b[^.\n]{0,200}?\b(?:pipeline|ci)\b"
+    r"|\b(?:until|while|pending|awaiting|waiting[ \t]+(?:on|for))\b[^.\n]{0,200}?\b(?:pipeline|ci)\b"
+    r"|\b(?:pipeline|ci)\b[ \t]+(?:is[ \t]+)?not[ \t]+green\b)")
 NEGATION = re.compile(
     r"(?i)\b(?:not|no|never|cannot|can't|don't|doesn't|didn't|won't|wouldn't|isn't"
     r"|aren't|wasn't|weren't|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|deny|denies"
@@ -5411,8 +5738,27 @@ def verdicts_in(lines, author_is_mr_author=False):
 
     #188: when `author_is_mr_author` is set, the WITHHELD_PHRASE prose branch
     yields no record (the MR author's own status prose is not reviewer
-    consent). Every other branch is unchanged."""
+    consent). Every other branch is unchanged.
+
+    #190a (line anchoring): a CLEARING token only opens a verdict at the
+    statement-leading position. Once a note has produced an explicit clean
+    clear, a later clearing-token line (line-initial OR embedded in a
+    `Verdict:` label) is a restatement in prose, not a second verdict — the
+    !243 note 130017/130075 shape, a `Verdict: PASS at <sha>` line followed by
+    "Approved at the head SHA." That trailing sentence used to record a second
+    (ambiguous) record and make the note un-clearable. A later WITHHOLDING
+    token is never suppressed, so a mixed PASS/HOLD note still fails closed as
+    multi-distinct.
+
+    #190b (pipeline-pending scoping): once a note has produced an explicit
+    verdict statement, a withheld-phrase prose line that is explicitly scoped
+    to a pipeline-pending qualifier ("... pipeline remains failed ... so no
+    approval is cast at this head", apex !648 note 129980) is a CI-qualified
+    statement, not a second HOLD. A note that LEADS with a withhold phrase is
+    classified exactly as before."""
     pending = False
+    seen_clear = False
+    explicit_seen = False
     for raw, fenced in lines:
         if fenced:
             if pending:
@@ -5444,6 +5790,13 @@ def verdicts_in(lines, author_is_mr_author=False):
             # an embedded statement can withhold but never clear.
             if label.start() != 0 and not LEADING.match(statement):
                 continue
+            if label.start() != 0:
+                # #190a: an embedded CLEARING restatement is prose after an
+                # explicit clear — never a second verdict. Embedded
+                # WITHHOLDING tokens stay quoted statements (B11).
+                embedded = LEADING.match(statement)
+                if " ".join(embedded[1].upper().split()) in CLEARING and seen_clear:
+                    continue
             quoted |= label.start() != 0
         elif pending or LEADING.match(visible):
             statement = visible
@@ -5455,6 +5808,11 @@ def verdicts_in(lines, author_is_mr_author=False):
             # "approval withheld" is an unambiguous consent-withholding phrase
             # even when it is not in the canonical verdict position (house
             # style: "*OFFLINE PASS; approval withheld on CI.*"). Fail closed.
+            # #190b: if the note already carries an explicit verdict and this
+            # line scopes the withhold to a pipeline-pending qualifier, it is
+            # commentary about CI, not a second verdict.
+            if explicit_seen and PIPELINE_PENDING.search(text):
+                continue
             # #188: the MR author's own status prose ("No approval or merge
             # action taken.") is NOT a consent record — an author cannot
             # approve their own MR, so nothing consent-bearing is lost by
@@ -5463,6 +5821,7 @@ def verdicts_in(lines, author_is_mr_author=False):
             # and refuses exactly as before.
             if not author_is_mr_author:
                 yield "HOLD", None, None, None
+                explicit_seen = True
             continue
         else:
             continue
@@ -5473,7 +5832,20 @@ def verdicts_in(lines, author_is_mr_author=False):
         # (no leading token, no scope). Token/scoped statements are untouched.
         if author_is_mr_author and withheld_prose(statement):
             continue
-        yield classify_statement(statement, quoted)
+        token, sha, conditions, refusal = classify_statement(statement, quoted)
+        # #190a: after an explicit clean clear, ANY later clearing-token line
+        # — whether its tail is empty, scope-like prose, or otherwise
+        # ambiguous — is prose restatement, never a second verdict. A
+        # WITHHOLDING token is never suppressed, so a PASS/HOLD mix still
+        # fails closed as multi-distinct.
+        if token in CLEARING and seen_clear:
+            continue
+        if refusal is None and token in CLEARING:
+            seen_clear = True
+            explicit_seen = True
+        elif refusal is None:
+            explicit_seen = True
+        yield token, sha, conditions, refusal
     if pending:
         yield None, None, None, "verdict_ambiguous"
 
@@ -5628,6 +6000,10 @@ def main():
     ordered.sort(key=lambda item: (item[0], item[1] if isinstance(item[1], int) else 0))
 
     latest = {}
+    # #196: roster-member MR authors' own verdict statements are excluded from
+    # the reviewer verdict set and surfaced as SELF_VERDICT records so that
+    # author self-approval can never clear (or block) a gate silently.
+    self_verdicts = []
     for created, note_id, lines, reviewer in ordered:
         # #188: only the MR author's own withheld-phrase prose is exempt; every
         # other author (including a note author that cannot be resolved) is
@@ -5635,6 +6011,17 @@ def main():
         author_is_mr_author = mr_author is not None and reviewer == mr_author
         records = list(verdicts_in(lines, author_is_mr_author))
         if not records:
+            continue
+        if author_is_mr_author and reviewer in ROSTER:
+            # #196: an author who is also on the reviewer roster cannot be the
+            # consenting reviewer for their own MR (#238: grace.phanes authored
+            # and cleared the same MR). Their statements neither clear nor
+            # withhold; they are reported so the attempt is visible, and the
+            # reviewer-coverage gate requires independent exact-head approvals.
+            tokens_seen = sorted({token for token, _s, _c, _r in records if token})
+            self_verdicts.append((str(note_id) if note_id is not None else "unknown",
+                                  reviewer,
+                                  " ".join(tokens_seen) if tokens_seen else "ambiguous"))
             continue
         scopes = {sha for _t, sha, _c, _r in records}
         if len(scopes) == 1 and None not in scopes and expected_sha not in scopes:
@@ -5682,6 +6069,8 @@ def main():
         refuse("verdict", note_id or "unknown", reviewer, token)
 
     print("PROCEED")
+    for self_note, self_reviewer, self_tokens in self_verdicts:
+        print("SELF_VERDICT", self_note, self_reviewer, self_tokens)
 
 
 try:
@@ -5702,6 +6091,15 @@ cmd_mr_merge() {
   reject_merge_deletion "$@" || return 1
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
+  # #190d: argument-order disambiguation — an integer in the project slot with
+  # a known agent name in the IID slot means the caller transposed the order
+  # (`mr-merge <iid> <agent> ...`). Report the correct order instead of a
+  # misleading "Unknown agent" diagnostic. Checked BEFORE the IID shape so the
+  # transposed call is never reported as a malformed IID.
+  if [[ "$project_path" =~ ^[1-9][0-9]*$ && -n "${AGENT_IDS[$mr_iid]:-}" ]]; then
+    echo "[ERROR] argument order: use mr-merge <project> <iid> [agent]" >&2
+    return 1
+  fi
   [[ "$mr_iid" =~ '^[1-9][0-9]*$' ]] || { echo "[ERROR] MR IID must be a positive integer" >&2; return 1; }
   shift 2
   if [[ $# -gt 0 && "$1" != -* ]]; then
@@ -5759,9 +6157,10 @@ cmd_mr_merge() {
   # #165 fail-closed preflight: exact-head CI, then an independent approval
   # bound to the current head, both verified live at merge time. Evidence is
   # never assumed from approvals_required=0 or the approved boolean.
-  local mr_json="$_API_RESPONSE" gate_mr_file gate_approvals_file verdict
+  local mr_json="$_API_RESPONSE" gate_mr_file gate_approvals_file gate_changes_file verdict
   gate_mr_file=$(mktemp) || return 1
   gate_approvals_file=$(mktemp) || return 1
+  gate_changes_file=$(mktemp) || return 1
   printf '%s' "$mr_json" > "$gate_mr_file"
   # #188: the MR author's own status notes are status prose, not reviewer
   # consent — pass the author down so the verdict classifier can exempt ONLY
@@ -5775,7 +6174,7 @@ cmd_mr_merge() {
   fi
   verdict=$(mr_merge_gate ci "$gate_mr_file" "$pipeline_override_arg")
   if [[ "$verdict" != PROCEED* ]]; then
-    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file"
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
     return 1
   fi
   if [[ "$verdict" == *'failed_override'* ]]; then
@@ -5783,17 +6182,26 @@ cmd_mr_merge() {
   fi
 
   if ! api_get "$endpoint/approvals" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
-    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "REFUSE approvals_http (HTTP ${_API_STATUS:-unknown})" "$gate_mr_file" "$gate_approvals_file"
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "REFUSE approvals_http (HTTP ${_API_STATUS:-unknown})" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
     return 1
   fi
   printf '%s' "$_API_RESPONSE" > "$gate_approvals_file"
 
-  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file")
-  if [[ "$verdict" != PROCEED ]]; then
-    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file"
+  # #190c reviewer-coverage evidence: the MR diff must be read to decide
+  # whether the security-relevant path rule applies. Malformed or unavailable
+  # diff evidence fails closed.
+  if ! api_get "$endpoint/changes" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "REFUSE changes_http (HTTP ${_API_STATUS:-unknown})" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
     return 1
   fi
-  rm -f "$gate_mr_file" "$gate_approvals_file"
+  printf '%s' "$_API_RESPONSE" > "$gate_changes_file"
+
+  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file")
+  if [[ "$verdict" != PROCEED ]]; then
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
+    return 1
+  fi
+  rm -f "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
 
   # #173 verdict gate (mandatory): latest named verdict per reviewer at the
   # reviewed SHA. Fail closed on HOLD/BLOCKED/CHANGES REQUESTED/CONDITIONAL
@@ -5837,7 +6245,7 @@ cmd_mr_merge() {
   verdict_verdict=$(mr_merge_verdict_gate "$expected_sha" --mr-author "$gate_mr_author" "$gate_notes_dir"/page-*.json)
   trap - EXIT
   rm -rf "$gate_notes_dir"
-  if [[ "$verdict_verdict" != PROCEED ]]; then
+  if [[ "$verdict_verdict" != PROCEED* ]]; then
     local blocking_id blocking_reviewer blocking_verdict
     blocking_id=$(printf '%s' "$verdict_verdict" | awk '{print $3}')
     blocking_reviewer=$(printf '%s' "$verdict_verdict" | awk '{print $4}')
@@ -5845,7 +6253,8 @@ cmd_mr_merge() {
     case "$verdict_verdict" in
       REFUSE\ verdict\ *)
         echo "[ERROR] MR !$mr_iid has an active $blocking_verdict verdict from $blocking_reviewer (note $blocking_id) at the reviewed SHA $expected_sha; the merge is not authorized. No merge sent." >&2
-        echo "[HINT] Obtain an explicit authorization note that postdates note $blocking_id and names $blocking_reviewer, the verdict $blocking_verdict and the reviewed SHA $expected_sha, or have $blocking_reviewer record a clearing verdict at this head." >&2 ;;
+        echo "[HINT] Obtain an explicit authorization note that postdates note $blocking_id and names $blocking_reviewer, the verdict $blocking_verdict and the reviewed SHA $expected_sha, or have $blocking_reviewer record a clearing verdict at this head." >&2
+        echo "[HINT] A prose update does NOT clear a machine-readable verdict (#190e, !242 note 129913 vs 130145): the remedy is a bare 'Verdict: PASS at $expected_sha' line as $blocking_reviewer's LATEST note." >&2 ;;
       REFUSE\ verdict_conditional_undischarged\ *)
         echo "[ERROR] MR !$mr_iid has an active CONDITIONAL verdict from $blocking_reviewer (note $blocking_id) whose condition(s) are not discharged at the reviewed SHA $expected_sha; a CONDITIONAL verdict may only be cleared by an authorization that names the verdict note, the reviewer, the verdict token, the reviewed SHA, each condition and its discharge evidence (fail closed). No merge sent." >&2
         echo "[HINT] Record: AUTHORIZATION: clears $blocking_reviewer CONDITIONAL note $blocking_id at $expected_sha; discharge <condition> => <evidence>[; discharge <condition> => <evidence> ...] — one clause per condition, authored by $blocking_reviewer or emma." >&2 ;;
@@ -5866,7 +6275,19 @@ cmd_mr_merge() {
     esac
     return 1
   fi
-
+  # #196: a roster-member author's own verdict statements are excluded from the
+  # consent set by the classifier; surface them explicitly so a self-clear
+  # attempt is never silent. The reviewer-coverage gate above independently
+  # requires distinct non-author approvals, so this verdict cannot satisfy
+  # consent.
+  if printf '%s\n' "$verdict_verdict" | grep -q '^SELF_VERDICT '; then
+    local self_line
+    while IFS= read -r self_line; do
+      [[ "$self_line" == SELF_VERDICT\ * ]] || continue
+      set -- ${=self_line}
+      echo "[WARN] MR !$mr_iid carries a self-author verdict (verdict_self_author): note ${2:-unknown} by ${3:-unknown} states ${4:-ambiguous} on the author's own MR; it is NOT counted as reviewer consent (#196)." >&2
+    done <<< "$verdict_verdict"
+  fi
   # Only the SHA on the PUT can guard against a push after the read above.
   # The validated hex SHA needs no JSON escaping.
   data=$(printf '{"sha": "%s", "should_remove_source_branch": false, "squash": false, "auto_merge": false}' "$expected_sha")
@@ -7446,7 +7867,15 @@ COMMANDS:
     other than the MR author whose approved_at is not older than the head
     pipeline's creation. Zero recorded approvals, author-only approvals, and
     missing or unreadable evidence refuse; approvals_required=0 and the
-    approved flag are never treated as approval (#165). A definitively
+    approved flag are never treated as approval (#165). Reviewer coverage
+    (#190) is then enforced: at least TWO DISTINCT non-author approvals bound
+    to the exact reviewed head are required, and when the MR diff touches a
+    security-relevant path (default globs *secret*, *auth*, *credential*,
+    *scanner*, infrastructure/oelite-stack/scripts/*; override with
+    OELITE_SECURITY_PATH_PATTERNS) the security reviewer (maya by default;
+    override with OELITE_SECURITY_REVIEWERS) must be among the exact-head
+    approvals. A refusal names approvals_coverage or approvals_security_reviewer
+    and never relies on approvals_required. A definitively
     FAILED head pipeline merges only with the explicit
     --i-understand-failed-pipeline override (#138); that override is
     status-axis-only — the failed pipeline must still be bound to the exact
@@ -7514,6 +7943,19 @@ COMMANDS:
     conflicting, or unavailable protection evidence are refused. No protected-
     target override is supported.
     Example: oelite-gitlab.sh mr-update uranus/origin-auth 420 isabella "fix: new title" "New description"
+
+  mr-undraft <project-path> <mr-iid> [agent] [--expect-sha <full 40-hex SHA>] [--normalize-title]
+    Clear the GitLab Draft flag on a merge request (#197). Unlike mr-update,
+    which never touches the draft flag, this clears ONLY the draft flag — no
+    commit, no new head, no pipeline re-run — so exact-head dispositions and
+    approvals stay valid. The caller must be the MR author or an authorized
+    role (emma); merged/closed MRs refuse naming the state. An optional
+    --expect-sha guard refuses on head mismatch (fail closed). An already
+    un-drafted MR is an idempotent success with a readback and no write. The
+    title is never rewritten by default; --normalize-title strips only a
+    GitLab-recognized draft prefix (Draft:/[Draft]/(Draft)/WIP:/[WIP]) in the
+    same PUT.
+    Example: oelite-gitlab.sh mr-undraft oelite/jupiter/apex 648 emma --expect-sha <reviewed-sha>
 
   mr-reviewer <project-path> <mr-iid> <agent> <reviewer>...
     Add one or more reviewers to an MR (reviewer agents resolved via registry).
@@ -7802,6 +8244,7 @@ case "$command" in
   mr-approve)     cmd_mr_approve "$@" ;;
   mr-unapprove)   cmd_mr_unapprove "$@" ;;
   mr-update)      cmd_mr_update "$@" ;;
+  mr-undraft)     cmd_mr_undraft "$@" ;;
   mr-reviewer)    cmd_mr_reviewer "$@" ;;
   mr-status)      cmd_mr_status "$@" ;;
   mr-approvals)   cmd_mr_approvals "$@" ;;
