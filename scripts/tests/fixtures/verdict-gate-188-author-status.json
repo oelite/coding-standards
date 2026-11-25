@@ -1,0 +1,16 @@
+[
+  {
+    "id": 125232,
+    "system": false,
+    "created_at": "2026-11-25T00:38:55.973Z",
+    "author": {"username": "daniel.phanes"},
+    "body": "Verification at exact head 696a6e9beca0722f93f1044dbee5b91660ffb2e0: pipeline #19523 is success. Local targeted tests passed: SmsTemplatesControllerTests 43/43; SmsTemplateServiceTests 11/11. Please provide fresh exact-head reviews at this SHA: maya (security), grace (code), marcus (architecture), and olivia (QA). No approval or merge action taken."
+  },
+  {
+    "id": 125299,
+    "system": false,
+    "created_at": "2026-11-25T00:44:00.000Z",
+    "author": {"username": "grace.phanes"},
+    "body": "## PASS"
+  }
+]
