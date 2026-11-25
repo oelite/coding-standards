@@ -103,9 +103,18 @@ scan-session-secrets:
     - if: '$CI_COMMIT_BRANCH == "develop"'
   timeout: 10m
   interruptible: true
-  # Fail-closed: both input directories are wired (transcripts empty by
-  # configuration; artifacts carry the MR-introduced files).  No allow-failure
-  # exemption: a scanner failure (exit 1) blocks the pipeline.
+  # ── Fail-soft until an input producer is wired ─────────────────────────
+  # The scanner's fail-closed input guards still fire when the producer
+  # contract is not satisfied (issue #150, note 126694: the in-job input
+  # wiring removed this flag without an input producer, so the job exits 2
+  # on its fail-closed input guards and bricks every MR/develop pipeline).
+  # This flag is deliberately fail-soft: the job still runs, records its
+  # failure visibly in the security stage and the pipeline UI, but does not
+  # block the pipeline. The scanner's own fail-closed semantics (nonzero
+  # exit on missing/invalid inputs when invoked) are unchanged by this flag.
+  # ⚠️ TRACKED REQUIREMENT: the change that wires the input producer MUST
+  # remove this line in the same MR, making the job blocking again.
+  allow_failure: true
 
 # -----------------------------------------------------------------------------
 # UAT integration auth template (V2, TASK-99) — DOCUMENTED PATTERN, NON-BLOCKING
