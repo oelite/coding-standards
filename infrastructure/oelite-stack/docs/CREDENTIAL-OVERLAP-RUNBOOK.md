@@ -4,7 +4,7 @@
 **Owner**: Ethan · **Mandatory reviews**: Maya (security), Marcus (architecture)
 **Derived from**: Nexus #140 notes 80000 / 80056 / 80061, matrix 80023; coordinated under Nexus #119
 **Helper**: `scripts/credential-overlap.sh` (gates / plan / fingerprint)
-**Tests**: `scripts/tests/test-credential-overlap.sh`, `scripts/tests/test-credential-fingerprint.sh`
+**Tests**: `scripts/tests/test-credential-overlap.sh`, `scripts/tests/test-credential-fingerprint.sh`, `scripts/tests/test-redis-acl-dual-identity.sh`
 
 ---
 
@@ -124,6 +124,32 @@ ACL users (policy per `docs/UAT-REDIS-ACL-MIGRATION.md`).
 dual-identity path** (a second ACL user coexisting with the legacy identity).
 If that path does not exist, execution is **blocked until it exists** — the gate
 refuses without `acl-dual-identity.txt`. A requirepass rewrite is not overlap.
+
+**Implementation state (UAT shared Redis, verified 2026-11-25; coding-standards
+#108 Phase 0/1 via !133)**: the dual-identity path is the **ACL-file
+multi-identity mechanism** — `redis-prod` runs `--aclfile /etc/redis/users.acl`
+mounted read-only from Secret `redis-prod-acl`, and the server carries N
+simultaneous authenticated identities. During a rotation window the two
+identities are the **pre-rotation identity** (the "legacy" identity of that
+rotation) plus the **replacement** provisioned via `ACL SETUSER` / an added
+aclfile line; both authenticate concurrently until cutover completes.
+
+- The legacy `default`/requirepass identity is **disabled and revoked** (Phase 3
+  of `docs/UAT-REDIS-ACL-MIGRATION.md`, authorized by Maya security sign-off in
+  oelite/uranus/orion#145 notes 90935/90941, rotation evidence orion#150 note
+  90824). It must **not** be re-enabled; in any future rotation the "legacy
+  identity" slot is the pre-rotation project ACL identity.
+- `ACL SETUSER` applies immediately in-memory and never disrupts existing
+  connections; in-memory ACL state is **lost on pod recreation**, so a
+  SETUSER-only change must be written back to Secret `redis-prod-acl` and re-read
+  via a coordinated rollout restart (data-preserving: AOF load, wait for PING,
+  auto-rollback on auth failure — see `scripts/uat-redis-acl-phase0-1-orion.sh`).
+- Redis 8.8 aclfile requires plaintext `>password` tokens; `#hash` re-auth is
+  rejected after aclfile load (WRONGPASS).
+- Evidence artifact `acl-dual-identity.txt` is operator-local (gitignored
+  `clusters/<ENV>/evidence/`); regenerate from the live stack with
+  `scripts/uat-redis-acl-dual-identity-evidence.sh` (read-only probes,
+  fingerprints only).
 
 **Fresh-connection rejection vs existing-connection invalidation**:
 
@@ -311,4 +337,4 @@ Abort the procedure and invoke §12 rollback when any of:
 
 - `./scripts/credential-overlap.sh gates --service <svc> --inventory <f> --evidence-dir <d> --maintenance-window-approved` → `GATES PASSED` only when every §2 prerequisite is present; otherwise it refuses naming each gap.
 - `./scripts/credential-overlap.sh plan ...` → prints consumer cutover order, procedure summary, stop conditions, rollback semantics; mutates nothing.
-- `bash scripts/tests/test-credential-overlap.sh && bash scripts/tests/test-credential-fingerprint.sh` → offline regression suites (synthetic values; no service contact, no `.env`).
+- `bash scripts/tests/test-credential-overlap.sh && bash scripts/tests/test-credential-fingerprint.sh && bash scripts/tests/test-redis-acl-dual-identity.sh` → offline regression suites (synthetic values; no service contact, no `.env`).
