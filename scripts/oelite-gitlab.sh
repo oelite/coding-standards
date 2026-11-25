@@ -62,6 +62,25 @@ if [[ "${1:-}" == approvals-set ]]; then
   ( typeset -a keys=() desired=(); approvals_set_parse_args "${@[2,-1]}" ) || exit 1
 fi
 
+mr_merge_validate_agent() {
+  local agent="$1" mr_iid="$2"
+  if [[ -z "${AGENT_IDS[$agent]:-}" ]]; then
+    echo "[ERROR] Unknown agent: $agent" >&2
+    echo "Valid agents: ${(j:, :)ALL_AGENTS}" >&2
+    return 1
+  fi
+  if [[ "$agent" != emma ]]; then
+    echo "[ERROR] mr-merge is Emma-only (issue #138): '$agent' cannot merge MR !$mr_iid. No request was sent." >&2
+    echo "[HINT] Record independent approvals via mr-approve, then request the merge under the emma identity." >&2
+    return 1
+  fi
+}
+
+# Refuse unauthorized declarations before the loader can make startup requests.
+if [[ "${1:-}" == mr-merge && -n "${4:-}" && "${4:-}" != -* ]]; then
+  mr_merge_validate_agent "$4" "$3" || exit 1
+fi
+
 source "$SCRIPT_DIR/oelite-gitlab-env.sh" || {
   echo "[ERROR] Failed to source oelite-gitlab-env.sh" >&2
   exit 1
@@ -204,6 +223,68 @@ get_pat() {
 
 get_agent_id() {
   echo "${AGENT_IDS[$1]:-}"
+}
+
+# ---------------------------------------------------------------------------
+# #172 (TASK-IDENTITY-639): bind an authority-sensitive operation to the
+# authenticated PAT identity. The --agent flag both names the acting agent and
+# selects which Keychain PAT is used, but nothing previously verified that the
+# resolved PAT actually authenticates as that agent's GitLab user — the
+# control was advisory, and during the apex !639 incident a caller refused
+# under their own identity ran the merge under the emma flag and defeated it.
+# This read-only probe asks GitLab who the PAT is (GET /user under that exact
+# PAT) and hard-fails on any mismatch BEFORE an MR read or state-changing
+# request. The username is cached by PAT digest for this merge invocation, avoiding
+# duplicate probes without using the credential as a variable name or logging
+# it. Fails closed on transport failure, non-200, or missing username.
+# ---------------------------------------------------------------------------
+assert_pat_identity_binding() {
+  local agent="$1" pat="$2"
+  local expected="${AGENT_USERNAMES[$agent]:-}"
+  if [[ -z "$expected" ]]; then
+    echo "[ERROR] Identity binding: unknown agent '$agent'; expected username cannot be resolved (fail closed)." >&2
+    return 1
+  fi
+  if [[ -z "$pat" ]]; then
+    echo "[ERROR] Identity binding: no PAT available for '$agent';" \
+      "the authenticated identity cannot be verified (fail closed). Run setup." >&2
+    return 1
+  fi
+
+  local pat_key resolved
+  pat_key=$(printf '%s' "$pat" | python3 -c \
+    'import hashlib, sys; sys.stdout.write(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') || return 1
+  [[ "$pat_key" =~ '^[0-9a-f]{64}$' ]] || return 1
+  resolved="${merge_pat_users[$pat_key]:-}"
+  if [[ -z "$resolved" ]]; then
+    if ! api_get "/user" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
+      echo "[ERROR] Identity binding: GET /user failed for '$agent'" \
+        "(HTTP ${_API_STATUS:-unknown}, identity_unverified); refusing before any MR request or mutation." >&2
+      return 1
+    fi
+    if ! resolved=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, re, sys
+try:
+    user = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+username = user.get("username") if isinstance(user, dict) else None
+if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+    sys.exit(1)
+sys.stdout.write(username)
+') || [[ "$resolved" == "$pat" ]]; then
+      echo "[ERROR] Identity binding: GET /user returned no usable username" \
+        "(identity_malformed). No MR request sent." >&2
+      return 1
+    fi
+    merge_pat_users[$pat_key]="$resolved"
+  fi
+  if [[ "$resolved" != "$expected" ]]; then
+    printf '[ERROR] Identity binding mismatch: declared %s (%s), authenticated %s. No MR request sent.\n' \
+      "$agent" "$expected" "$resolved" >&2
+    return 1
+  fi
+  return 0
 }
 
 get_agent_name() {
@@ -5206,24 +5287,15 @@ cmd_mr_merge() {
     esac
   done
   [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
-  validate_agent "$agent" || return 1
-
-  # #138 gap 1 (AC-1): the Emma-only merge rule is enforced client-side and
-  # fail-closed. GitLab cannot distinguish maintainer PATs at the merge
-  # endpoint (the !1297 incident merged under a non-Emma PAT with
-  # approvals_required=0), so any non-emma agent identity is rejected here,
-  # before a single request is sent. There is no bypass flag or environment
-  # escape: merges are requested under the emma identity only.
-  if [[ "$agent" != emma ]]; then
-    echo "[ERROR] mr-merge is Emma-only (client-side enforcement, issue #138): the '$agent' identity cannot merge MR !$mr_iid. No request was sent." >&2
-    echo "[HINT] Record independent approvals via mr-approve, then request the merge under the emma identity." >&2
-    return 1
-  fi
+  mr_merge_validate_agent "$agent" "$mr_iid" || return 1
 
   local encoded_path endpoint pat observed_sha data merge_http state
   encoded_path=$(url_encode_path "$project_path") || return 1
   endpoint="/projects/$encoded_path/merge_requests/$mr_iid"
   pat=$(get_pat "$agent") || return 1
+  # #172: bind the merge to the authenticated PAT identity before any MR request.
+  local -A merge_pat_users=()
+  assert_pat_identity_binding "$agent" "$pat" || return 1
 
   if ! api_get "$endpoint" "$pat" || [[ "$_API_STATUS" != 200 ]] ||
       ! observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha); then
@@ -6886,6 +6958,9 @@ COMMANDS:
     any non-emma agent identity is rejected client-side before any request —
     GitLab cannot distinguish maintainer PATs at the merge endpoint (the
     !1297 incident); there is no bypass flag.
+    Before any MR request, GET /user under the selected PAT must resolve to
+    the declared agent's mapped GitLab username; mismatches or unverifiable
+    identities fail closed before the merge preflight or PUT.
     The reviewed full SHA is required; --sha is an equivalent spelling.
     Before the merge PUT the wrapper verifies live, and refuses otherwise:
     a head pipeline that is successful on that exact SHA (stale or other-SHA

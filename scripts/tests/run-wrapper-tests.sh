@@ -1375,6 +1375,13 @@ MERGE_TREES=$(git -C "$TMPROOT" worktree list --porcelain)
 MERGE_CALL_LOG="$TMPROOT/merge-calls"
 MERGE_PAYLOAD_LOG="$TMPROOT/merge-payload"
 MERGE_SERVER_STATE="$TMPROOT/merge-server-state"
+MERGE_IDENTITY_LOG="$TMPROOT/merge-identity"
+MERGE_SEQUENCE_LOG="$TMPROOT/merge-sequence"
+typeset -gA merge_pat_users=()
+IDENTITY_USERNAME=emma.phanes
+IDENTITY_HTTP_STATUS=200
+IDENTITY_TRANSPORT_FAIL=0
+IDENTITY_RESPONSE=''
 get_pat() { print 'testpat'; }
 # Fixture author/approvals: sophia.phanes authors; grace.phanes holds the
 # independent approval recorded after the head pipeline (#165 gate evidence).
@@ -1388,7 +1395,7 @@ mr_fixture_json() {
 approvals_fixture_json() {
   case "$scenario" in
     no-approvals) print '{"approvals_required":0,"approved_by":[]}' ;;
-    author-only) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"sophia.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
+    author-only|pipeline-failed-author-only) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"sophia.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
     stale-approval) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$STALE_TS\"}]}" ;;
     approvals-mixed) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$STALE_TS\"},{\"user\":{\"username\":\"maya.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
     approvals-no-ts) print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"}}]}' ;;
@@ -1397,6 +1404,25 @@ approvals_fixture_json() {
   esac
 }
 api_get() {
+  print -r -- "GET:$1" >> "$MERGE_SEQUENCE_LOG"
+  if [[ "$1" == "/user" ]]; then
+    [[ "$2" == testpat ]] || return 99
+    # #172: the identity-binding probe. Recorded separately from the MR
+    # transport sequence so the pre-existing call-order assertions stay
+    # intact. IDENTITY_* drive the probe verdict; a mismatch is simulated by
+    # pointing IDENTITY_USERNAME at a different agent.
+    print -r -- "GET:/user" >> "$MERGE_IDENTITY_LOG"
+    if [[ "$IDENTITY_TRANSPORT_FAIL" == 1 ]]; then
+      return 56
+    fi
+    _API_STATUS="$IDENTITY_HTTP_STATUS"
+    if [[ -n "$IDENTITY_RESPONSE" ]]; then
+      _API_RESPONSE="$IDENTITY_RESPONSE"
+    else
+      _API_RESPONSE="{\"username\":\"$IDENTITY_USERNAME\",\"id\":7}"
+    fi
+    return 0
+  fi
   print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
   _API_STATUS=200
   case "$1" in
@@ -1469,8 +1495,10 @@ merge_case() {
     missing-head) server_sha='' ;;
     malformed-head) server_sha='not-a-sha' ;;
     pipeline-stale) pipeline_sha="$MOVED_SHA" ;;
-    pipeline-failed) pipeline_status=failed ;;
+    pipeline-failed|pipeline-failed-author-only) pipeline_status=failed ;;
+    pipeline-failed-stale) pipeline_status=failed; pipeline_sha="$MOVED_SHA" ;;
     pipeline-pending) pipeline_status=running ;;
+    pipeline-canceled) pipeline_status=canceled ;;
   esac
   local arg
   for arg in "$@"; do
@@ -1479,7 +1507,14 @@ merge_case() {
       break
     fi
   done
-  : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"; : > "$MERGE_SERVER_STATE"
+  : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"; : > "$MERGE_SERVER_STATE"; : > "$MERGE_IDENTITY_LOG"
+  : > "$MERGE_SEQUENCE_LOG"
+  # #172: default the identity-binding probe to a legitimate emma PAT; callers
+  # simulate a mismatch or probe failure via CASE_IDENTITY_* overrides.
+  IDENTITY_USERNAME="${CASE_IDENTITY_USERNAME:-emma.phanes}"
+  IDENTITY_HTTP_STATUS="${CASE_IDENTITY_HTTP_STATUS:-200}"
+  IDENTITY_TRANSPORT_FAIL="${CASE_IDENTITY_TRANSPORT_FAIL:-0}"
+  IDENTITY_RESPONSE="${CASE_IDENTITY_RESPONSE:-}"
   RC=0
   OUT=$(cd "$TMPROOT" && cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
   calls=("${(@f)$(<"$MERGE_CALL_LOG")}")
@@ -1571,6 +1606,144 @@ merge_case stale-approval 1 'is not bound to the head pipeline' approvals emma -
 merge_case approvals-no-ts 1 'approved_at=unknown' approvals emma --sha "$REVIEWED_SHA"
 # At least one fresh independent approval proceeds even if another is stale.
 merge_case approvals-mixed 0 '[OK] MR !999 merged by emma' merge emma --sha "$REVIEWED_SHA"
+
+print "\nTEST 43 (#172): mr-merge binds the operation to the authenticated PAT identity"
+# AC-2 legitimate use: the emma PAT resolves to emma.phanes, so the identity
+# binding passes and the merge proceeds with the transport sequence unchanged.
+merge_case emma-matches 0 '[OK] MR !999 merged by emma' merge emma --sha "$REVIEWED_SHA"
+if [[ "$(head -n 1 "$MERGE_SEQUENCE_LOG")" == 'GET:/user' && "$(<"$MERGE_IDENTITY_LOG")" == 'GET:/user' ]]; then
+  pass 'emma+emma: the identity probe (GET /user) runs under the selected PAT'
+else
+  fail 'emma+emma: identity probe did not run before the merge'
+fi
+if print -r -- "$OUT" | grep -qE 'glpat-|PRIVATE-TOKEN|testpat'; then
+  fail 'emma+emma: identity path disclosed PAT material'
+else
+  pass 'emma+emma: identity path does not disclose PAT material'
+fi
+unset CASE_IDENTITY_USERNAME CASE_IDENTITY_HTTP_STATUS CASE_IDENTITY_TRANSPORT_FAIL CASE_IDENTITY_RESPONSE 2>/dev/null || true
+
+# AC-1 incident case (apex !639): the emma flag with a PAT that authenticates
+# as grace.phanes is refused before ANY MR request — preflight and merge PUT
+# are never sent, and the refusal names both identities.
+CASE_IDENTITY_USERNAME=grace.phanes
+merge_case emma-declared-grace-pat 1 'Identity binding mismatch' none emma --sha "$REVIEWED_SHA"
+unset CASE_IDENTITY_USERNAME
+if grep -qx 'GET:/user' "$MERGE_IDENTITY_LOG" && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass 'incident case: mismatch refused after the identity probe, before any MR request'
+else
+  fail 'incident case: refusal happened after an MR request or without a probe'
+fi
+if [[ "$OUT" == *'grace.phanes'* && "$OUT" == *'emma.phanes'* ]]; then
+  pass 'incident case: refusal names both the resolved and declared identities'
+else
+  fail "incident case: refusal did not name both identities (out=$OUT)"
+fi
+
+# AC-1: a valid non-emma identity (grace + grace PAT) is refused by the
+# Emma-only rule before the credential is resolved — no probe, no request.
+merge_case grace-declared 1 'Emma-only' none grace --sha "$REVIEWED_SHA"
+if [[ ! -s "$MERGE_IDENTITY_LOG" && ! -s "$MERGE_CALL_LOG" ]]; then
+  pass 'grace identity: refused before credential resolution — no probe, no request'
+else
+  fail 'grace identity: non-emma merge reached the identity probe or an MR request'
+fi
+
+# AC-1: an unknown agent is rejected by the registry before any request.
+merge_case unknown-agent-declared 1 'Unknown agent' none nosuchagent --sha "$REVIEWED_SHA"
+if [[ ! -s "$MERGE_IDENTITY_LOG" && ! -s "$MERGE_CALL_LOG" ]]; then
+  pass 'unknown agent: rejected before any probe or request'
+else
+  fail 'unknown agent: unknown identity reached the network'
+fi
+
+# AC-5 fail closed: an unverifiable identity can never authorize a merge.
+CASE_IDENTITY_TRANSPORT_FAIL=1
+merge_case probe-transport 1 'identity_unverified' none emma --sha "$REVIEWED_SHA"
+unset CASE_IDENTITY_TRANSPORT_FAIL
+if [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass 'probe transport failure: refused before any MR request'
+else
+  fail 'probe transport failure: an MR request was sent without a verified identity'
+fi
+
+CASE_IDENTITY_HTTP_STATUS=401
+merge_case probe-non200 1 'identity_unverified' none emma --sha "$REVIEWED_SHA"
+unset CASE_IDENTITY_HTTP_STATUS
+if [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass 'probe non-200: refused before any MR request'
+else
+  fail 'probe non-200: an MR request was sent without a verified identity'
+fi
+
+CASE_IDENTITY_RESPONSE='{"id":7}'
+merge_case probe-malformed 1 'identity_malformed' none emma --sha "$REVIEWED_SHA"
+unset CASE_IDENTITY_RESPONSE
+if [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass 'probe without a username: refused before any MR request'
+else
+  fail 'probe without a username: an MR request was sent'
+fi
+
+# With a cold credential cache, invalid declarations must never reach the loader.
+for declaration in grace nosuchagent; do
+  rm -f "$loader_marker" "$transport_marker"
+  RC=0
+  CLI_OUT=$(env -i PATH="$shim_dir:$PATH" HOME="$TMPROOT" ZDOTDIR="$TMPROOT" TMPDIR="$TMPROOT" \
+    OELITE_VALIDATE_PATS=true OELITE_PAT_CACHE_TTL=0 TRANSPORT_MARKER="$transport_marker" \
+    zsh -f "$WRAPPER" mr-merge oelite/test/project 999 "$declaration" --sha "$REVIEWED_SHA" 2>&1) || RC=$?
+  diag='Unknown agent'
+  [[ "$declaration" != grace ]] || diag='Emma-only'
+  if [[ $RC -eq 1 && "$CLI_OUT" == *"$diag"* && ! -e "$loader_marker" && ! -e "$transport_marker" ]]; then
+    pass "CLI $declaration: refused before credential loading or transport"
+  else
+    fail "CLI $declaration: early refusal not verified (rc=$RC, output=$CLI_OUT)"
+  fi
+done
+
+# Probe cache: within one command a repeated verification of the same PAT
+# reuses the first /user verdict instead of issuing a duplicate probe.
+typeset -gA merge_pat_users=()
+: > "$MERGE_IDENTITY_LOG"; : > "$MERGE_SEQUENCE_LOG"
+IDENTITY_USERNAME=emma.phanes; IDENTITY_HTTP_STATUS=200; IDENTITY_TRANSPORT_FAIL=0; IDENTITY_RESPONSE=''
+if assert_pat_identity_binding emma testpat && assert_pat_identity_binding emma testpat &&
+   [[ $(grep -c 'GET:/user' "$MERGE_IDENTITY_LOG") == 1 ]]; then
+  pass 'credential cache: repeated verification of one PAT probes /user exactly once'
+else
+  fail "credential cache: repeated verification did not reuse the probe verdict (log=$(<"$MERGE_IDENTITY_LOG"))"
+fi
+merge_pat_users=()
+
+# AC-3 ordering: the identity check precedes the first state-changing call —
+# every identity-refused case above asserted an empty MR call log, so the
+# preflight and merge PUT were never reached.
+
+# Override path (#138 gap 2 / documented CLI surface): a definitively FAILED
+# head pipeline on the exact reviewed SHA proceeds only with the explicit
+# flag; the identity binding runs first and the independent-approval gate
+# still applies.
+merge_case pipeline-failed 0 '[OK] MR !999 merged by emma' merge emma --sha "$REVIEWED_SHA" --i-understand-failed-pipeline
+if [[ "$OUT" == *'explicit --i-understand-failed-pipeline override'* ]]; then
+  pass 'failed-pipeline override: merge proceeds with the explicit override warning'
+else
+  fail "failed-pipeline override: override warning missing (out=$OUT)"
+fi
+
+# The override is status-axis only: on a successful pipeline the flag changes
+# nothing and must not suppress any other gate.
+merge_case pipeline-success-override 0 '[OK] MR !999 merged by emma' merge emma --sha "$REVIEWED_SHA" --i-understand-failed-pipeline
+if [[ "$OUT" != *'explicit --i-understand-failed-pipeline override'* ]]; then
+  pass 'override on success: no override warning, gates unchanged on a green pipeline'
+else
+  fail 'override on success: unexpected override warning on a green pipeline'
+fi
+
+override=--i-understand-failed-pipeline
+merge_case pipeline-failed-author-only 1 'belong to the MR author' approvals emma --sha "$REVIEWED_SHA" "$override"
+merge_case pipeline-failed-stale 1 'stale or other-SHA evidence' read emma --sha "$REVIEWED_SHA" "$override"
+merge_case pipeline-pending 1 "head pipeline is 'running'" read emma --sha "$REVIEWED_SHA" "$override"
+merge_case pipeline-canceled 1 "head pipeline is 'canceled'" read emma --sha "$REVIEWED_SHA" "$override"
+merge_case pipeline-missing 1 'no head pipeline evidence' read emma --sha "$REVIEWED_SHA" "$override"
 
 print "\nTEST 42 (#165 AC-5): mr-status renders the recorded-approval axis, never 'approved' from approvals_required=0"
 # SCRIPT_DIR is redefined to the wrapper's own directory by the sourced
