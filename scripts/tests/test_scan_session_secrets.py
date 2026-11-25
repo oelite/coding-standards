@@ -149,6 +149,34 @@ class ScannerTests(unittest.TestCase):
         self.assertIn("high-entropy", result.stderr)
         self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
 
+    def test_screaming_snake_env_keys_do_not_trip_entropy(self) -> None:
+        # coding-standards #189: compose/env KEYS are names, not values. These
+        # exact lines false-positived MR !227 and blocked every compose MR.
+        payload = (
+            b"    environment:\n"
+            b"      - ACTION_SEARCH_FOR_NATIVE_PLUGIN=false\n"
+            b"      - OPENSEARCH_SSL_VERIFICATIONMODE=none\n"
+        )
+        result = self.scan(payload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
+    def test_env_key_does_not_hide_a_high_entropy_value(self) -> None:
+        # The key is exempt, but the VALUE side must still be scanned.
+        result = self.scan(b"TOKENIZER=" + HIGH_ENTROPY_TOKEN + b"\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
+
+    def test_uppercase_run_without_underscore_is_not_exempted_as_a_key(self) -> None:
+        # Exemption requires an env-key shape (>=1 underscore). An all-caps
+        # high-entropy run before '=' must still be reported.
+        literal = b"XKCDP" + b"VBNMQ" + b"WRTYZA" + b"BCDEFG" + b"HIJKLM" + b"NOPQRS"
+        result = self.scan(literal + b"=1\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, literal)
+
     def test_directory_recursion_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -333,6 +361,102 @@ class ScannerTests(unittest.TestCase):
         mixed_ref = b"$" + b"BASE_VAR" + b"-lit3ralSuffix0123"
         result = self.scan(b"password=" + mixed_ref + b"\n")
         self.assertEqual(result.returncode, 1)
+
+    # ── schema/env line precision (#186: both !230 scan findings) ─────────
+
+    def test_schema_assignment_line_is_not_a_high_entropy_finding(self) -> None:
+        # Exact shape that failed !230: an uppercase schema/example key whose
+        # value is a project username. TOKEN_RE merges key=value into ONE run
+        # because "=" is in its character class; the value alone is short.
+        schema_key = b"RABBIT" + b"MQ_PROJECT_USER"
+        username = b"oelite" + b"_origin-auth"
+        result = self.scan(schema_key + b"=" + username + b"\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
+    def test_schema_assignment_with_high_entropy_value_still_fails(self) -> None:
+        # No fail-open: the same key with a token-length high-entropy value.
+        schema_key = b"RABBIT" + b"MQ_PROJECT_USER"
+        result = self.scan(schema_key + b"=" + HIGH_ENTROPY_TOKEN + b"\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
+
+    def test_password_key_with_short_literal_still_fails(self) -> None:
+        # A username-shaped value is fine for USER keys; under a password key
+        # the same short literal remains a credential-assignment finding.
+        password_key = b"RABBIT" + b"MQ_PROJECT_PASSWORD"
+        value = b"oelite" + b"-not-a-real-secret"
+        result = self.scan(password_key + b"=" + value + b"\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("credential assignment", result.stderr)
+        self.assert_no_planted_value_in_output(result, value)
+
+    def test_command_substitution_rhs_is_not_a_credential_finding(self) -> None:
+        # Exact pre-existing shape !230 surfaced: read a value from the
+        # environment/secret store instead of hardcoding it.
+        key = b"CURRENT_OS" + b"_PASSWORD"
+        substitution = b"$(" + b"read_value OPENSEARCH_PASSWORD" + b")"
+        result = self.scan(key + b'="' + substitution + b'"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
+    def test_unterminated_command_substitution_still_fails(self) -> None:
+        key = b"CURRENT_OS" + b"_PASSWORD"
+        result = self.scan(key + b'="$(' + b"read_value OPENSEARCH_PASSWORD" + b"\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("credential assignment", result.stderr)
+
+    def test_command_substitution_with_high_entropy_literal_still_fails(self) -> None:
+        # Substitution is only a reference when it carries no literal payload;
+        # a token-length value inside it still trips the entropy pass.
+        key = b"CURRENT_OS" + b"_PASSWORD"
+        result = self.scan(
+            key + b'="$(printf %s ' + HIGH_ENTROPY_TOKEN + b')"\n'
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
+
+    def test_literal_high_entropy_password_assignment_still_fails(self) -> None:
+        key = b"CURRENT_OS" + b"_PASSWORD"
+        result = self.scan(key + b'="' + HIGH_ENTROPY_TOKEN + b'"\n')
+        self.assertEqual(result.returncode, 1)
+        self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
+
+    # ── regression: canonical stack-scan clean ───────────────────────────
+
+    def test_stack_credential_schema_files_pass_the_scan(self) -> None:
+        """MR-introduced files from !230 (.env.example, generate-secrets.sh) must
+        scan clean — no false positives from the schema/username line or the
+        read-value command substitution shape."""
+        stack = Path(__file__).resolve().parents[2] / "infrastructure" / "oelite-stack"
+        targets = [stack / ".env.example", stack / "scripts" / "generate-secrets.sh"]
+        for path in targets:
+            self.assertTrue(path.is_file(), f"missing scan surface file: {path}")
+        result = self.run_scanner(*(str(p) for p in targets))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("scanned 2 file(s)", result.stdout)
+
+    def test_variable_reference_rhs_with_line_continuation_passes(self) -> None:
+        # Env-prefixed commands continued with "\" are still a pure reference
+        # on that line (the false positive the CI surface exposed on !230).
+        key = b"RABBIT" + b"MQ_PROJECT_PASSWORD"
+        reference = b"$" + b"SYNTHETIC_PROJECT_PASSWORD"
+        result = self.scan(key + b'="' + reference + b'" \\' + b"\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
+    def test_reference_rhs_with_trailing_content_still_fails(self) -> None:
+        # A backslash that is NOT a line continuation adds content: the RHS is
+        # no longer a pure reference and stays a credential-assignment finding.
+        key = b"RABBIT" + b"MQ_PROJECT_PASSWORD"
+        reference = b"$" + b"SYNTHETIC_PROJECT_PASSWORD"
+        result = self.scan(
+            key + b'="' + reference + b'" \\' + b"literalSuffix0123456" + b"\n"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("credential assignment", result.stderr)
 
     def test_path_shaped_tokens_pass(self) -> None:
         """The structural path test pins the exact false positives it exempts."""

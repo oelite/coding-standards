@@ -43,6 +43,7 @@ each missing prerequisite when any of the following is absent:
 | 4 | Baseline (pre-change) timestamped health evidence | evidence `prechange-health.txt` |
 | 5 | Service-specific evidence (§4–§9) | evidence dir, per-service files |
 | 6 | Every consumer owner-confirmed | inventory `confirmed=yes` |
+| 7 | Init rehearsal performed with `./oelite-stack.sh init --dry-run` (prints the plan, mutates nothing) before the real window — #182 | this runbook; evidence `init-dryrun.txt` |
 
 The helper never contacts a service, never reads `.env`, and never handles secret
 values; evidence files must never contain secrets either (§10).
@@ -216,7 +217,14 @@ re-point affected consumers; record evidence. No clean/reset.
 
 Applies to per-project users + vhosts created by `scripts/init-rabbitmq.sh`
 (`oelite_<project>` on vhost `/oelite/<project>`). The shared superuser
-(`RABBITMQ_DEFAULT_*`) is bootstrap-only.
+(`RABBITMQ_DEFAULT_*`) is bootstrap-only. `<project>` is a template: pass the
+project's canonical slug through as-is and never normalize, re-hyphenate or
+underscore it (the canonical origin-auth identity is `oelite_origin-auth` on
+vhost `/oelite/origin-auth`; the legacy `/oelite/origin_auth` vhost is retained
+untouched and is not for new consumers).
+
+**Superuser case routed:** replacing the shared superuser credential is **not** a
+§7 project rotation — follow §7.1 (recorded deviation class).
 
 **Prerequisites**: `queue-preservation.txt` (evidence plan that queued messages
 survive cutover and rollback — durable queues, consumer acks accounted for).
@@ -243,6 +251,96 @@ Procedure:
 **Rollback**: re-create the retired user/vhost permissions from backup, re-point
 affected consumers, close new-user connections if the new identity is being
 abandoned, verify queue flow again (messages preserved), record evidence.
+
+### 7.1 Superuser credential replacement (recorded deviation class)
+
+**Deviation class (owner-authorized)**: *same-user credential replacement for the
+bootstrap-only superuser — NOT §1 overlap, NOT §7 project rotation; owner-authorized.*
+
+**Why §1 / §7 do not apply**: §1 defines overlap as a **distinct replacement
+identity** provisioned, verified, cut over, and the retired identity rejected and
+removed only after evidence; a deterministic same-user rewrite is explicitly *not*
+overlap and is never recorded as rotation. The §7 procedure is therefore
+inapplicable: §3 requires `replacement` to differ from `identity`, and the shared
+superuser has no second identity to provision or cut over to — it is the broker's
+own bootstrap identity, consumed by exactly one runtime process. §7's
+"bootstrap-only" label is a scope exclusion, not a procedure.
+
+**Approvals**: Maya (security) ruling 128443 §2 approved this minimal procedure and
+directed this addendum; 128447 corrected the force-close evidence oracle (the
+oracle is the invalidation set, not the close command's exit status). Convergence
+package: Ethan 128365 §1 (runbook-gap finding) and 128448 (executed instance,
+recorded as precedent).
+
+**Value-free invariant**: no credential value, fragment, length, fingerprint or
+hash appears in this section or in any record it produces (§10). Only names,
+commands, counts and booleans are recorded.
+
+Procedure (exactly eight steps, in order):
+
+1. **Pre-state record.** Record the authorized stack `.env` `mtime`, `size` and
+   `mode` (no content read; the size is the whole-file byte count, never a
+   credential length, fragment or hash), the container identity and the named
+   volume identity backing the broker, and connection counts by class: total,
+   per-identity, and per-vhost (AMQP and management separately). Identity names are
+   recorded as names only.
+2. **Stop the single runtime consumer** before any broker mutation: the one process
+   that holds the superuser credential is stopped (scaled to zero / terminated) and
+   the stop is recorded with a timestamp and zero-running-instance evidence. No
+   other consumer may be started inside the window; discovering a second consumer
+   class is a pre-commit failure (see Rollback path).
+3. **Broker change via the approved stdin form.** The value is supplied on **stdin**
+   only — never in argv, never in the environment, never in a repo or evidence file.
+   A pre-hashed form is the fallback only when stdin is unavailable, and the
+   plaintext value is never materialized to produce it. Residual disclosed: any form
+   that names the identity on the command line leaves the identity *name* in argv
+   (process listing / shell history); that residual is accepted, and the name is
+   never reproduced in a value position in any record.
+4. **Narrow per-identity force-close (§13 row), oracle-bound.** Force-close only
+   the rotated identity: `rabbitmqctl close_user_connections
+   <identity>`. `close_all_connections` is **rejected** — it would invalidate
+   unrelated identities and is outside the approved procedure. Oracle (all four
+   required, timestamped): (a) post-close connection count for the rotated identity
+   `= 0`; (b) fresh probe with the retired value → `REJECTED` (`ACCESS_REFUSED`);
+   (c) fresh probe with the new value → `ACCEPTED`; (d) probes run on **both**
+   service ports (AMQP and management) with the same outcomes. Probe credentials use
+   the same stdin discipline as step 3. Connections on other identities are recorded
+   as **context only** — never force-closed, never used as pass/fail.
+5. **Atomic single-file `.env` reconciliation**, live-then-env ordering only (step 4
+   accepted first; `.env` is never written before the live change). Write the value
+   to a temp file created in the **same directory** as the authorized stack `.env`;
+   `fsync` the temp file, `rename()` it over `.env`, `fsync` the directory; mode and
+   ownership are preserved and recorded before/after. After the rename, `stat` of the
+   temp path returns `ENOENT` (recorded). `.env` is the only file reconciled — no
+   second env file, no copy.
+6. **Fresh-process consumer re-source + restart.** Restart the stopped consumer from
+   a **new process** that re-reads `.env`; a signal reload of the old process is not
+   a re-source. Record the new instance identity and the consumer health check;
+   authentication success is recorded as a boolean only.
+7. **Temp-artifact teardown** with a per-path `ENOENT` record (temp `.env`, any
+   fallback temp file, probe temp dirs, shell-history entries). No backup or copy of
+   the credential exists anywhere except the authorized stack `.env` and the broker's
+   internal store — no secret-manager copy, no evidence copy, no issue/MR copy. A
+   copy found anywhere else is destroyed and recorded as a finding, not rolled back.
+8. **Timestamped value-free execution record + explicit release.** Record start/end
+   UTC timestamps, per-step evidence references, the deviation-class statement, the
+   approver references and the oracle outcomes (counts/booleans only). Post the
+   explicit release **before** the window's hard clear-by (the owner-declared deadline
+   after which the window closes regardless). **Abort-on-overrun**: if release is not
+   recorded before the hard clear-by, stop — do not continue past the window; record
+   the overrun and move to the abort path.
+
+**Rollback path**:
+
+- **Pre-commit failure** (before step 3 completes): nothing changed on the broker and
+  nothing changed in `.env`. Restart the consumer in its pre-change state, destroy
+  temp artifacts, record the abort. No credential rollback is required.
+- **Post-commit `.env` write failure** (broker changed, `.env` not reconciled): abort
+  path. Do **not** retry `.env` writes outside the window and do **not** reverse the
+  live change; keep the consumer stopped, record the divergence explicitly (live ≠
+  `.env`, no values) and escalate to the owner; a follow-up window reconciles.
+- **No volume reset** in either path: no `clean`, no volume deletion, no reseed —
+  unless the owner explicitly directs a reset, and that direction is recorded.
 
 ## 8. MinIO — service accounts
 

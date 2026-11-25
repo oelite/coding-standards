@@ -125,18 +125,19 @@ Project credentials are stored in the project's own gitignored secrets
 
 #### RabbitMQ credential mapping rule (avoid ACCESS_REFUSED)
 
-The only RabbitMQ credentials in the shared `.env` are the **superuser** pair
-(`RABBITMQ_DEFAULT_USER` / `RABBITMQ_DEFAULT_PASS`). They are for stack
-administration and the management UI only — **never** point an application at
-the superuser. Each project connects with its own per-project identity,
-provisioned by `init-rabbitmq.sh`:
+The shared `.env` carries the **superuser** pair
+(`RABBITMQ_DEFAULT_USER` / `RABBITMQ_DEFAULT_PASS`) — for stack administration
+and the management UI only, **never** for an application — plus the
+**project** pair (`RABBITMQ_PROJECT_USER` / `RABBITMQ_PROJECT_PASSWORD`) that
+project harnesses consume. Each project connects with its own per-project
+identity, provisioned by `init-rabbitmq.sh`:
 
 | Item | Value |
 |---|---|
 | Vhost | `/oelite/<project-slug>` |
 | User | `oelite_<project-slug>` |
-| Password | `oelite_<project-slug>_dev` (or `RABBITMQ_PROJECT_PASSWORD` at onboarding) |
-| Connection string | `amqp://oelite_<slug>:oelite_<slug>_dev@localhost:5672/oelite/<project-slug>` |
+| Password | `RABBITMQ_PROJECT_PASSWORD` from the stack `.env` — **required; no default is constructed (fail-closed, #186)** |
+| Connection string | built at runtime from `RABBITMQ_PROJECT_USER` / `RABBITMQ_PROJECT_PASSWORD` — never commit the derived value |
 
 If a project's app fails to connect with `ACCESS_REFUSED` (wrong password after
 broker re-provisioning, rotated credentials, or a superuser password wired into
@@ -149,20 +150,22 @@ this purpose:
 ```
 
 This is the idempotent repair path: it (re-)creates the vhost, re-syncs the
-`oelite_<slug>` user password to the canonical onboarding value, re-grants
-`configure/write/read` on the vhost, and prints the connection string. It is
-safe to re-run at any time and never touches other projects' vhosts. Then
-export the printed per-project credentials in the project's environment
-(`RABBITMQ_USERNAME` / `RABBITMQ_PASSWORD` / `RABBITMQ_VHOST` for OElite apps)
-— not the stack superuser values.
+`oelite_<slug>` user password to the stack `.env` `RABBITMQ_PROJECT_PASSWORD`
+value (fail-closed when absent — no derived default is constructed, #186),
+re-grants `configure/write/read` on the vhost, and prints identity names only
+(never the credential). It is safe to re-run at any time and never touches
+other projects' vhosts. Then export the per-project credentials from the stack
+`.env` in the project's environment (`RABBITMQ_PROJECT_USER` /
+`RABBITMQ_PROJECT_PASSWORD`; OElite apps map them to `RABBITMQ_USERNAME` /
+`RABBITMQ_PASSWORD` / `RABBITMQ_VHOST`) — not the stack superuser values.
 
 #### RabbitMQ post-provisioning health check
 
-`init-rabbitmq.sh <slug>` prints the project connection string, e.g.:
-
-```
-amqp://oelite_<slug>:oelite_<slug>_dev@localhost:5672/oelite/<slug>
-```
+`init-rabbitmq.sh <slug>` provisions the vhost + user and prints the identity
+NAMES only — never the credential. The password is the stack `.env`
+`RABBITMQ_PROJECT_PASSWORD` value and is **required** (no default is
+constructed; the script exits non-zero with a name-only error when it is
+absent — fail-closed, #186).
 
 Verify the vhost + user really exist before wiring them into app config
 (idempotent, safe to re-run):

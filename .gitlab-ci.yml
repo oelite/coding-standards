@@ -211,6 +211,8 @@ scripts-regression:
     - python3 -m unittest discover -s scripts/tests -p 'test_scan_session_secrets.py' -v
     - bash infrastructure/oelite-stack/tests/test-egress-deny.sh
     - bash infrastructure/oelite-stack/scripts/tests/test-health-drift.sh
+    - bash infrastructure/oelite-stack/scripts/tests/test-init-rabbitmq-fail-closed.sh
+    - bash infrastructure/oelite-stack/scripts/tests/test-repair-rabbitmq-anchored-env-read.sh
     - |
       if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
         test -n "$CI_MERGE_REQUEST_DIFF_BASE_SHA" || { printf '%s\n' 'Missing MR diff base SHA; requirements scan cannot run' >&2; exit 1; }

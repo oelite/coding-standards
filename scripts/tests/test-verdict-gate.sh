@@ -52,6 +52,12 @@ gate() { # sha page...
   mr_merge_verdict_gate "$sha" "$@" 2>/dev/null
 }
 
+# #188: classifier call carrying the MR author, as the merge path now does.
+gate_author() { # sha mr-author page...
+  local sha="$1" author="$2"; shift 2
+  mr_merge_verdict_gate "$sha" --mr-author "$author" "$@" 2>/dev/null
+}
+
 gate_refuses() { # fixture-output expected-refusal-line label
   local out="$1" expected="$2" label="$3"
   if [[ "$out" == "$expected" ]]; then
@@ -455,6 +461,135 @@ gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_scope_ambiguous 138'
 gate_refuses "$(gate d8c9f2e6a56b67f26753c415f629b9aa15dbf7ab "$FIXTURES/verdict-gate-208-note-124835.json")" \
   'REFUSE verdict_ambiguous 124835' "F1 verbatim !208 note 124835 refuses"
 
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A11 — #188: MR-author status prose is not a verdict record"
+
+REPRO188="$FIXTURES/verdict-gate-188-author-status.json"
+# The real !1448 note 125232 (MR author daniel) ends with the honest status
+# sentence "No approval or merge action taken." — WITHHELD_PHRASE prose that
+# used to classify HOLD and refuse as verdict_unknown_reviewer for a non-roster
+# author. Body replays what `mr-notes` rendered (that view strips inline code
+# spans; they never reach this classification branch).
+
+# A20: author status note + roster PASS proceeds when the MR author is supplied
+# (the #188 live repro: 125232 was the only tripping note on !1448).
+gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$REPRO188")" \
+  "A20 !1448 author status note (125232) + roster PASS proceeds with --mr-author"
+
+# A21: without the flag the pre-#188 strict classification is preserved — the
+# exemption is author-specific, not a global weakening of the withheld branch.
+gate_refuses "$(gate "$REVIEWED_SHA" "$REPRO188")" \
+  'REFUSE verdict_unknown_reviewer 125232 daniel' \
+  "A21 exemption is inert without --mr-author (strict classification preserved)"
+
+# A22: the status note alone yields NO verdict record (it is not a HOLD that
+# merely happens to be skipped at the roster check).
+python3 - "$REPRO188" <<'PY' > "$TMPROOT/author-only.json"
+import json, sys
+notes = json.load(open(sys.argv[1]))
+json.dump([n for n in notes if n["id"] == 125232], sys.stdout)
+PY
+gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$TMPROOT/author-only.json")" \
+  "A22 author status note alone produces no verdict record"
+
+# A23: a NON-author outside the roster still fails closed (bare HOLD).
+F=$(fixture "$(note 150 2026-11-24T10:00:00Z victor.phanes '## HOLD')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 150 victor' \
+  "A23 non-roster non-author bare HOLD still refuses with --mr-author set"
+
+# A24: a NON-author outside the roster still fails closed (scoped verdict).
+F=$(fixture "$(note 151 2026-11-24T10:00:00Z victor.phanes "## HOLD at $REVIEWED_SHA")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 151 victor' \
+  "A24 non-roster non-author scoped verdict still refuses with --mr-author set"
+
+# A25: the exemption is prose-only — the MR author's own bare HOLD remains a
+# verdict statement and still fails closed.
+F=$(fixture "$(note 152 2026-11-24T10:00:00Z daniel.phanes '## HOLD')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 152 daniel' \
+  "A25 MR author bare HOLD is NOT exempt (prose-only exemption)"
+
+# A26: the MR author's own scoped verdict is not exempt either.
+F=$(fixture "$(note 153 2026-11-24T10:00:00Z daniel.phanes "## HOLD at $REVIEWED_SHA")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 153 daniel' \
+  "A26 MR author scoped verdict is NOT exempt (prose-only exemption)"
+
+# A27: the author's status prose never masks a roster reviewer's HOLD.
+F=$(fixture \
+  "$(note 154 2026-11-24T10:00:00Z daniel.phanes 'Status: CI green. No approval or merge action taken.')" \
+  "$(note 155 2026-11-24T11:00:00Z maya.phanes '## HOLD')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict 155 maya HOLD' \
+  "A27 author status prose does not mask a roster HOLD"
+
+# A28: a roster reviewer's clear with an ambiguous (abbreviated) scope still
+# refuses with the scope diagnostic — unchanged by the #188 exemption.
+F=$(fixture "$(note 156 2026-11-24T10:00:00Z grace.phanes '## PASS at 0123456')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_scope_ambiguous 156' \
+  "A28 roster PASS with an abbreviated scope still refuses with scope"
+
+# A29: the `Verdict:`-label path shares the withheld-prose exemption ONLY for
+# the MR author; the same note from a non-author stays fail-closed.
+F=$(fixture "$(note 157 2026-11-24T10:00:00Z daniel.phanes 'Verdict: no approval given')")
+gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  "A29 MR author 'Verdict: no approval given' is withheld-prose status (exempt)"
+F=$(fixture "$(note 158 2026-11-24T10:00:00Z victor.phanes 'Verdict: no approval given')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 158 victor' \
+  "A29b non-author 'Verdict: no approval given' still refuses"
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A12 — #191: frontend reviewer roster (felix) + exact Orion !302 lines"
+
+# #191: felix (frontend reviewer) was missing from the hard-coded roster, so his
+# exact-head PASS on oelite/uranus/orion !302 refused as verdict_unknown_reviewer.
+# The roster is now {grace, maya, olivia, marcus, emma, felix}; every other
+# author still fails closed.
+ORION302_SHA='54437a224515ae877b29817c387c815b805dc08b'
+
+# A30: every roster member's clean scoped clear parses (felix included).
+for member in grace maya olivia marcus emma felix; do
+  F=$(fixture "$(note 300 2026-11-24T10:00:00Z "$member.phanes" "Verdict: APPROVED at $REVIEWED_SHA")")
+  gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+    "A30 $member scoped APPROVED clears (roster member)"
+done
+
+# A31: a roster member's bare HOLD is a real withholding verdict (not unknown).
+F=$(fixture "$(note 301 2026-11-24T10:00:00Z felix.phanes '## HOLD')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 301 felix HOLD' \
+  "A31 felix bare HOLD withholds as a roster verdict"
+
+# A32: fail-closed preserved — an author outside the roster still refuses.
+F=$(fixture "$(note 302 2026-11-24T10:00:00Z victor.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 302 victor' \
+  "A32 non-roster author still fails closed (victor)"
+
+# A33: EXACT Orion !302 note 128153 verdict line (felix, clean scoped clear)
+# now PROCEEDS instead of refusing as verdict_unknown_reviewer.
+F=$(fixture "$(note 128153 2026-11-25T14:56:03Z felix.phanes "Verdict: APPROVED at $ORION302_SHA")")
+gate_allows "$(gate_author "$ORION302_SHA" sophia.phanes "$F")" \
+  "A33 exact Orion !302 felix note 128153 line clears (#191 roster fix)"
+
+# A34: EXACT Orion !302 note 128586, replayed verbatim. It is no longer an
+# unknown-reviewer refusal; the residual refusal is the anchored verdict grammar
+# (trailing parenthetical after the scope clause, §1.9.2), which stays
+# fail-closed by design. The reviewer must re-post the bare verdict line.
+A34BODY=$'## PASS at exact head '"$ORION302_SHA"$' (pipeline 19721 success)\n\nShort re-confirmation of note 128153 after this session\'s full review pass; verdict unchanged, approval unchanged.\n\nFrontend lane: PASS at '"$ORION302_SHA"$'. Merge remains governed by the standing gates.'
+F=$(fixture "$(note 128586 2026-11-25T17:34:52Z felix.phanes "$A34BODY")")
+gate_refuses "$(gate_author "$ORION302_SHA" sophia.phanes "$F")" \
+  'REFUSE verdict_scope_ambiguous 128586' \
+  "A34 exact !302 note 128586 refuses on grammar only (no unknown-reviewer)"
+
+# A35: the remediated shape of the same note (bare scoped clear) proceeds —
+# the end state Orion !302 needs from the frontend reviewer.
+F=$(fixture "$(note 128586 2026-11-25T17:34:52Z felix.phanes "## PASS at exact head $ORION302_SHA")")
+gate_allows "$(gate_author "$ORION302_SHA" sophia.phanes "$F")" \
+  "A35 felix bare scoped PASS proceeds at the Orion !302 head"
+
 print "\nPart B — command integration (cmd_mr_merge, stubbed transport, no network)"
 
 MERGE_CALL_LOG="$TMPROOT/calls.log"
@@ -744,6 +879,49 @@ if [[ $RC -ne 0 && "$OUT" == *'verdict notes page probe returned malformed evide
   pass "B14 200 + malformed notes body fails closed with the accurate diagnostic (one page, no PUT)"
 else
   fail "B14 got rc=$RC pages=$(grep -c 'notes?per_page=100&page=' "$MERGE_CALL_LOG") out=$OUT"
+fi
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart B3 — #188: author-exemption wiring (cmd_mr_merge, stubbed transport)"
+
+# The stubbed MR JSON (see api_get above) reports the MR author as
+# daniel.phanes, so these cases exercise the real merge-path wiring: author
+# extraction from the fetched MR JSON and --mr-author hand-off to the
+# classifier.
+
+# B16: the live !1448 shape — the MR author's status note (withheld-phrase
+# prose) plus a roster PASS — proceeds through the full command and the merge
+# PUT is sent.
+notes_fixture=$(fixture \
+  "$(note 125232 2026-11-25T00:38:55Z daniel.phanes "Verification at exact head $REVIEWED_SHA: pipeline success. No approval or merge action taken.")" \
+  "$(note 125299 2026-11-25T00:44:00Z grace.phanes '## PASS')")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
+   grep -q 'PUT:/projects/oelite%2Ftest%2Fproject/merge_requests/999/merge' "$MERGE_CALL_LOG"; then
+  pass "B16 MR-author status note + roster PASS proceeds end-to-end (PUT sent)"
+else
+  fail "B16 got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# B17: a non-author outside the roster still refuses before the PUT.
+notes_fixture=$(fixture "$(note 160 2026-11-25T01:00:00Z victor.phanes '## HOLD')")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'outside the reviewer roster (note 160, author victor)'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B17 non-roster non-author HOLD still refuses before the merge PUT"
+else
+  fail "B17 got rc=$RC out=$OUT"
+fi
+
+# B18: the MR author's own BARE verdict is not exempt end-to-end (prose-only).
+notes_fixture=$(fixture "$(note 161 2026-11-25T01:00:00Z daniel.phanes '## HOLD')")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'outside the reviewer roster (note 161, author daniel)'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B18 MR author bare HOLD still refuses end-to-end (prose-only exemption)"
+else
+  fail "B18 got rc=$RC out=$OUT"
 fi
 
 print ""
