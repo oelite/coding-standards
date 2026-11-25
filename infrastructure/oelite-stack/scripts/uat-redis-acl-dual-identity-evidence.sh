@@ -63,6 +63,16 @@ done
 log() { printf '[acl-dual-identity] %s\n' "$*"; }
 die() { printf '[acl-dual-identity] FATAL: %s\n' "$*" >&2; exit 1; }
 
+# Fail-closed identity validation: --identity is interpolated into a remote
+# `sh -c` redis-cli invocation; anything outside the safe character class is
+# refused before any cluster access (injection-shaped input never reaches k8s).
+# Note: bash =~ enables REG_NEWLINE, so the $ anchor would let a trailing
+# newline slip through; the glob guard closes that gap (and empties/whitespace).
+IDENTITY_RE='^[A-Za-z0-9_-]+$'
+if [[ -z "$IDENTITY" ]] || ! [[ "$IDENTITY" =~ $IDENTITY_RE ]] || [[ "$IDENTITY" == *[^A-Za-z0-9_-]* ]]; then
+  die "--identity must match $IDENTITY_RE (injection-shaped input refused)"
+fi
+
 k() { ./oelite-stack.sh cluster UAT kubectl "$@"; }
 
 export TMPDIR="${TMPDIR:-/private/var/folders/xc/qz0x7hm56q506t6jfytcvptm0000gn/T/opencode}"
@@ -186,8 +196,12 @@ FP_IDENTITY="$(bash scripts/credential-overlap.sh fingerprint <"$WORKDIR/identit
   printf '%s\n' '- In-memory ACL state is LOST on pod recreation. Any SETUSER-only change must be written back'
   printf '%s\n' "  to Secret $ACL_SECRET and re-read via a coordinated rollout restart (data-preserving: AOF load,"
   printf '%s\n' '  wait for PING, auto-rollback on auth failure — see scripts/uat-redis-acl-phase0-1-orion.sh).'
-  printf '%s\n' '- Redis 8.8 aclfile requires plaintext >password tokens; #hash re-auth is rejected after'
-  printf '%s\n' '  aclfile load (WRONGPASS).'
+  printf '%s\n' '- ACL-file entries accept the same password-token syntax as ACL SETUSER, including hashed'
+  printf '%s\n' '  #<sha256-digest> tokens (upstream-documented, not empirically verified in this deployment;'
+  printf '%s\n' '  an early observation of #hash re-auth rejection after aclfile load was never isolated or'
+  printf '%s\n' '  reproduced). Verify against your deployment Redis version before depending on hashed'
+  printf '%s\n' '  tokens; prefer hashed #<digest> tokens once confirmed to keep plaintext credentials'
+  printf '%s\n' '  out of the redis-prod-acl Secret.'
   printf '%s\n' '- Consumer connection format for StackExchange.Redis:'
   printf '%s\n' '  host:port,user=<project>,password=<secret>,defaultDatabase=0,abortConnect=false'
   printf "%s\n" "  (no redis:// URI; no base64 '=' padding — see docs/UAT-REDIS-ACL-MIGRATION.md)."

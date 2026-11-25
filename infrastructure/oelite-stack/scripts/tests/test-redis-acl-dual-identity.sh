@@ -121,6 +121,8 @@ assert_contains "runbook records reconnect/close requirement" "$(cat "$RB")" "re
 echo "== 8. Evidence generator: syntax + secret hygiene =="
 GEN="$STACK_DIR/scripts/uat-redis-acl-dual-identity-evidence.sh"
 if bash -n "$GEN"; then PASS=$((PASS+1)); echo "  PASS: generator parses (bash -n)"; else FAIL=$((FAIL+1)); echo "  FAIL: generator syntax"; fi
+assert_contains "generator fail-closes on injection-shaped --identity" "$(cat "$GEN")" '^[A-Za-z0-9_-]+$'
+assert_contains "generator documents hashed-token provenance honestly" "$(cat "$GEN")" "not empirically verified"
 assert_contains "generator records fingerprints via the shared helper" "$(cat "$GEN")" "credential-overlap.sh fingerprint"
 assert_contains "generator is declared read-only against the stack" "$(cat "$GEN")" "READ-ONLY"
 assert_not_contains "generator never echoes credential values" "$(cat "$GEN")" 'echo ".*password='

@@ -109,7 +109,10 @@ fi
 
 # Authenticate inside the pod via stdin — avoid -a argv.
 # Build default ACL with live plaintext (>password), not ACL LIST #hash.
-# Redis 8.8 UAT rejected #hash re-auth after aclfile load (WRONGPASS); >password works.
+# >password tokens are empirically confirmed working in UAT Redis 8.8 (Phase 0/1).
+# A reported #hash re-auth rejection was never isolated or reproduced; hashed
+# #<digest> tokens are accepted per upstream ACL SETUSER syntax — verify against
+# the deployment's Redis version before switching (prefer hashed once confirmed).
 log "capturing default ACL flags from live Redis (password taken from live requirepass)"
 {
   cat "$WORKDIR/legacy.pwd"

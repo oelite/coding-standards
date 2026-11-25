@@ -144,8 +144,15 @@ aclfile line; both authenticate concurrently until cutover completes.
   SETUSER-only change must be written back to Secret `redis-prod-acl` and re-read
   via a coordinated rollout restart (data-preserving: AOF load, wait for PING,
   auto-rollback on auth failure — see `scripts/uat-redis-acl-phase0-1-orion.sh`).
-- Redis 8.8 aclfile requires plaintext `>password` tokens; `#hash` re-auth is
-  rejected after aclfile load (WRONGPASS).
+- ACL-file entries accept the same password-token syntax as `ACL SETUSER` —
+  including hashed `#<sha256-digest>` tokens. **Provenance**: hashed tokens are
+  *upstream-documented* (the ACL file parses like `ACL SETUSER` arguments), not
+  *empirically verified* in this deployment; an early Phase 0 observation of
+  `#hash` re-auth rejection in UAT Redis 8.8 was never isolated or reproduced and
+  must not be relied on as a constraint. **Verify against your deployment's Redis
+  version before depending on hashed tokens.** Once confirmed working on your
+  build, prefer hashed `#<digest>` tokens over plaintext `>password` — plaintext
+  credentials in Secret `redis-prod-acl` are a security-posture regression.
 - Evidence artifact `acl-dual-identity.txt` is operator-local (gitignored
   `clusters/<ENV>/evidence/`); regenerate from the live stack with
   `scripts/uat-redis-acl-dual-identity-evidence.sh` (read-only probes,
