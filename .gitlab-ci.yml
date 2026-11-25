@@ -24,6 +24,12 @@ stages:
   - test
   - security
 
+variables:
+  GIT_STRATEGY: clone
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: "gc.auto"
+  GIT_CONFIG_VALUE_0: "0"
+
 # -----------------------------------------------------------------------------
 # get_sources serialization (coding-standards#168, ref #144/#163)
 # Every job of this project runs the runner-side `get_sources` stage against the
