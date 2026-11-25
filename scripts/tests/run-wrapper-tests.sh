@@ -1928,6 +1928,166 @@ else
   fail "untracked control: metadata not written at $OWNER_WT2/.git-worktree-owner"
 fi
 
+# ────────────────────────────────────────────────────────────────────
+# #178: issue-update — amend an issue description (body) under the named
+# agent's identity via the sanctioned single-issue PUT endpoint, verified
+# by an independent read-back, failing closed on HTTP errors and
+# malformed invocations. All offline: api_put/api_get/get_pat stubbed;
+# no network, no real PATs, no Keychain reads. Endpoint/PAT captures use
+# temp files because stub mutations do not survive $(...) subshells
+# (see the #151/#113 comments above).
+# ────────────────────────────────────────────────────────────────────
+print "\nTEST 50 (#178): issue-update success binds the named agent's identity"
+IU_DESC=$'## Goal\nAmended by issue-update with "quotes" and a \\ backslash'
+IU_DESC_FILE="$TMPROOT/issue-update-desc.txt"
+printf '%s' "$IU_DESC" > "$IU_DESC_FILE"
+IU_JSON="$(python3 -c 'import json, sys; print(json.dumps({"iid": 919, "description": open(sys.argv[1]).read()}))' "$IU_DESC_FILE")"
+IU_PUT_EP_FILE="$TMPROOT/iu-put-endpoint.txt"
+IU_PUT_PAT_FILE="$TMPROOT/iu-put-pat.txt"
+IU_PUT_DATA_FILE="$TMPROOT/iu-put-data.txt"
+T50=$(mktemp)
+api_put() { print -r -- "$1" > "$IU_PUT_EP_FILE"; print -r -- "$2" > "$IU_PUT_PAT_FILE"; print -r -- "$3" > "$IU_PUT_DATA_FILE"; _API_STATUS=200; _API_RESPONSE='{"iid":919}'; }
+api_get() { _API_STATUS=200; _API_RESPONSE="$IU_JSON"; }
+get_pat() {
+  case "$1" in
+    ethan) print 'iu-fixture-ethan-token' ;;
+    grace) print 'iu-fixture-grace-token' ;;
+    *) print 'iu-fixture-other-token' ;;
+  esac
+}
+RC=0
+cmd_issue_update oelite/x/y 919 ethan "$IU_DESC" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -eq 0 && "$IU_OUT" == *'[OK] Issue #919 description updated by ethan (verified by read-back)'* ]]; then
+  pass 'issue-update success path reports OK with read-back verification'
+else
+  fail "issue-update success path failed (rc=$RC): $IU_OUT"
+fi
+if [[ "$(cat "$IU_PUT_EP_FILE")" == '/projects/oelite%2Fx%2Fy/issues/919' ]]; then
+  pass 'issue-update PUTs the sanctioned single-issue endpoint'
+else
+  fail "unexpected PUT endpoint: $(cat "$IU_PUT_EP_FILE")"
+fi
+IU_PUT_DESC="$(python3 -c 'import json, sys; print(json.loads(open(sys.argv[1]).read())["description"], end="")' "$IU_PUT_DATA_FILE")"
+if [[ "$IU_PUT_DESC" == "$IU_DESC" ]]; then
+  pass 'issue-update payload carries the description verbatim'
+else
+  fail "payload description mangled: $(cat "$IU_PUT_DATA_FILE")"
+fi
+IU_PUT_PAT="$(cat "$IU_PUT_PAT_FILE")"
+if [[ "$IU_PUT_PAT" == 'iu-fixture-ethan-token' ]]; then
+  pass 'issue-update binds the named agent identity (ethan PAT used)'
+else
+  fail "identity binding failed: PUT used PAT [$IU_PUT_PAT]"
+fi
+RC=0
+cmd_issue_update oelite/x/y 919 grace "$IU_DESC" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+IU_PUT_PAT="$(cat "$IU_PUT_PAT_FILE")"
+if [[ ${RC:-0} -eq 0 && "$IU_PUT_PAT" == 'iu-fixture-grace-token' ]]; then
+  pass 'identity binding follows the agent argument (grace PAT used)'
+else
+  fail "identity binding for grace failed (rc=$RC, pat=$IU_PUT_PAT)"
+fi
+if [[ "$IU_OUT" != *'iu-fixture-'* && "$IU_OUT" != *'PRIVATE-TOKEN'* ]]; then
+  pass 'issue-update output never prints PAT material'
+else
+  fail "PAT material leaked into output: $IU_OUT"
+fi
+
+print "\nTEST 51 (#178): issue-update read-back mismatch fails closed"
+IU_MISMATCH_JSON='{"iid":919,"description":"drifted server-side body"}'
+api_put() { print -r -- "$1" > "$IU_PUT_EP_FILE"; _API_STATUS=200; _API_RESPONSE='{"iid":919}'; }
+api_get() { _API_STATUS=200; _API_RESPONSE="$IU_MISMATCH_JSON"; }
+cmd_issue_update oelite/x/y 919 ethan "$IU_DESC" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *'read-back mismatch'* && "$IU_OUT" != *'[OK]'* ]]; then
+  pass 'read-back mismatch refuses to claim success (fail closed)'
+else
+  fail "read-back mismatch did not fail closed (rc=$RC): $IU_OUT"
+fi
+
+print "\nTEST 52 (#178): issue-update read-back GET failure fails closed"
+api_put() { _API_STATUS=200; _API_RESPONSE='{"iid":919}'; }
+api_get() { _API_STATUS=500; _API_RESPONSE='{"message":"boom"}'; }
+cmd_issue_update oelite/x/y 919 ethan "$IU_DESC" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *'read-back GET failed'* && "$IU_OUT" != *'[OK]'* ]]; then
+  pass 'failed read-back GET refuses to claim success (fail closed)'
+else
+  fail "read-back GET failure did not fail closed (rc=$RC): $IU_OUT"
+fi
+
+print "\nTEST 53 (#178): issue-update PUT HTTP failure fails closed without read-back"
+IU_GET_TOUCHED=0
+api_put() { _API_STATUS=403; _API_RESPONSE='{"message":"403 Forbidden"}'; }
+api_get() { IU_GET_TOUCHED=1; _API_STATUS=200; _API_RESPONSE="$IU_JSON"; }
+cmd_issue_update oelite/x/y 919 ethan "$IU_DESC" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *"Failed to update issue #919 description (HTTP 403)"* && $IU_GET_TOUCHED -eq 0 ]]; then
+  pass 'HTTP 403 fails closed with a diagnostic and skips the read-back'
+else
+  fail "HTTP failure path wrong (rc=$RC, get=$IU_GET_TOUCHED): $IU_OUT"
+fi
+
+print "\nTEST 53b (#178): issue-update transport failure (HTTP 000) fails closed"
+api_put() { _API_STATUS=000; _API_RESPONSE=''; return 1; }
+cmd_issue_update oelite/x/y 919 ethan "$IU_DESC" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *"HTTP 000"* ]]; then
+  pass 'transport failure fails closed with an HTTP 000 diagnostic'
+else
+  fail "transport failure not handled (rc=$RC): $IU_OUT"
+fi
+
+print "\nTEST 54 (#178): issue-update malformed invocations mutate nothing"
+print -r -- 'CLEAN' > "$IU_PUT_EP_FILE"
+api_put() { print -r -- 'MUTATED' > "$IU_PUT_EP_FILE"; _API_STATUS=200; _API_RESPONSE='{}'; }
+api_get() { IU_GET_TOUCHED=1; _API_STATUS=200; _API_RESPONSE="$IU_JSON"; }
+cmd_issue_update "" 919 ethan "body" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *'project path required'* ]]; then
+  pass 'missing project path rejected with a diagnostic'
+else
+  fail "missing project path not rejected (rc=$RC): $IU_OUT"
+fi
+cmd_issue_update oelite/x/y "" ethan "body" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *'issue IID required'* ]]; then
+  pass 'missing issue IID rejected with a diagnostic'
+else
+  fail "missing issue IID not rejected (rc=$RC): $IU_OUT"
+fi
+cmd_issue_update oelite/x/y 919 ethan "" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *'description required'* ]]; then
+  pass 'missing description rejected with a diagnostic'
+else
+  fail "missing description not rejected (rc=$RC): $IU_OUT"
+fi
+cmd_issue_update oelite/x/y 919 nobody "body" >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *'Unknown agent: nobody'* ]]; then
+  pass 'unknown agent rejected by validate_agent'
+else
+  fail "unknown agent not rejected (rc=$RC): $IU_OUT"
+fi
+cmd_issue_update oelite/x/y 919 ethan "body" extra >"$T50" 2>&1 || RC=$?
+IU_OUT="$(<"$T50")"
+if [[ ${RC:-0} -ne 0 && "$IU_OUT" == *"unexpected argument 'extra'"* ]]; then
+  pass 'unexpected extra argument rejected with usage diagnostic'
+else
+  fail "extra argument not rejected (rc=$RC): $IU_OUT"
+fi
+if [[ "$(cat "$IU_PUT_EP_FILE")" == 'CLEAN' ]]; then
+  pass 'no malformed invocation reached the API'
+else
+  fail 'a malformed invocation mutated the API stub'
+fi
+rm -f "$T50"
+
+unset -f api_put api_get get_pat 2>/dev/null || true
+
 print ""
 print "════════════════════════════════════"
 print "Results: $PASS passed, $FAIL failed"

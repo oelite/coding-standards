@@ -1281,6 +1281,67 @@ print(json.dumps({'labels': labels}))
   fi
 }
 
+# ---------------------------------------------------------------------------
+# #178 (issue-update): amend an issue description (body) under the named
+# agent's identity via the sanctioned single-issue PUT endpoint
+# (PUT /projects/:id/issues/:iid with {description}). No raw-curl fallback
+# and no bypass flags. Fails closed on HTTP errors, verifies the persisted
+# body with an independent read-only read-back before claiming success, and
+# never prints PAT material (credentials are passed only inside request
+# headers, which are never echoed).
+# ---------------------------------------------------------------------------
+cmd_issue_update() {
+  local project_path="$1"
+  local iid="$2"
+  local agent="$3"
+  local description="$4"
+
+  # Malformed invocation: non-zero exit, clear diagnostic, no API mutation.
+  validate_agent "$agent" || return 1
+  [[ -z "$project_path" ]] && { echo "[ERROR] issue-update: project path required" >&2; return 1; }
+  [[ -z "$iid" ]] && { echo "[ERROR] issue-update: issue IID required" >&2; return 1; }
+  [[ -z "$description" ]] && { echo "[ERROR] issue-update: description required" >&2; return 1; }
+  [[ -n "${5:-}" ]] && {
+    echo "[ERROR] issue-update: unexpected argument '$5'; usage: issue-update <project-path> <iid> <agent> <description>" >&2
+    return 1
+  }
+
+  local encoded_path
+  encoded_path=$(url_encode_path "$project_path")
+
+  local data
+  data=$(python3 -c "import json; print(json.dumps({'description': $(json_encode_value "$description")}))")
+
+  local pat
+  pat=$(get_pat "$agent")
+  api_put "/projects/$encoded_path/issues/$iid" "$pat" "$data"
+
+  if [[ "$_API_STATUS" -ge 200 && "$_API_STATUS" -lt 300 ]]; then
+    # Independent read-back: re-fetch the issue under the same PAT and
+    # require the persisted description to match exactly. Both sides are
+    # captured via command substitution so trailing-newline stripping is
+    # identical on sent and read-back values.
+    local readback_rc=0 readback_desc expected_desc
+    api_get "/projects/$encoded_path/issues/$iid" "$pat" || readback_rc=$?
+    if (( readback_rc != 0 )) || [[ "$_API_STATUS" != "200" ]]; then
+      echo "[ERROR] issue-update: description PUT returned HTTP 2xx but the read-back GET failed before a usable response (HTTP ${_API_STATUS:-none}); refusing to claim success (fail closed)." >&2
+      return 1
+    fi
+    readback_desc=$(printf '%s' "$_API_RESPONSE" | json_get "description" "")
+    expected_desc=$(printf '%s' "$description")
+    if [[ "$readback_desc" != "$expected_desc" ]]; then
+      echo "[ERROR] issue-update: read-back mismatch — the persisted description does not match what was sent; refusing to claim success (fail closed)." >&2
+      return 1
+    fi
+    echo "[OK] Issue #$iid description updated by $agent (verified by read-back)"
+  else
+    echo "[ERROR] Failed to update issue #$iid description (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    echo "$_API_RESPONSE" >&2
+    return 1
+  fi
+}
+
 cmd_worktree_create() {
   local agent="$1"
   local branch="$2"
@@ -6941,6 +7002,12 @@ COMMANDS:
     Update issue status (opened or closed) as the specified agent.
     Example: oelite-gitlab.sh issue-status uranus/origin-auth 42 emma closed
 
+  issue-update <project-path> <iid> <agent> <description>
+    Amend an issue description (body) as the specified agent via the
+    sanctioned single-issue PUT endpoint. The persisted body is verified
+    by an independent read-back; fails closed on HTTP errors.
+    Example: oelite-gitlab.sh issue-update oelite/jupiter/apex 919 isabella "## Goal ..."
+
   worktree-create <agent> <branch> [--base <branch>] [--issue <iid>] [--no-issue] [--owner <team-member>] [--force]
     Create a git worktree for an agent with per-worktree identity.
     Default base branch is 'develop'. For backward compatibility, you may also
@@ -7416,6 +7483,7 @@ case "$command" in
   issue-comment)  cmd_issue_comment "$@" ;;
   issue-status)   cmd_issue_status "$@" ;;
   issue-label)    cmd_issue_label "$@" ;;
+  issue-update)   cmd_issue_update "$@" ;;
  worktree-create) cmd_worktree_create "$@" ;;
  worktree-sync) cmd_worktree_sync "$@" ;;
  worktree-list) cmd_worktree_list "$@" ;;
