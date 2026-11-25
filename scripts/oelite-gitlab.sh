@@ -5241,7 +5241,7 @@ reject_merge_deletion() {
 # ---------------------------------------------------------------------------
 mr_merge_verdict_gate() {
   python3 - "$@" <<'PYVERDICT'
-import json, re, sys
+import json, re, sys, unicodedata
 from datetime import datetime
 
 ROSTER = {"grace", "maya", "olivia", "marcus", "emma", "felix"}
@@ -5306,8 +5306,29 @@ def note_lines(body):
 def decorate(line):
     """Strip markdown decoration so house-style verdict lines are visible
     (Grace B1). Bold markers are removed only at word boundaries; quotes and
-    backticks are PRESERVED so de-decoration cannot manufacture a clear."""
-    text = re.sub(r"^(?:>\s*)+", "", line.strip())
+    backticks are PRESERVED so de-decoration cannot manufacture a clear.
+
+    #192: strip leading Unicode format/invisible codepoints (category Cf,
+    plus U+200B-200D/U+2060/U+FEFF) BEFORE any other decoration so a
+    zero-width prefix cannot defeat the ^-anchored verdict token match. The
+    strip is leading-only so it can never fabricate a mid-line token; quoted/
+    indented fail-closed behaviour is preserved (the quoted flag is computed
+    from the raw line, separately).
+    """
+    text = line
+    # Drop leading invisible/format codepoints and surrounding whitespace.
+    changed = True
+    while changed and text:
+        changed = False
+        if text[0].isspace():
+            text = text[1:]
+            changed = True
+            continue
+        if unicodedata.category(text[0]) == "Cf":
+            text = text[1:]
+            changed = True
+            continue
+    text = re.sub(r"^(?:>\s*)+", "", text)
     text = re.sub(r"^#{1,6}\s+", "", text)
     text = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", text)
     return re.sub(r"(?:^|(?<=\s))(?:\*\*|__)(?=\S)|(?:\*\*|__)(?=\s|$)", "", text).strip()

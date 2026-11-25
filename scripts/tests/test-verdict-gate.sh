@@ -924,6 +924,21 @@ else
   fail "B18 got rc=$RC out=$OUT"
 fi
 
+# B19/B20 (#192): a verdict line prefixed by a leading Unicode format/invisible
+# codepoint classifies identically to the clean line — a withholding token still
+# withholds, a clearing token still clears. Covers U+200B/200C/200D/2060/FEFF.
+for cp in 200b 200c 200d 2060 feff; do
+  invis=$(python3 -c 'import sys; sys.stdout.write(chr(int(sys.argv[1],16)))' "$cp")
+  # Withholding: <invis>HOLD must still refuse as HOLD for a roster reviewer.
+  F=$(fixture "$(note 200 2026-11-25T02:00:00Z grace.phanes "${invis}HOLD")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 200 grace HOLD' \
+    "B19 U+$cp leading codepoint does not defeat a HOLD"
+  # Clearing: <invis>PASS at exact head <sha> must still clear.
+  F=$(fixture "$(note 201 2026-11-25T02:00:00Z grace.phanes "${invis}PASS at exact head $REVIEWED_SHA")")
+  gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+    "B20 U+$cp leading codepoint does not defeat a scoped PASS"
+done
+
 print ""
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
