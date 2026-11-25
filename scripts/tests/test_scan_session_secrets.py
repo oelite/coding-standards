@@ -30,11 +30,17 @@ SCANNER = Path(__file__).resolve().parents[1] / "scan-session-secrets.py"
 HIGH_ENTROPY_TOKEN = b"Zk9m2Qp7" + b"Lw4Rt8Yb" + b"3Vc6Xh1J" + b"n5Gd0AsX"
 
 # Path-shaped tokens that must NOT trip the entropy heuristic (Maya 125972):
-# these are the exact shapes that motivated the old blanket slash exemption.
+# these are the exact false positives that motivated the old blanket slash
+# exemption and the shape that AGENTS.md's pre-existing doc paths take.
 PATH_TOKENS = (
     b"SCRIPT_DIR" + b"/lib" + b"/mr_pipeline_guard",
     b"FIXTURES" + b"/verdict-gate-183-replay",
     b"FIXTURES" + b"/verdict-gate-208-note-124835",
+    # Exact AGENTS.md doc paths (digit-leading repo directory + digit-leading
+    # filename). They live on the MR-introduced scan surface whenever AGENTS.md
+    # changes, so they are pinned here to keep the structural test honest.
+    b"1_dotNet_coding_standards" + b"/16-SHARED-LOCAL-INFRASTRUCTURE.md",
+    b"1_dotNet_coding_standards" + b"/19-M2M-INTEGRATION-STANDARD.md",
 )
 
 # Slash-bearing credential-shaped blob (Maya !211 125972 Findings B/C). It has

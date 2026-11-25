@@ -70,7 +70,7 @@ def collect_files(root: Path) -> set[Path]:
     return files
 
 
-_PATH_SEGMENT_RE = re.compile(rb"[A-Za-z_][A-Za-z0-9_.\-]*")
+_PATH_SEGMENT_RE = re.compile(rb"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
 # Leading path markers that are not identifier segments themselves.
 _PATH_PREFIXES = (b"../", b"./", b"~/", b"/")
 
@@ -78,15 +78,22 @@ _PATH_PREFIXES = (b"../", b"./", b"~/", b"/")
 def _is_path_like_token(token: bytes) -> bool:
     """True only for structurally path-shaped slash-bearing runs.
 
-    Exempts repository path/symbol references (for example SCRIPT_DIR/lib/x or
-    FIXTURES/name-123) from the high-entropy heuristic while leaving a random
-    slash-bearing blob — a base64 secret — subject to it (Maya !211 125972).
+    Exempts repository path/symbol references (for example SCRIPT_DIR/lib/x,
+    FIXTURES/name-123, or the repo doc paths
+    1_dotNet_coding_standards/16-SHARED-LOCAL-INFRASTRUCTURE.md) from the
+    high-entropy heuristic while leaving a random slash-bearing blob — a
+    base64 secret — subject to it (Maya !211 125972).
 
     A run qualifies as a path only when it has a slash, carries no base64
     marker (``+``/``=``), carries an in-segment word separator (``-``/``_``),
     and splits into at least two identifier-shaped segments after stripping a
-    leading absolute/relative marker. Everything else — including a slash-
-    bearing base64 blob — still reaches the entropy check.
+    leading absolute/relative marker. Segments may start with a digit because
+    real repository directories and files do (for example
+    ``1_dotNet_coding_standards`` or ``16-SHARED-...md``); a base64 blob
+    cannot satisfy the ``-``/``_`` + ``/`` + no-``+``/``=`` combination
+    naturally, so digit-leading segments do not reopen Finding B. Everything
+    else — including a slash-bearing base64 blob — still reaches the entropy
+    check.
     """
     if b"/" not in token:
         return False
