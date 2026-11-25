@@ -1400,6 +1400,10 @@ api_get() {
   print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
   _API_STATUS=200
   case "$1" in
+    */notes*)
+      # #173: verdict evaluation is mandatory on the merge path, so every
+      # merge attempt reads the notes. This fixture returns a clear slate.
+      _API_RESPONSE='[]' ;;
     */approvals)
       if [[ "$scenario" == approvals-http ]]; then
         _API_STATUS=403
@@ -1484,8 +1488,8 @@ merge_case() {
     none) want_calls='' ;;
     read) want_calls="GET:$endpoint" ;;
     approvals) want_calls="GET:$endpoint GET:$endpoint/approvals" ;;
-    merge) want_calls="GET:$endpoint GET:$endpoint/approvals PUT:$endpoint/merge" ;;
-    conflict) want_calls="GET:$endpoint GET:$endpoint/approvals PUT:$endpoint/merge GET:$endpoint" ;;
+    merge) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge" ;;
+    conflict) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge GET:$endpoint" ;;
   esac
 
   if [[ "$RC" == "$expected_rc" && "$OUT" == *"$expected_diag"* && "${(j: :)calls}" == "$want_calls" ]] &&

@@ -60,17 +60,23 @@ scan-session-secrets:
   image: python:3.12-alpine
   # Serialize get_sources with all other jobs/pipelines of this project (#168).
   resource_group: git-template-build-lock
+  variables:
+    GIT_DEPTH: "0"
   script:
     - |
       set -eu
+      apk add --no-cache git >/dev/null
       scan_inputs="$CI_PROJECT_DIR/.ci-scan-inputs"
       transcripts_dir="$scan_inputs/session-transcripts"
       artifacts_dir="$scan_inputs/mr-artifacts"
       rm -rf "$scan_inputs"
       mkdir -p "$transcripts_dir" "$artifacts_dir"
 
-      # CI has no session transcript producer; supply an explicit empty input.
-      # Scan every changed file from the MR diff or the branch commit instead.
+      # CI has no session transcript producer; the transcripts input is an
+      # explicitly empty directory, which the scanner passes on (scanned 0).
+      # The MR-introduced files (non-deleted changed files) are copied into
+      # the artifacts input so the scan still runs on real content and reports
+      # genuine findings; a finding on an MR-introduced file is a real signal.
       if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ]; then
         diff_base="$CI_MERGE_REQUEST_DIFF_BASE_SHA"
       else
@@ -89,7 +95,7 @@ scan-session-secrets:
       rm -f "$changed_files"
 
       OELITE_SESSION_TRANSCRIPTS_DIR="$transcripts_dir" \
-        OELITE_MR_ARTIFACTS_DIR="$artifacts_dir" \
+      OELITE_MR_ARTIFACTS_DIR="$artifacts_dir" \
         python3 scripts/scan-session-secrets.py \
           "$transcripts_dir" "$artifacts_dir"
   rules:
@@ -97,11 +103,9 @@ scan-session-secrets:
     - if: '$CI_COMMIT_BRANCH == "develop"'
   timeout: 10m
   interruptible: true
-  # Fail-soft removed and inputs wired (Grace !211 125842): the job now always
-  # receives real directories and executes the scanner over the changed MR /
-  # branch files, so a scanner failure blocks the pipeline again. The scanner's
-  # own fail-closed semantics (nonzero exit on missing/invalid inputs when
-  # invoked) are unchanged.
+  # Fail-closed: both input directories are wired (transcripts empty by
+  # configuration; artifacts carry the MR-introduced files).  No allow-failure
+  # exemption: a scanner failure (exit 1) blocks the pipeline.
 
 # -----------------------------------------------------------------------------
 # UAT integration auth template (V2, TASK-99) — DOCUMENTED PATTERN, NON-BLOCKING

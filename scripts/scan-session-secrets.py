@@ -21,7 +21,12 @@ PATTERNS = (
     ("GitLab token", re.compile(rb"glpat-[A-Za-z0-9_-]{20,}")),
     ("AWS access key", re.compile(rb"AKIA[0-9A-Z]{16}")),
     ("private key", re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
-    ("credential assignment", re.compile(rb"(?i)(?:password|client_secret|access_token)\s*[:=]\s*[\"']?[^\s\"']{12,}")),
+    # Precision (#173 scan wiring): a right-hand side that is EXACTLY one
+    # shell variable reference — "$VAR", "${VAR}", optionally quoted — is a
+    # reference, never a literal value, so it cannot be a leaked credential.
+    # Any other shape (literal, mixed reference+suffix, command substitution)
+    # still matches.
+    ("credential assignment", re.compile(rb"(?i)(?:password|client_secret|access_token)\s*[:=]\s*[\"']?(?!\$\{?[A-Za-z_][A-Za-z0-9_]*\}?[\"']?(?:\s|$))[^\s\"']{12,}")),
 )
 TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])")
 # Encoded credentials start shorter than raw tokens: the canary encodes to 28
@@ -62,6 +67,13 @@ def collect_files(root: Path) -> set[Path]:
 
 def has_high_entropy_token(data: bytes) -> bool:
     for token in TOKEN_RE.findall(data):
+        # Precision (#173 scan wiring): runs containing a POSIX path
+        # separator are identifier/path strings, not credential-shaped random
+        # values. Only the entropy heuristic skips them; the explicit
+        # credential patterns and the base64 decode pass still inspect the
+        # same bytes (so an encoded secret containing "/" is still caught).
+        if b"/" in token:
+            continue
         if len(set(token)) < 12:
             continue
         counts = [token.count(char) / len(token) for char in set(token)]

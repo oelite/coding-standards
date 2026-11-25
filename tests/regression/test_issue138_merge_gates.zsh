@@ -75,6 +75,7 @@ curl() {
       case "$ep" in
         */approvals) resp="$GET_APPROVALS_BODY" code="$GET_APPROVALS_STATUS" ;;
         */user)      resp="$GET_USER_BODY" code="$GET_USER_STATUS" trc="$GET_USER_RC" ;;
+        */notes*)    resp='[]' code=200 ;;  # #173 mandatory verdict gate: clear slate fixture
         *)           resp="$GET_MR_BODY" code="$GET_MR_STATUS" ;;
       esac ;;
     PUT) resp="$PUT_BODY" code="$PUT_STATUS" trc="$PUT_RC" ;;

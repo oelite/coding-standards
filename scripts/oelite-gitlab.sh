@@ -4825,7 +4825,7 @@ SUPERSEDED_TOKEN = re.compile(r"^\[superseded\][ \t]*[.!]?[ \t]*$", re.I)
 
 def refuse(*parts):
     print("REFUSE", *parts)
-    sys.exit(0)
+    sys.exit(1)
 
 
 def note_lines(body):

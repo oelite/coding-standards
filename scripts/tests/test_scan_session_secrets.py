@@ -242,26 +242,48 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("[PASS]", result.stdout)
 
-    # ── CI job fail-closed contract (AC-1c) ───────────────────────────────
+    # ── CI job wiring contract (#173 scan remediation, Grace !211 125842) ──
 
-    def test_ci_job_fails_closed_on_missing_inputs(self) -> None:
-        # The checked-in CI job must refuse to run without both input
-        # directories (exit 2), never silently pass when a producer fails.
-        # Note: the job itself is currently fail-soft (allow_failure: true)
-        # until an input producer is wired; that pipeline-level flag is NOT
-        # asserted here — this test pins the scanner-side fail-closed guards,
-        # which are unchanged by the job's pipeline blocking behavior.
+    def _ci_job_block(self) -> str:
         ci_yml = Path(__file__).resolve().parents[2] / ".gitlab-ci.yml"
         text = ci_yml.read_text(encoding="utf-8")
         start = text.index("scan-session-secrets:")
-        end = text.index("\n  rules:", start)
-        block = text[start:end]
-        self.assertIn('test -n "${OELITE_SESSION_TRANSCRIPTS_DIR:-}"', block)
-        self.assertIn('test -d "$OELITE_SESSION_TRANSCRIPTS_DIR"', block)
-        self.assertIn('test -n "${OELITE_MR_ARTIFACTS_DIR:-}"', block)
-        self.assertIn('test -d "$OELITE_MR_ARTIFACTS_DIR"', block)
-        self.assertEqual(block.count("exit 2"), 4)
+        end = text.index("\n.uat-integration-auth:", start)
+        return text[start:end]
+
+    def test_ci_job_supplies_real_inputs_and_is_blocking(self) -> None:
+        # The job must construct both input directories itself (no external
+        # producer required in CI), invoke the scanner over them, and carry NO
+        # allow_failure: a scanner failure (exit 1) blocks the pipeline.
+        block = self._ci_job_block()
+        self.assertIn('mkdir -p "$transcripts_dir" "$artifacts_dir"', block)
+        self.assertIn("OELITE_SESSION_TRANSCRIPTS_DIR=\"$transcripts_dir\"", block)
+        self.assertIn("OELITE_MR_ARTIFACTS_DIR=\"$artifacts_dir\"", block)
         self.assertIn("scripts/scan-session-secrets.py", block)
+        self.assertNotIn("allow_failure", block)
+        # MR-introduced files are the artifact surface the scan runs on.
+        self.assertIn("--diff-filter=d", block)
+        # The scanner is invoked fail-closed on missing inputs elsewhere; the
+        # job-level guards were replaced by the job supplying real directories.
+
+    def test_variable_reference_rhs_is_not_a_credential_finding(self) -> None:
+        # A pure shell variable reference cannot be a leaked literal secret.
+        result = self.scan(b'client_secret="$OELITE_UAT_IAM_CLIENT_SECRET"\n')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[PASS]", result.stdout)
+        result = self.scan(b"password: ${SESSION_TOKEN_VAR}\n")
+        self.assertEqual(result.returncode, 0)
+
+    def test_literal_credential_assignment_still_fails(self) -> None:
+        # The precision fix must not excuse literal values, including ones that
+        # merely *mention* a variable name elsewhere on the line.
+        synthetic_value = b"SYNTHETIC_LITERAL_VALUE_9876"
+        result = self.scan(b'client_secret="' + synthetic_value + b'"\n')
+        self.assertEqual(result.returncode, 1)
+        self.assert_no_planted_value_in_output(result, synthetic_value)
+        # Mixed reference + literal suffix is still a candidate literal.
+        result = self.scan(b"password=$BASE_VAR-lit3ralSuffix0123\n")
+        self.assertEqual(result.returncode, 1)
 
 
 if __name__ == "__main__":
