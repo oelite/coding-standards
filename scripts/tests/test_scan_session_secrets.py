@@ -14,6 +14,7 @@ still proven to trigger the scanner (see test_assembled_fixtures_still_detected)
 """
 
 import base64
+import math
 import os
 import subprocess
 import sys
@@ -58,6 +59,14 @@ CANARY_TEXT = CANARY.decode()
 
 SCANNER_SOURCE = Path(__file__).resolve().parents[1] / "scan-session-secrets.py"
 WRAPPER_TEST_HARNESS = Path(__file__).resolve().parent / "run-wrapper-tests.sh"
+
+
+def _entropy(value: bytes) -> float:
+    """Shannon entropy in bits/char, identical to the scanner's own formula."""
+    if not value:
+        return 0.0
+    counts = [value.count(char) / len(value) for char in set(value)]
+    return -sum(probability * math.log2(probability) for probability in counts)
 
 
 class ScannerTests(unittest.TestCase):
@@ -204,6 +213,60 @@ class ScannerTests(unittest.TestCase):
         payload = (
             b"SCREAMING" + b"_SNAKE_ENV_KEY=false\n"
             b"SCHEMA" + b"_PROJECT_USER" + b"=oelite" + b"-origin-auth\n"
+            b"CURRENT_OS" + b"_PASSWORD" + b'="' + b"$(" + b"read_value OPENSEARCH_PASSWORD" + b')"' + b"\n"
+        )
+        result = self.scan(payload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
+    # ── #201: value-half judgement for diluting assignment names ──────────
+
+    def test_diluting_single_char_name_no_longer_masks_high_entropy_value(self) -> None:
+        """#201 / Maya 130075 on !243: dilution must not hide a real value.
+
+        A name dominated by ~15+ repetitions of a single character dilutes the
+        combined run's Shannon entropy below the 4.2 threshold. The value half
+        is a genuine 32-char high-entropy literal, so the scanner must still
+        fail once the value half is judged in addition to the whole run.
+        """
+        diluting_name = b"A" * 18
+        combined = diluting_name + b"=" + HIGH_ENTROPY_TOKEN
+        # Pin the exact residual shape: the whole run dips below threshold
+        # while the value half stays a real token-length high-entropy literal.
+        self.assertLess(_entropy(combined), 4.2)
+        self.assertGreaterEqual(_entropy(HIGH_ENTROPY_TOKEN), 4.2)
+        result = self.scan(combined + b"\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
+
+    def test_diluting_assignment_name_with_low_entropy_value_stays_exempt(self) -> None:
+        """The added value-half judgement must not create a new false positive.
+
+        Same malformed (diluting) name, but the value half is short and
+        low-entropy: behaviour must stay identical to the !243 head.
+        """
+        diluting_name = b"A" * 18
+        low_entropy_value = b"oelite" + b"-origin-auth"
+        combined = diluting_name + b"=" + low_entropy_value
+        self.assertLess(_entropy(combined), 4.2)
+        self.assertLess(_entropy(low_entropy_value), 4.2)
+        result = self.scan(combined + b"\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[PASS]", result.stdout)
+
+    def test_value_half_judgement_preserves_legit_exemptions(self) -> None:
+        """#201 negative controls: legitimate assignment shapes still pass.
+
+        A SCREAMING_SNAKE key with a short low-entropy value, a schema/username
+        row, a pure ``$VAR`` / ``${VAR}`` reference and a balanced command
+        substitution all stay exempt after the value-half judgement is added.
+        """
+        payload = (
+            b"SCREAMING" + b"_SNAKE_ENV_KEY=false\n"
+            b"RABBIT" + b"MQ_PROJECT_USER=oelite" + b"-origin-auth\n"
+            b"client_secret=" + b'"' + b"$" + b"OELITE_UAT_IAM_CLIENT_SECRET" + b'"' + b"\n"
+            b"password: " + b"${" + b"SESSION_TOKEN_VAR" + b"}\n"
             b"CURRENT_OS" + b"_PASSWORD" + b'="' + b"$(" + b"read_value OPENSEARCH_PASSWORD" + b')"' + b"\n"
         )
         result = self.scan(payload)
