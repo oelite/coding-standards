@@ -4712,7 +4712,7 @@ reject_merge_deletion() {
 }
 
 # ---------------------------------------------------------------------------
-# #173: verdict-aware gate (opt-in with --verdict-gate).
+# #173: mandatory verdict-aware consent gate (the legacy flag is compatibility-only).
 #
 # SHA binding (#166) proves identity, not consent. This gate classifies the
 # LATEST verdict statement per reviewing agent from the MR's non-system notes
@@ -4782,9 +4782,10 @@ reject_merge_deletion() {
 # <note-id>` / `REFUSE verdict_conditional_undischarged <note-id> <reviewer>` /
 # `REFUSE verdict_unknown_reviewer <note-id> <reviewer>` /
 # `REFUSE verdict_authorization_untrusted <note-id> <author>` /
-# `REFUSE verdict_notes_*`. This gate is opt-in so existing scripted flows are
-# unchanged; Emma merges SHOULD pass --verdict-gate (see the CLI reference in
-# AGENTS.md). No network access beyond the notes GET the caller already owns.
+# `REFUSE verdict_notes_*`. Evaluation is UNCONDITIONAL on the governed merge
+# path (Marcus !211 125836): omission of --verdict-gate can never bypass it;
+# the flag is accepted as a compatibility no-op. No network access beyond the
+# notes GET the caller already owns.
 # ---------------------------------------------------------------------------
 mr_merge_verdict_gate() {
   python3 - "$@" <<'PYVERDICT'
@@ -5155,7 +5156,6 @@ cmd_mr_merge() {
   local mr_iid="${2:-}"
   local agent=emma expected_sha=""
   local allow_failed_pipeline=0 pipeline_override_arg=""
-  local verdict_gate=0
   reject_merge_deletion "$@" || return 1
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
@@ -5179,7 +5179,9 @@ cmd_mr_merge() {
         expected_sha="${2:l}"
         shift 2 ;;
       --verdict-gate)
-        verdict_gate=1
+        # #173 (Marcus !211 125836): accepted for backward compatibility only.
+        # Verdict evaluation is unconditional on this path; omission can never
+        # bypass the consent gate.
         shift ;;
       --i-understand-failed-pipeline)
         # #138 gap 2: explicit acknowledgement required to merge while the
@@ -5253,66 +5255,66 @@ cmd_mr_merge() {
   fi
   rm -f "$gate_mr_file" "$gate_approvals_file"
 
-  # #173 verdict gate (opt-in): latest named verdict per reviewer at the
+  # #173 verdict gate (mandatory): latest named verdict per reviewer at the
   # reviewed SHA. Fail closed on HOLD/BLOCKED/CHANGES REQUESTED/CONDITIONAL
   # unless an explicit authorization note postdates the verdict and names the
-  # reviewer, the verdict token, and the exact reviewed SHA.
-  if [[ $verdict_gate -eq 1 ]]; then
-    local gate_notes_dir gate_notes_file verdict_verdict page page_file page_count
-    gate_notes_dir=$(mktemp -d) || return 1
-    # W5: guarantee cleanup even if the embedded classifier exits non-zero.
-    trap 'rm -rf "$gate_notes_dir"' EXIT
-    page=1
-    while (( page <= 10 )); do
-      gate_notes_file="$gate_notes_dir/page-$page.json"
-      if ! api_get "$endpoint/notes?per_page=100&page=$page&sort=asc&order_by=created_at" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
-        echo "[ERROR] MR !$mr_iid verdict notes could not be fetched (HTTP ${_API_STATUS:-unknown}); consent cannot be verified at the reviewed SHA $expected_sha. No merge sent." >&2
-        trap - EXIT; rm -rf "$gate_notes_dir"; return 1
-      fi
-      printf '%s' "$_API_RESPONSE" > "$gate_notes_file"
-      page_count=$(mr_merge_verdict_gate --page-count "$gate_notes_file" 2>/dev/null) || page_count=0
-      if (( page_count < 100 )); then
-        break
-      fi
-      if (( page == 10 )); then
-        echo "[ERROR] MR !$mr_iid verdict note history exceeds the 1000-note safety cap (10 full pages); later verdicts may exist and cannot be evaluated (fail closed). No merge sent." >&2
-        echo "[HINT] Record human adjudication as an explicit authorization note that names the reviewer, the verdict token and the reviewed SHA $expected_sha, or trim the MR's note history, then re-run --verdict-gate." >&2
-        trap - EXIT; rm -rf "$gate_notes_dir"; return 1
-      fi
-      page=$((page + 1))
-    done
-    verdict_verdict=$(mr_merge_verdict_gate "$expected_sha" "$gate_notes_dir"/page-*.json)
-    trap - EXIT
-    rm -rf "$gate_notes_dir"
-    if [[ "$verdict_verdict" != PROCEED ]]; then
-      local blocking_id blocking_reviewer blocking_verdict
-      blocking_id=$(printf '%s' "$verdict_verdict" | awk '{print $3}')
-      blocking_reviewer=$(printf '%s' "$verdict_verdict" | awk '{print $4}')
-      blocking_verdict=$(printf '%s' "$verdict_verdict" | awk '{for (i = 5; i <= NF; i++) printf "%s%s", $i, (i < NF ? " " : "")}')
-      case "$verdict_verdict" in
-        REFUSE\ verdict\ *)
-          echo "[ERROR] MR !$mr_iid has an active $blocking_verdict verdict from $blocking_reviewer (note $blocking_id) at the reviewed SHA $expected_sha; the merge is not authorized. No merge sent." >&2
-          echo "[HINT] Obtain an explicit authorization note that postdates note $blocking_id and names $blocking_reviewer, the verdict $blocking_verdict and the reviewed SHA $expected_sha, or have $blocking_reviewer record a clearing verdict at this head." >&2 ;;
-        REFUSE\ verdict_conditional_undischarged\ *)
-          echo "[ERROR] MR !$mr_iid has an active CONDITIONAL verdict from $blocking_reviewer (note $blocking_id) whose condition(s) are not discharged at the reviewed SHA $expected_sha; a CONDITIONAL verdict may only be cleared by an authorization that names the verdict note, the reviewer, the verdict token, the reviewed SHA, each condition and its discharge evidence (fail closed). No merge sent." >&2
-          echo "[HINT] Record: AUTHORIZATION: clears $blocking_reviewer CONDITIONAL note $blocking_id at $expected_sha; discharge <condition> => <evidence>[; discharge <condition> => <evidence> ...] — one clause per condition, authored by $blocking_reviewer or emma." >&2 ;;
-        REFUSE\ verdict_scope_ambiguous\ *)
-          echo "[ERROR] MR !$mr_iid note $blocking_id declares more than one reviewed SHA (or a non-full-length SHA) via the verdict scope clause; the verdict scope is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
-        REFUSE\ verdict_unknown_reviewer\ *)
-          echo "[ERROR] MR !$mr_iid carries a verdict statement from an author outside the reviewer roster (note $blocking_id, author $blocking_reviewer); verdict provenance is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
-        REFUSE\ verdict_ambiguous\ *)
-          echo "[ERROR] MR !$mr_iid note $blocking_id carries a qualified, quoted, mixed or otherwise non-unambiguous verdict statement; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
-        REFUSE\ verdict_authorization_untrusted\ *)
-          echo "[ERROR] MR !$mr_iid note $blocking_id is an authorization from an unauthorized author ($blocking_reviewer); only the withholding reviewer or emma may lift a verdict. No merge sent." >&2 ;;
-        REFUSE\ verdict_notes_truncated)
-          echo "[ERROR] MR !$mr_iid verdict note history is truncated at the safety cap; later verdicts may exist and cannot be evaluated (fail closed). No merge sent." >&2 ;;
-        REFUSE\ verdict_notes_*)
-          echo "[ERROR] MR !$mr_iid verdict notes evidence is unavailable or malformed ($verdict_verdict); consent cannot be verified (fail closed). No merge sent." >&2 ;;
-        *)
-          echo "[ERROR] MR !$mr_iid verdict gate could not be evaluated ($verdict_verdict); refusing (fail closed). No merge sent." >&2 ;;
-      esac
-      return 1
+  # reviewer, the verdict token, and the exact reviewed SHA. The evaluation is
+  # unconditional on this governed merge path (Marcus !211 125836): no flag or
+  # invocation form can skip it.
+  local gate_notes_dir gate_notes_file verdict_verdict page page_file page_count
+  gate_notes_dir=$(mktemp -d) || return 1
+  # W5: guarantee cleanup even if the embedded classifier exits non-zero.
+  trap 'rm -rf "$gate_notes_dir"' EXIT
+  page=1
+  while (( page <= 10 )); do
+    gate_notes_file="$gate_notes_dir/page-$page.json"
+    if ! api_get "$endpoint/notes?per_page=100&page=$page&sort=asc&order_by=created_at" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
+      echo "[ERROR] MR !$mr_iid verdict notes could not be fetched (HTTP ${_API_STATUS:-unknown}); consent cannot be verified at the reviewed SHA $expected_sha. No merge sent." >&2
+      trap - EXIT; rm -rf "$gate_notes_dir"; return 1
     fi
+    printf '%s' "$_API_RESPONSE" > "$gate_notes_file"
+    page_count=$(mr_merge_verdict_gate --page-count "$gate_notes_file" 2>/dev/null) || page_count=0
+    if (( page_count < 100 )); then
+      break
+    fi
+    if (( page == 10 )); then
+      echo "[ERROR] MR !$mr_iid verdict note history exceeds the 1000-note safety cap (10 full pages); later verdicts may exist and cannot be evaluated (fail closed). No merge sent." >&2
+      echo "[HINT] Record human adjudication as an explicit authorization note that names the reviewer, the verdict token and the reviewed SHA $expected_sha, or trim the MR's note history, then re-run the merge." >&2
+      trap - EXIT; rm -rf "$gate_notes_dir"; return 1
+    fi
+    page=$((page + 1))
+  done
+  verdict_verdict=$(mr_merge_verdict_gate "$expected_sha" "$gate_notes_dir"/page-*.json)
+  trap - EXIT
+  rm -rf "$gate_notes_dir"
+  if [[ "$verdict_verdict" != PROCEED ]]; then
+    local blocking_id blocking_reviewer blocking_verdict
+    blocking_id=$(printf '%s' "$verdict_verdict" | awk '{print $3}')
+    blocking_reviewer=$(printf '%s' "$verdict_verdict" | awk '{print $4}')
+    blocking_verdict=$(printf '%s' "$verdict_verdict" | awk '{for (i = 5; i <= NF; i++) printf "%s%s", $i, (i < NF ? " " : "")}')
+    case "$verdict_verdict" in
+      REFUSE\ verdict\ *)
+        echo "[ERROR] MR !$mr_iid has an active $blocking_verdict verdict from $blocking_reviewer (note $blocking_id) at the reviewed SHA $expected_sha; the merge is not authorized. No merge sent." >&2
+        echo "[HINT] Obtain an explicit authorization note that postdates note $blocking_id and names $blocking_reviewer, the verdict $blocking_verdict and the reviewed SHA $expected_sha, or have $blocking_reviewer record a clearing verdict at this head." >&2 ;;
+      REFUSE\ verdict_conditional_undischarged\ *)
+        echo "[ERROR] MR !$mr_iid has an active CONDITIONAL verdict from $blocking_reviewer (note $blocking_id) whose condition(s) are not discharged at the reviewed SHA $expected_sha; a CONDITIONAL verdict may only be cleared by an authorization that names the verdict note, the reviewer, the verdict token, the reviewed SHA, each condition and its discharge evidence (fail closed). No merge sent." >&2
+        echo "[HINT] Record: AUTHORIZATION: clears $blocking_reviewer CONDITIONAL note $blocking_id at $expected_sha; discharge <condition> => <evidence>[; discharge <condition> => <evidence> ...] — one clause per condition, authored by $blocking_reviewer or emma." >&2 ;;
+      REFUSE\ verdict_scope_ambiguous\ *)
+        echo "[ERROR] MR !$mr_iid note $blocking_id declares more than one reviewed SHA (or a non-full-length SHA) via the verdict scope clause; the verdict scope is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
+      REFUSE\ verdict_unknown_reviewer\ *)
+        echo "[ERROR] MR !$mr_iid carries a verdict statement from an author outside the reviewer roster (note $blocking_id, author $blocking_reviewer); verdict provenance is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
+      REFUSE\ verdict_ambiguous\ *)
+        echo "[ERROR] MR !$mr_iid note $blocking_id carries a qualified, quoted, mixed or otherwise non-unambiguous verdict statement; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
+      REFUSE\ verdict_authorization_untrusted\ *)
+        echo "[ERROR] MR !$mr_iid note $blocking_id is an authorization from an unauthorized author ($blocking_reviewer); only the withholding reviewer or emma may lift a verdict. No merge sent." >&2 ;;
+      REFUSE\ verdict_notes_truncated)
+        echo "[ERROR] MR !$mr_iid verdict note history is truncated at the safety cap; later verdicts may exist and cannot be evaluated (fail closed). No merge sent." >&2 ;;
+      REFUSE\ verdict_notes_*)
+        echo "[ERROR] MR !$mr_iid verdict notes evidence is unavailable or malformed ($verdict_verdict); consent cannot be verified (fail closed). No merge sent." >&2 ;;
+      *)
+        echo "[ERROR] MR !$mr_iid verdict gate could not be evaluated ($verdict_verdict); refusing (fail closed). No merge sent." >&2 ;;
+    esac
+    return 1
   fi
 
   # Only the SHA on the PUT can guard against a push after the read above.
@@ -6887,8 +6889,8 @@ COMMANDS:
     before any merge request; startup may validate PATs via /user on a cold
     or incomplete cache. See worktree-cleanup for separately verified local
     cleanup.
-    Verdict gate (#173, opt-in): --verdict-gate adds a consent check before
-    the merge PUT. The wrapper fetches the MR's non-system notes and
+    Verdict gate (#173, MANDATORY): consent evaluation ALWAYS runs immediately
+    before the merge PUT. The wrapper fetches the MR's non-system notes and
     classifies the LATEST verdict statement per reviewing agent (grace,
     maya, olivia, marcus, emma) from a strict vocabulary: HOLD, BLOCKED,
     CHANGES REQUESTED, CONDITIONAL withhold consent; PASS, APPROVED or
@@ -6920,14 +6922,13 @@ COMMANDS:
     "[durable]" makes it non-withdrawable by a superseded marker. Missing,
     malformed, ambiguous, unknown-reviewer, or truncated (beyond the
     1000-note / 10-page cap) note histories fail closed, naming the
-    blocking note ID. Recommended default-on for Emma merges: pass
-    --verdict-gate on every merge. Opt-in keeps existing scripted flows and
-    tests unchanged; the trade-off is one extra notes GET per merge plus
-    refusals on unknown evidence until reviewers follow the anchored
-    contract above (normative amendment tracked in #174). The notes read
-    and the merge PUT are not atomic with respect to a verdict recorded
-    in the same-SHA window; manual consent verification remains in force
-    during rollout.
+    blocking note ID. `--verdict-gate` is accepted as a compatibility no-op;
+    omitting it never skips evaluation. The mandatory check adds one notes GET
+    per merge plus refusals on unknown evidence until reviewers follow the
+    anchored contract above (normative amendment tracked in #174). The notes
+    read and merge PUT are not atomic with respect to a verdict recorded in
+    the same-SHA window; exact-head SHA binding remains on the PUT and manual
+    consent verification remains in force during rollout.
     Example: oelite-gitlab.sh mr-merge oelite/example 15 emma --expect-sha <reviewed-sha> --verdict-gate
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.

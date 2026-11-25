@@ -524,13 +524,40 @@ else
   fail "B1 got rc=$RC calls=$(cat "$MERGE_CALL_LOG") out=$OUT"
 fi
 
-# B2: same MR without --verdict-gate merges exactly as today (opt-in preserved).
-notes_fixture="$TMPROOT/none.json"; notes_page2=""; notes_full=0
+# B2: omitting --verdict-gate cannot bypass evaluation on the governed path.
+# Active HOLD, CONDITIONAL and BLOCKED all refuse before PUT; only a clear
+# verdict slate proceeds, with the same notes GET sequence either way.
+notes_fixture=$(fixture "$(note 90 2026-11-24T10:00:00Z maya.phanes '## HOLD')")
+notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA"
-if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] && grep -q "PUT:" "$MERGE_CALL_LOG"; then
-  pass "B2 without --verdict-gate behaviour unchanged (merge PUT sent)"
+if [[ $RC -ne 0 && "$OUT" == *'active HOLD verdict from maya (note 90)'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B2 unflagged HOLD refuses before merge PUT"
 else
-  fail "B2 got rc=$RC out=$OUT"
+  fail "B2 unflagged HOLD got rc=$RC out=$OUT"
+fi
+
+notes_fixture=$(fixture "$(note 91 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL: security evidence reviewed')")
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'active CONDITIONAL verdict'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B2 unflagged CONDITIONAL refuses before merge PUT"
+else
+  fail "B2 unflagged CONDITIONAL got rc=$RC out=$OUT"
+fi
+
+notes_fixture=$(fixture "$(note 92 2026-11-24T10:00:00Z marcus.phanes '## BLOCKED')")
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'active BLOCKED verdict from marcus (note 92)'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B2 unflagged BLOCKED refuses before merge PUT"
+else
+  fail "B2 unflagged BLOCKED got rc=$RC out=$OUT"
+fi
+
+notes_fixture="$TMPROOT/none.json"
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] && grep -q 'PUT:' "$MERGE_CALL_LOG" && grep -q 'notes?per_page=100&page=1' "$MERGE_CALL_LOG"; then
+  pass "B2 unflagged clear verdict slate is evaluated and proceeds"
+else
+  fail "B2 unflagged clear slate got rc=$RC out=$OUT"
 fi
 
 # B3: HOLD then explicit authorization (emma) proceeds through the full command.
