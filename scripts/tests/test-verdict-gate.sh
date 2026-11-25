@@ -117,33 +117,34 @@ gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
 
 # A5: CONDITIONAL without evidenced condition blocks.
 F=$(fixture "$(note 21 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL: merge only after E2E evidence')")
-gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 21 olivia CONDITIONAL' \
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_conditional_undischarged 21 olivia' \
   "A5 CONDITIONAL without evidenced condition blocks"
 
-# A6: explicit authorization (emma) naming reviewer, verdict and SHA allows.
+# A6: explicit authorization (emma) naming reviewer, verdict, note id, SHA and
+# the discharged condition allows.
 F=$(fixture \
   "$(note 21 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL: merge only after E2E evidence')" \
-  "$(note 22 2026-11-24T11:30:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL at $REVIEWED_SHA after E2E evidence recorded.")")
+  "$(note 22 2026-11-24T11:30:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL note 21 at $REVIEWED_SHA; discharge merge only after E2E evidence => E2E evidence recorded (pipeline 19510)")")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
-  "A6 explicit authorization (reviewer+verdict+SHA, postdates verdict) allows"
+  "A6 explicit authorization (reviewer+verdict+note+SHA+condition+discharge) allows"
 
 # A7: authorization omitting the verdict token refuses.
 F=$(fixture \
   "$(note 21 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL')" \
-  "$(note 22 2026-11-24T11:30:00Z emma.phanes "AUTHORIZATION: clears olivia at $REVIEWED_SHA.")")
-gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 21 olivia CONDITIONAL' \
+  "$(note 22 2026-11-24T11:30:00Z emma.phanes "AUTHORIZATION: clears olivia note 21 at $REVIEWED_SHA.")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_conditional_undischarged 21 olivia' \
   "A7 authorization omitting the verdict token refuses"
 
 # A8: authorization omitting the SHA refuses.
 F=$(fixture \
   "$(note 21 2026-11-24T10:00:00Z maya.phanes '## HOLD')" \
-  "$(note 22 2026-11-24T11:30:00Z emma.phanes 'AUTHORIZATION: clears maya HOLD.')")
+  "$(note 22 2026-11-24T11:30:00Z emma.phanes 'AUTHORIZATION: clears maya HOLD note 21.')")
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 21 maya HOLD' \
   "A8 authorization omitting the reviewed SHA refuses"
 
 # A9: authorization predating the verdict refuses.
 F=$(fixture \
-  "$(note 22 2026-11-24T09:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")" \
+  "$(note 22 2026-11-24T09:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD note 23 at $REVIEWED_SHA")" \
   "$(note 23 2026-11-24T10:00:00Z maya.phanes '## HOLD')")
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 23 maya HOLD' \
   "A9 authorization predating the verdict refuses"
@@ -185,7 +186,7 @@ gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 51 grace CHANGES REQ
   "A15 CHANGES REQUESTED blocks"
 F=$(fixture "$(note 52 2026-11-24T10:00:00Z grace.phanes 'Verdict: APPROVED')")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" "A15b APPROVED clears"
-F=$(fixture "$(note 53 2026-11-24T10:00:00Z marcus.phanes '## CLEARED: architecture concern resolved')")
+F=$(fixture "$(note 53 2026-11-24T10:00:00Z marcus.phanes '## CLEARED')")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" "A15c CLEARED clears"
 
 # A16: an explicit superseded marker makes the verdict non-binding.
@@ -307,11 +308,11 @@ fi
 print "\nPart A5 — AUTH-1: authorization author provenance"
 
 HOLD_NOTE="$(note 1 2026-11-24T10:00:00Z maya.phanes '## HOLD')"
-AUTH_DANIEL="$(note 2 2026-11-24T11:00:00Z daniel.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")"
-AUTH_ETHAN="$(note 2 2026-11-24T11:00:00Z ethan.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")"
-AUTH_EMMA="$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")"
-AUTH_SELF="$(note 2 2026-11-24T11:00:00Z maya.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")"
-AUTH_SELF_OLD="$(note 2 2026-11-24T11:00:00Z maya.phanes "AUTHORIZATION: clears maya HOLD at $OLD_SHA")"
+AUTH_DANIEL="$(note 2 2026-11-24T11:00:00Z daniel.phanes "AUTHORIZATION: clears maya HOLD note 1 at $REVIEWED_SHA")"
+AUTH_ETHAN="$(note 2 2026-11-24T11:00:00Z ethan.phanes "AUTHORIZATION: clears maya HOLD note 1 at $REVIEWED_SHA")"
+AUTH_EMMA="$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD note 1 at $REVIEWED_SHA")"
+AUTH_SELF="$(note 2 2026-11-24T11:00:00Z maya.phanes "AUTHORIZATION: clears maya HOLD note 1 at $REVIEWED_SHA")"
+AUTH_SELF_OLD="$(note 2 2026-11-24T11:00:00Z maya.phanes "AUTHORIZATION: clears maya HOLD note 1 at $OLD_SHA")"
 
 F=$(fixture "$HOLD_NOTE" "$AUTH_DANIEL")
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_authorization_untrusted 2 daniel' \
@@ -332,13 +333,13 @@ gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 1 maya HOLD' \
 # ────────────────────────────────────────────────────────────────────
 print "\nPart A6 — B3: AUTHORIZATION anchoring and negation"
 
-F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: do NOT clear maya HOLD at $REVIEWED_SHA")")
+F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: do NOT clear maya HOLD note 1 at $REVIEWED_SHA")")
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 1 maya HOLD' \
   "B3 negated AUTHORIZATION does not clear"
-F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "The note says AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")")
+F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "The note says AUTHORIZATION: clears maya HOLD note 1 at $REVIEWED_SHA")")
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 1 maya HOLD' \
   "B3 mid-line quoted AUTHORIZATION does not clear"
-F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")")
+F=$(fixture "$HOLD_NOTE" "$(note 2 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD note 1 at $REVIEWED_SHA")")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "B3 line-anchored clean AUTHORIZATION clears"
 
@@ -359,6 +360,101 @@ gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "B4 whole-line '[superseded]' marker withdraws"
 
 # ────────────────────────────────────────────────────────────────────
+print "\nPart A8 — finding 1: one strict classifier (qualified clears withhold)"
+
+# Same-reviewer HOLD followed by a qualified clear must NOT clear (Marcus 1).
+F=$(fixture \
+  "$(note 110 2026-11-24T10:00:00Z maya.phanes '## HOLD')" \
+  "$(note 111 2026-11-24T11:00:00Z maya.phanes '## PASS pending checks')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 111' \
+  "F1 same-reviewer HOLD then '## PASS pending checks' does not clear"
+
+F=$(fixture \
+  "$(note 110 2026-11-24T10:00:00Z maya.phanes '## HOLD')" \
+  "$(note 112 2026-11-24T11:00:00Z maya.phanes 'Verdict: PASS: pending checks')")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "F1 'Verdict: PASS: pending checks' does not clear the active HOLD"
+
+# Bare-token path routes through the same classifier (the head-vulnerability
+# that motivated the finding): a qualified heading PASS alone withholds.
+F=$(fixture "$(note 113 2026-11-24T10:00:00Z grace.phanes '## PASS pending checks')")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "F1 bare/heading '## PASS pending checks' withholds (not a bare PASS)"
+
+F=$(fixture "$(note 114 2026-11-24T10:00:00Z grace.phanes '## PASS: pending checks')")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "F1 '## PASS: pending checks' withholds (colon text never discarded)"
+
+F=$(fixture "$(note 115 2026-11-24T10:00:00Z grace.phanes '## PASS')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" "F1 bare unqualified '## PASS' still clears"
+
+# An unfamiliar explicit verdict label is rejected, not silently ignored.
+F=$(fixture "$(note 116 2026-11-24T10:00:00Z grace.phanes 'Verdict: looks fine to me')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 116' \
+  "F1 unfamiliar explicit verdict label refuses (fail closed)"
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A9 — finding 2: authorization binds the condition + discharge evidence"
+
+CONDITION='merge only after E2E evidence'
+COND_NOTE="$(note 120 2026-11-24T10:00:00Z olivia.phanes "## CONDITIONAL: $CONDITION")"
+
+# Generic authorization that never names the condition cannot discharge it.
+F=$(fixture "$COND_NOTE" \
+  "$(note 121 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL note 120 at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_conditional_undischarged 120 olivia' \
+  "F2 generic authorization does not clear an unevidenced CONDITIONAL"
+
+# Naming the condition without discharge evidence is not enough.
+F=$(fixture "$COND_NOTE" \
+  "$(note 122 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL note 120 at $REVIEWED_SHA ; discharge $CONDITION => ...")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_conditional_undischarged 120 olivia' \
+  "F2 condition named without discharge evidence refuses"
+
+# Condition + discharge evidence clears.
+F=$(fixture "$COND_NOTE" \
+  "$(note 123 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL note 120 at $REVIEWED_SHA; discharge $CONDITION => job 51 passed")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "F2 condition named + discharge evidence clears"
+
+# A bare CONDITIONAL (no stated condition) cannot be discharged at all.
+F=$(fixture \
+  "$(note 124 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL')" \
+  "$(note 125 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL note 124 at $REVIEWED_SHA with evidence recorded")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_conditional_undischarged 124 olivia' \
+  "F2 bare CONDITIONAL stays blocked (no condition to name)"
+
+# A wrong condition named does not discharge.
+F=$(fixture "$COND_NOTE" \
+  "$(note 126 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL note 120 at $REVIEWED_SHA; discharge docs merged => job 51 passed")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_conditional_undischarged 120 olivia' \
+  "F2 authorization naming a different condition refuses"
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A10 — verdict-line SHA scope and live note replay"
+F=$(fixture "$(note 130 2026-11-24T10:00:00Z maya.phanes "## HOLD at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 130 maya HOLD' "F3 exact-head HOLD binds"
+F=$(fixture "$(note 131 2026-11-24T10:00:00Z maya.phanes "## HOLD
+Reviewed-SHA: $OLD_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 131 maya HOLD' "F3 separate field cannot scope HOLD"
+F=$(fixture "$(note 132 2026-11-24T10:00:00Z maya.phanes "## HOLD: regression
+Introduced by $OLD_SHA in the retry path.")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 132 maya HOLD' "F3 incidental SHA does not scope HOLD"
+gate_refuses "$(gate "$OLD_SHA" "$F")" 'REFUSE verdict 132 maya HOLD' "F3 unscoped HOLD binds every head"
+F=$(fixture "$(note 130 2026-11-24T10:00:00Z maya.phanes "## HOLD at $REVIEWED_SHA")" \
+  "$(note 134 2026-11-24T11:00:00Z maya.phanes "Verdict: APPROVE at $OLD_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 130 maya HOLD' "F3 older clear cannot lift current hold"
+F=$(fixture "$(note 130 2026-11-24T10:00:00Z maya.phanes "## HOLD at $REVIEWED_SHA")" \
+  "$(note 134 2026-11-24T11:00:00Z maya.phanes "Verdict: APPROVE at $REVIEWED_SHA")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" "F3 exact-head APPROVE lifts same-reviewer hold"
+F=$(fixture "$(note 135 2026-11-24T10:00:00Z maya.phanes "## HOLD at $REVIEWED_SHA
+## HOLD at $OLD_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_scope_ambiguous 135' "F3 conflicting scopes refuse"
+F=$(fixture "$(note 138 2026-11-24T10:00:00Z maya.phanes '## HOLD at 0123456')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_scope_ambiguous 138' "F3 abbreviated scope refuses"
+gate_refuses "$(gate d8c9f2e6a56b67f26753c415f629b9aa15dbf7ab "$FIXTURES/verdict-gate-208-note-124835.json")" \
+  'REFUSE verdict_ambiguous 124835' "F1 verbatim !208 note 124835 refuses"
+
 print "\nPart B — command integration (cmd_mr_merge, stubbed transport, no network)"
 
 MERGE_CALL_LOG="$TMPROOT/calls.log"
@@ -440,7 +536,7 @@ fi
 # B3: HOLD then explicit authorization (emma) proceeds through the full command.
 notes_fixture=$(fixture \
   "$(note 11 2026-11-24T10:00:00Z maya.phanes '## HOLD')" \
-  "$(note 12 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD at $REVIEWED_SHA")")
+  "$(note 12 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears maya HOLD note 11 at $REVIEWED_SHA")")
 notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
 [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] \

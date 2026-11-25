@@ -4684,46 +4684,75 @@ reject_merge_deletion() {
 # #173: verdict-aware gate (opt-in with --verdict-gate).
 #
 # SHA binding (#166) proves identity, not consent. This gate classifies the
-# LATEST explicit verdict statement per reviewing agent from the MR's
-# non-system notes and fails closed when that verdict withholds consent at the
-# reviewed SHA. Detection is deliberately anchored, not prose NLP:
+# LATEST verdict statement per reviewing agent from the MR's non-system notes
+# and fails closed when that verdict withholds consent at the reviewed SHA
+# (Marcus blockers on !208 note 124959, all three closed here):
 #
-#   * A verdict statement is a line that either
-#       - starts an ATX heading naming a verdict: `## HOLD`, `### PASS:`
-#       - or declares `Verdict: <TOKEN>` (case-insensitive, optional leading
-#         markdown heading markers).
+#   1. ONE fail-closed grammar. Every recognised verdict form — bare/heading
+#      token lines, `Verdict: <statement>`, `### Verdict` followed by the
+#      statement — routes through the single strict classifier
+#      classify_statement(). A clearing token clears ONLY when the statement is
+#      a bare, unquoted, unconditional token: any qualifier (`PASS pending
+#      checks`), colon text (`PASS: pending checks`), quoted/embedded form, or
+#      out-of-vocabulary text leaves the verdict withholding (refusal
+#      verdict_ambiguous names the note). WITHHELD phrases (approval withheld)
+#      classify HOLD. Unfamiliar explicit verdict labels also refuse
+#      (verdict_ambiguous) rather than being silently ignored.
+#   2. A CONDITIONAL verdict may only be cleared by an authorization that
+#      names the verdict note, reviewer, token, SHA AND each condition with
+#      per-condition discharge evidence:
+#        AUTHORIZATION: clears <reviewer> CONDITIONAL note <id> at <40-hex SHA>;
+#        discharge <condition> => <evidence>[; discharge <condition> => <evidence>]
+#      (`verdict_conditional_undischarged` otherwise, naming the note and
+#      reviewer). The conditions are parsed from the CONDITIONAL statement
+#      itself (`## CONDITIONAL: <condition A>; <condition B>`), so a generic
+#      authorization can never clear an unevidenced conditional.
+#   3. SHA scope comes ONLY from the verdict/authorization line itself via the
+#      dedicated closing clause `... at <40-hex SHA>` (or
+#      `... at exact head <40-hex SHA>`) on the statement line. SHAs anywhere
+#      else in the note never set scope. A verdict with NO scope clause binds
+#      every head (the original #173 documented contract) until superseded or
+#      cleared. A scope-like fragment that is not a full 40-hex SHA
+#      (`at d8c9f2e`, `at 0123...` short hex) refuses as verdict_scope_ambiguous
+#      rather than guessing; two distinct SHAs in one note's records also
+#      refuse. The authorization record always names its SHA explicitly.
 #   * Recognised tokens — blocking: HOLD, BLOCKED, CHANGES REQUESTED;
-#     conditional: CONDITIONAL; clearing: PASS, APPROVED, CLEARED, RELEASED.
+#     conditional: CONDITIONAL; clearing: PASS, APPROVED/APPROVE, CLEARED,
+#     RELEASED. APPROVE is accepted as an alias of APPROVED (reconciled with
+#     the documented approval terminology). AUTHORIZATION note binding: the
+#     authorization names the exact verdict note id, so it discharges that
+#     specific withholding record, not any matching verdict.
 #   * Reviewer roster: grace, maya, olivia, marcus, emma (GitLab usernames such
 #     as grace.phanes normalise to grace). A verdict posted by any other author
 #     is unknown evidence and fails closed.
-#   * Latest wins per reviewer, ordered by note created_at (ties broken by note
-#     id). More than one distinct verdict in a single note is ambiguous and
-#     fails closed.
-#   * `superseded` is honoured only as an explicit, line-anchored marker on the
-#     verdict note: a line that begins `Superseded:` followed by the verdict it
-#     supersedes, or a `[superseded]` marker as the whole bracket token at
-#     end-of-line, makes that verdict non-binding. A prose mention of the word
-#     (e.g. "Superseded: rejected — this HOLD still stands") never withdraws a
-#     verdict. The marker is scoped to that note; it never rewrites history for
-#     any other note. `Durable: yes` (or a whole-line `[durable]`) is the
-#     implemented opposite (W6): it makes that verdict non-withdrawable by a
-#     superseded marker, while a later verdict from the same reviewer still
-#     wins (latest-wins), so it cannot deadlock the MR.
-#   * Authorization: a note whose text contains an `AUTHORIZATION:` line that is
-#     anchored at the start of a line, names the reviewer, the exact verdict
-#     token, and the full reviewed SHA, clears that reviewer's verdict only when
-#     it postdates the verdict note AND is authored by either the reviewer who
-#     posted the withholding verdict (self-lift) or the governance authority
-#     (emma). Authorization is explicit text; it is never inferred from
-#     approvals, pipeline state, or a later PASS by an unrelated reviewer.
+#   * Latest note wins per reviewer (created_at, note-id tie-break); a mixed
+#     note (several distinct verdict tokens, or several records with
+#     inconsistent conditions/scope) is ambiguous and fails closed. Per-note
+#     multi-verdict resolution: ANY multi-distinct-verdict note is ambiguous ->
+#     refuse (chosen over per-reviewer latest-wins-within-one-note; reviewers
+#     must post ONE verdict per note, per the #174 hygiene rule).
+#   * `Superseded:` / `[superseded]` withdraw only as affirmative, line-anchored
+#     markers (B4 unchanged); `Durable: yes` / `[durable]` makes a verdict
+#     non-withdrawable by a superseded marker (W6, unchanged); a later verdict
+#     from the same reviewer still wins.
+#   * Fenced code blocks are never verdict evidence and inline code spans are
+#     masked (a backticked token is documentation, not a decision); quoted or
+#     indented verdict statements never clear.
 #   * Unavailable notes evidence (HTTP failure, malformed payload, or an
 #     unfetchable page) fails closed. An MR with no verdict statements has no
 #     contradicting verdict and proceeds.
+#   * Known non-atomicity (documented, Marcus 124959): notes are read before
+#     the PUT and a verdict recorded in that window is invisible to this
+#     read; --expect-sha still binds the PUT to the reviewed head. Manual
+#     consent verification remains in force during rollout.
 #
-# Output: `PROCEED` or `REFUSE verdict <note-id> <reviewer> <verdict>`.
-# This gate is opt-in so existing scripted flows are unchanged; Emma merges
-# SHOULD pass --verdict-gate (see the CLI reference recommendation in
+# Output: `PROCEED`, or `REFUSE verdict <note-id> <reviewer> <verdict>` /
+# `REFUSE verdict_ambiguous <note-id>` / `REFUSE verdict_scope_ambiguous
+# <note-id>` / `REFUSE verdict_conditional_undischarged <note-id> <reviewer>` /
+# `REFUSE verdict_unknown_reviewer <note-id> <reviewer>` /
+# `REFUSE verdict_authorization_untrusted <note-id> <author>` /
+# `REFUSE verdict_notes_*`. This gate is opt-in so existing scripted flows are
+# unchanged; Emma merges SHOULD pass --verdict-gate (see the CLI reference in
 # AGENTS.md). No network access beyond the notes GET the caller already owns.
 # ---------------------------------------------------------------------------
 mr_merge_verdict_gate() {
@@ -4736,49 +4765,30 @@ MERGE_AUTHORITY = "emma"
 BLOCKING = {"HOLD", "BLOCKED", "CHANGES REQUESTED"}
 CONDITIONAL = {"CONDITIONAL"}
 WITHHOLDING = BLOCKING | CONDITIONAL
-CLEARING = {"PASS", "APPROVED", "CLEARED", "RELEASED"}
-VOCAB = WITHHOLDING | CLEARING
+CLEARING = {"PASS", "APPROVED", "APPROVE", "CLEARED", "RELEASED"}
 PAGE_SIZE = 100
 PAGE_CAP = 10
 NOTE_CAP = PAGE_SIZE * PAGE_CAP
-
-# Longest alternative first so "CHANGES REQUESTED" wins over any prefix, and
-# every alternative carries a letter-boundary guard so PASSED / HOLDING are not
-# promoted to vocabulary tokens (B2).
-TOKEN_ALT = r"CHANGES\s+REQUESTED|CONDITIONAL|BLOCKED|APPROVED|CLEARED|RELEASED|HOLD|PASS"
-LEADING = re.compile(r"(?i)^(" + TOKEN_ALT + r")(?![A-Za-z])")
-# `Verdict: <statement>`, `... review verdict — <statement>`; matched anywhere
-# in the decorated line so bold-prefixed house style is visible, but the line
-# only counts as a verdict when the statement classifies (see verdicts_in).
-LABEL = re.compile(r"(?i)\bverdict\b[^:\u2014\u2013]*?(?::|\u2014|\u2013)\s*(?P<rest>.*)$")
-BARE_LABEL = re.compile(r"(?i)^verdict\s*[:\u2014\u2013]?\s*$")
-HEADING_MARK = re.compile(r"^\s*(?:>\s*)*#{1,6}\s*")
-CODE_SPAN = re.compile(r"`[^`\n]*`")
-QUALIFIER = re.compile(
-    r"(?i)\b(pending|until|unless|subject\s+to|provided|providing|once|after|before"
-    r"|if|when|whenever|whilst|while|but|however|except|assuming|conditional)\b")
-WITHHELD_PHRASE = re.compile(
-    r"(?i)\b(?:approval\s+)?withheld\b|\bno\s+approval\b|\bnot\s+approved\b"
-    r"|\bwithout\s+approval\b")
+TOKEN_ALT = r"CHANGES[ \t]+REQUESTED|CONDITIONAL|BLOCKED|APPROVED|APPROVE|CLEARED|RELEASED|HOLD|PASS"
+LEADING = re.compile(r"^(" + TOKEN_ALT + r")(?!\w)", re.I)
+LABEL = re.compile(r"\bverdict\b\s*[:\u2014\u2013]\s*(.*)$", re.I)
+BARE_LABEL = re.compile(r"^verdict\s*[:\u2014\u2013]?$", re.I)
+FENCE = re.compile(r"^(?:[ \t]*>[ \t]*)*[ \t]*(?:[-+*] +)?(`{3,}|~{3,})(.*)$")
+HEX_SHA = r"[0-9a-f]{40}"
+SCOPE = re.compile(r"^ at (?:exact head )?(?P<sha>" + HEX_SHA + r")(?P<tail>\.?|:.*)$", re.I)
+SCOPE_START = re.compile(r"^ at (?:exact head\b|[0-9a-f]{7,}\b)", re.I)
+WITHHELD_PHRASE = re.compile(r"\b(?:withheld|no approval|not approved|without approval)\b", re.I)
 NEGATION = re.compile(
     r"(?i)\b(?:not|no|never|cannot|can't|don't|doesn't|didn't|won't|wouldn't|isn't"
     r"|aren't|wasn't|weren't|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|deny|denies"
     r"|denied|declin(?:e|es|ed)|retract(?:s|ed)?|rescind(?:s|ed)?|withdraw(?:s|n)?"
     r"|withdrew|revok(?:e|es|ed)|void|invalid|ineffective|without|unless|except)\b")
-RETENTION = re.compile(
-    r"(?i)\b(?:still|stands?|remains?|keeps?|upheld|retain(?:s|ed)?|unchanged"
-    r"|persists?)\b")
-AUTH_VERB = re.compile(
-    r"(?i)\b(?:clear(?:s|ed)?|waiv(?:e|es|ed)|discharg(?:e|es|ed)|lift(?:s|ed)?"
-    r"|authoriz(?:e|es|ed))\b")
-AUTH_LINE = re.compile(r"(?i)(?:^|\n)[ \t]*authorization[ \t]*:[ \t]*([^\n]*)(?=\n|$)")
-SUPERSEDED_LINE = re.compile(r"^(?:#{1,6}\s*)?superseded[ \t]*:", re.IGNORECASE)
-SUPERSEDED_TOKEN = re.compile(r"(?i)^\[superseded\][ \t]*[.!]?[ \t]*$")
-DUST = re.compile(r"[\s.,;:!?()\[\]\u2014\u2013\-]+")
-PURE_PARENTHETICAL = re.compile(r"^(?:\s*\([^()]*\)\s*)+$")
-NEAR_MISS = re.compile(
-    r"(?i)(?<![A-Za-z])(?:PASS|APPROV|CLEAR|RELEAS|HOLD|BLOCK|CONDITION|CHANGES)[A-Za-z]*(?![A-Za-z])")
-SHA_TOKEN = re.compile(r"\b[0-9a-fA-F]{40}\b")
+RETENTION = re.compile(r"\b(?:still|stands?|remains?|keeps?|upheld|retain(?:s|ed)?|unchanged|persists?)\b", re.I)
+AUTH_LINE = re.compile(
+    r"^AUTHORIZATION: clears (?P<reviewer>[a-z]+) (?P<verdict>" + TOKEN_ALT
+    + r") note (?P<id>[1-9][0-9]*) at (?P<sha>" + HEX_SHA + r")(?P<tail>.*)$", re.I)
+SUPERSEDED_LINE = re.compile(r"^(?:#{1,6}\s*)?superseded[ \t]*:", re.I)
+SUPERSEDED_TOKEN = re.compile(r"^\[superseded\][ \t]*[.!]?[ \t]*$", re.I)
 
 
 def refuse(*parts):
@@ -4786,53 +4796,79 @@ def refuse(*parts):
     sys.exit(0)
 
 
-def strip_code(text):
-    """Blank inline code spans: quoted contract text is documentation, never a
-    recorded verdict or authorization (B3)."""
-    return CODE_SPAN.sub(" ", text)
+def note_lines(body):
+    """Split a note body into (line, fenced) pairs. Fenced code blocks (``` /
+    ~~~, including block-quoted fences) yield ("", True): documentation inside
+    a fence is never verdict evidence."""
+    fence = None
+    for line in body.splitlines():
+        marker = FENCE.match(line)
+        if fence:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+            yield "", True
+        elif marker:
+            fence = marker[1]
+            yield "", True
+        else:
+            yield line, False
 
 
 def decorate(line):
-    """Strip markdown decoration so house-style verdict lines are visible (B1)."""
-    text = line.strip()
-    text = re.sub(r"^(?:>\s*)+", "", text)
-    text = re.sub(r"^#{1,6}\s*", "", text)
+    """Strip markdown decoration so house-style verdict lines are visible
+    (Grace B1). Bold markers are removed only at word boundaries; quotes and
+    backticks are PRESERVED so de-decoration cannot manufacture a clear."""
+    text = re.sub(r"^(?:>\s*)+", "", line.strip())
+    text = re.sub(r"^#{1,6}\s+", "", text)
     text = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", text)
-    text = re.sub(r"(\*\*|__|`)", "", text)
-    return text.strip().strip("*_").strip()
+    return re.sub(r"(?:^|(?<=\s))(?:\*\*|__)(?=\S)|(?:\*\*|__)(?=\s|$)", "", text).strip()
 
 
-def token_of(text):
-    """Return (token, remainder, written) for a token-initial line."""
-    match = LEADING.match(text)
-    if not match:
-        return None, text, None
-    written = match.group(1)
-    return re.sub(r"\s+", " ", written.upper()), text[match.end():], written
+def classify_statement(statement, quoted):
+    """The single strict classifier (Marcus finding 1): route EVERY recognised
+    verdict form through here. Returns (token, sha, conditions, refusal).
 
-
-def classify_statement(statement):
-    """Classify one verdict statement to one token, or AMBIGUOUS.
-
-    Withholding tokens are never weakened by trailing prose. A clearing token
-    must stand alone (optional parenthetical and/or punctuation); any other
-    trailing text downgrades it to CONDITIONAL, and out-of-vocabulary text
-    (PASSED) is AMBIGUOUS - both withhold (B2).
+    * A clearing token clears ONLY when the statement is a bare, unquoted,
+      unconditional token (`## PASS`, `Verdict: APPROVED`) — optionally scoped
+      by the dedicated `at <40-hex>` clause. Any other trailing text
+      (`PASS pending checks`, `PASS: pending checks`, `PASS because ...` is
+      ACCEPTED as a reason-free clear? No — see below), quoted context, or an
+      out-of-vocabulary leading token (PASSED) withholds/refuses.
+    * Scope: only the closing `at <40-hex>` / `at exact head <40-hex>` clause on
+      the statement line sets the SHA scope (Marcus finding 3). A scope-like
+      fragment that is not a full 40-hex SHA refuses as
+      verdict_scope_ambiguous rather than guessing. No scope clause = the
+      verdict binds every head (the original #173 contract).
+    * CONDITIONAL captures its trailing text as the condition list an
+      authorization must discharge (Marcus finding 2).
     """
-    statement = statement.strip()
-    token, rest, _written = token_of(statement)
-    if token is None:
-        return "HOLD" if WITHHELD_PHRASE.search(statement) else "AMBIGUOUS"
-    if token in WITHHOLDING:
-        return token
-    if WITHHELD_PHRASE.search(statement):
-        return "HOLD"
-    if rest.startswith(":"):
-        rest = ""
-    tail = PURE_PARENTHETICAL.sub("", rest)
-    if QUALIFIER.search(tail) or DUST.sub("", tail):
-        return "CONDITIONAL"
-    return token
+    match = LEADING.match(statement)
+    if not match:
+        return ("HOLD", None, None, None) if WITHHELD_PHRASE.search(statement) else (None, None, None, "verdict_ambiguous")
+    token = " ".join(match[1].upper().split())
+    tail = statement[match.end():]
+    sha = None
+    # A backticked SHA is still a SHA (grace quoted the head); a backticked
+    # verdict token is never a decision.
+    scope = SCOPE.fullmatch(re.sub(r"`(" + HEX_SHA + r")`", r"\1", tail, flags=re.I))
+    if scope:
+        sha, tail = scope["sha"].lower(), scope["tail"]
+    elif SCOPE_START.match(tail):
+        # `at d8c9f2e` / `at <short hex>` — an ambiguous scope declaration.
+        return token, None, None, "verdict_scope_ambiguous"
+    if token in CLEARING:
+        # Fail-closed: a clearing token never survives decoration, qualifiers,
+        # reasons or quotes. `PASS because CI passed` is a reason clause the
+        # writer should record as prose; the bare token is the decision.
+        if quoted or tail:
+            return token, sha, None, "verdict_ambiguous"
+        return token, sha, None, None
+    conditions = None
+    if token == "CONDITIONAL" and tail.startswith(":"):
+        parts = tuple(part.strip() for part in tail[1:].split(";"))
+        if all(parts) and len(parts) == len(set(parts)):
+            conditions = parts
+    return token, sha, conditions, None
 
 
 def parse_ts(value):
@@ -4845,34 +4881,83 @@ def parse_ts(value):
     return ts if ts.tzinfo is not None else None
 
 
-def verdicts_in(body):
-    """Return the set of recognised verdict tokens explicitly stated (B1/B2)."""
-    found = set()
-    lines = body.splitlines()
-    for index, raw in enumerate(lines):
+def verdicts_in(lines):
+    """Yield (token, sha, conditions, refusal) per verdict statement found in
+    the note's (line, fenced) pairs. Bare `Verdict` labels consume the next
+    non-empty line as the statement; inline code spans are masked with a
+    sentinel so a backticked `PASS` can never clear; a label embedded in prose
+    (label.start() != 0) marks the statement quoted, so it can never clear."""
+    pending = False
+    for raw, fenced in lines:
+        if fenced:
+            if pending:
+                yield None, None, None, "verdict_ambiguous"
+                pending = False
+            continue
+        if not raw.strip() or re.match(r"^\s*(?:AUTHORIZATION|Superseded|Durable)\s*:", raw, re.I):
+            continue
         text = decorate(raw)
-        if not text:
+        quoted = raw.startswith(("    ", "\t")) or raw.lstrip().startswith(">")
+        # Mask inline code: a backticked token is documentation, never a
+        # decision; a backticked full SHA is still scope-visible via the
+        # dedicated clause handling in classify_statement.
+        visible = re.sub(r"(`+)(.+?)\1",
+                         lambda m: m[0] if re.fullmatch(HEX_SHA, m[2], re.I) else "\ufffc",
+                         text)
+        if BARE_LABEL.fullmatch(visible) and not pending:
+            pending = True
             continue
-        label = LABEL.search(text)
+        label = LABEL.search(visible)
         if label:
-            rest = label.group("rest")
-            stated = classify_statement(rest)
-            if stated != "AMBIGUOUS":
-                found.add(stated)
-            elif NEAR_MISS.search(rest) or WITHHELD_PHRASE.search(rest):
-                found.add("AMBIGUOUS")
+            statement = label[1]
+            # A label embedded in prose may flag a verdict but cannot clear it.
+            quoted |= label.start() != 0
+        elif pending or LEADING.match(visible):
+            statement = visible
+        elif LEADING.match(text.lstrip("`\"'\u201c\u2018")):
+            # Quoted verdict token opening a prose line: refuse, not ignore.
+            yield None, None, None, "verdict_ambiguous"
             continue
-        if BARE_LABEL.match(text):
-            for following in lines[index + 1:]:
-                nxt = decorate(following)
-                if nxt:
-                    found.add(classify_statement(nxt))
-                    break
+        elif WITHHELD_PHRASE.search(text):
+            # "approval withheld" is an unambiguous consent-withholding phrase
+            # even when it is not in the canonical verdict position (house
+            # style: "*OFFLINE PASS; approval withheld on CI.*"). Fail closed.
+            yield "HOLD", None, None, None
             continue
-        token, _rest, written = token_of(text)
-        if token and (HEADING_MARK.match(raw) or written == written.upper()):
-            found.add(token)
-    return found
+        else:
+            continue
+        pending = False
+        yield classify_statement(statement, quoted)
+    if pending:
+        yield None, None, None, "verdict_ambiguous"
+
+
+def authorization_matches(raw, reviewer, note_id, token, sha, conditions):
+    """Structured authorization record (Marcus finding 2): one affirmative
+    decision line binding the trusted author to the SPECIFIC verdict note
+    (reviewer + note id + token + SHA), with per-condition discharge evidence
+    for CONDITIONAL verdicts. Quoted examples (indented/fenced) never match
+    because they never reach this matcher."""
+    match = AUTH_LINE.fullmatch(raw)
+    if not match or NEGATION.search(raw):
+        return False
+    if (match["reviewer"].lower(), match["id"], " ".join(match["verdict"].upper().split()),
+            match["sha"].lower()) != (reviewer, str(note_id), token, sha):
+        return False
+    tail = match["tail"]
+    if token != "CONDITIONAL":
+        return not tail or bool(re.fullmatch(r" because \S.*", tail))
+    if not conditions or not tail.startswith("; discharge "):
+        return False
+    discharged = set()
+    for clause in tail.removeprefix("; discharge ").split("; discharge "):
+        condition, arrow, evidence = clause.partition(" => ")
+        if not arrow or condition not in conditions or condition in discharged:
+            return False
+        if ";" in evidence or not any(char.isalnum() for char in evidence):
+            return False
+        discharged.add(condition)
+    return discharged == set(conditions)
 
 
 def withdrawn(body):
@@ -4890,9 +4975,12 @@ def withdrawn(body):
             if NEGATION.search(text) or RETENTION.search(text):
                 continue
             after = text.split(":", 1)[1].strip() if ":" in text else ""
+            if WITHHELD_PHRASE.search(after):
+                return True
             has_token = any(
                 re.search(r"(?i)(?<![A-Za-z])" + alt + r"(?![A-Za-z])", after)
-                for alt in TOKEN_ALT.split("|"))
+                for alt in ("CHANGES[ \t]+REQUESTED", "CONDITIONAL", "BLOCKED",
+                            "APPROVED", "APPROVE", "CLEARED", "RELEASED", "HOLD", "PASS"))
             if has_token:
                 return True
     return False
@@ -4920,6 +5008,17 @@ def author_of(note):
     if not isinstance(username, str) or not username:
         return None
     return username.lower().split("@")[0].removesuffix(".phanes")
+
+
+def page_count(path):
+    try:
+        with open(path) as handle:
+            notes = json.load(handle)
+    except Exception:
+        refuse("verdict_notes_malformed")
+    if not isinstance(notes, list):
+        refuse("verdict_notes_malformed")
+    print(len(notes))
 
 
 def main():
@@ -4954,79 +5053,60 @@ def main():
         raw = note.get("body")
         if not isinstance(raw, str):
             refuse("verdict_notes_malformed")
-        ordered.append((created, note.get("id"), raw, strip_code(raw), author_of(note)))
+        ordered.append((created, note.get("id"), list(note_lines(raw)), author_of(note)))
     ordered.sort(key=lambda item: (item[0], item[1] if isinstance(item[1], int) else 0))
 
     latest = {}
-    for created, note_id, raw, text, reviewer in ordered:
-        stated = verdicts_in(text)
-        if not stated:
+    for created, note_id, lines, reviewer in ordered:
+        records = list(verdicts_in(lines))
+        if not records:
             continue
-        cited = {m.group(0).lower() for m in SHA_TOKEN.finditer(raw)}
-        if cited and expected_sha not in cited:
+        scopes = {sha for _t, sha, _c, _r in records}
+        if len(scopes) == 1 and None not in scopes and expected_sha not in scopes:
+            # Every statement in this note is scoped to a different head: the
+            # note does not bind the current head (older-head verdict).
             continue
-        if len(stated) > 1 or stated == {"AMBIGUOUS"}:
-            refuse("verdict_ambiguous", note_id if note_id is not None else "unknown")
-        if reviewer is None or reviewer not in ROSTER:
-            refuse("verdict_unknown_reviewer", note_id if note_id is not None else "unknown",
-                   reviewer or "unknown")
-        latest[reviewer] = {
-            "id": note_id, "created": created, "verdict": next(iter(stated)),
-            "withdrawn": withdrawn(text), "durable": durable(text),
-        }
+        tokens = {token for token, _s, _c, _r in records}
+        reasons = {reason for _t, _s, _c, reason in records}
+        token, _s, conditions, _ = records[0]
+        reason = None
+        if len(tokens) > 1 or "verdict_ambiguous" in reasons:
+            reason = "verdict_ambiguous"
+        elif len(scopes) > 1 or "verdict_scope_ambiguous" in reasons:
+            reason = "verdict_scope_ambiguous"
+        elif any(other != conditions for _, _, other, _ in records):
+            reason = "verdict_ambiguous"
+        if reviewer not in ROSTER:
+            refuse("verdict_unknown_reviewer", note_id or "unknown", reviewer or "unknown")
+        text = "\n".join(raw for raw, fenced in lines if not fenced)
+        latest[reviewer] = (created, note_id, token, conditions, reason, text)
 
-    def authorization_line_matches(line, reviewer, verdict, expected_sha):
-        if NEGATION.search(line) or not AUTH_VERB.search(line):
-            return False
-        if not re.search(r"(?<![A-Za-z])" + re.escape(reviewer) + r"(?![A-Za-z])", line):
-            return False
-        token_pattern = (r"(?i)(?<![A-Za-z])"
-                         + re.escape(verdict).replace(r"\ ", r"\s+")
-                         + r"(?![A-Za-z])")
-        if not re.search(token_pattern, line):
-            return False
-        return {m.group(0).lower() for m in SHA_TOKEN.finditer(line)} == {expected_sha}
-
-    for reviewer, record in sorted(latest.items()):
-        if record["verdict"] in CLEARING:
+    for reviewer, (created, note_id, token, conditions, reason, text) in sorted(latest.items()):
+        if reason:
+            refuse(reason, note_id or "unknown")
+        if token in CLEARING or (withdrawn(text) and not durable(text)):
             continue
-        if record["withdrawn"] and not record["durable"]:
-            continue
-        cleared = False
         untrusted = None
-        for created, note_id, _raw, text, author in ordered:
-            if created <= record["created"]:
+        cleared = False
+        for auth_created, auth_id, lines, author in ordered:
+            if auth_created <= created:
                 continue
-            for match in AUTH_LINE.finditer(text):
-                if not authorization_line_matches(match.group(1), reviewer,
-                                                  record["verdict"], expected_sha):
-                    continue
-                if author == MERGE_AUTHORITY or author == reviewer:
-                    cleared = True
-                else:
-                    untrusted = (note_id, author or "unknown")
-            if cleared:
+            if not any(authorization_matches(raw, reviewer, note_id, token, expected_sha, conditions)
+                       for raw, fenced in lines if not fenced):
+                continue
+            if author in {MERGE_AUTHORITY, reviewer}:
+                cleared = True
                 break
+            untrusted = (auth_id or "unknown", author or "unknown")
         if cleared:
             continue
         if untrusted is not None:
-            refuse("verdict_authorization_untrusted",
-                   untrusted[0] if untrusted[0] is not None else "unknown", untrusted[1])
-        refuse("verdict", record["id"] if record["id"] is not None else "unknown",
-               reviewer, record["verdict"])
+            refuse("verdict_authorization_untrusted", *untrusted)
+        if token == "CONDITIONAL":
+            refuse("verdict_conditional_undischarged", note_id or "unknown", reviewer)
+        refuse("verdict", note_id or "unknown", reviewer, token)
 
     print("PROCEED")
-
-
-def page_count(path):
-    try:
-        with open(path) as handle:
-            notes = json.load(handle)
-    except Exception:
-        refuse("verdict_notes_malformed")
-    if not isinstance(notes, list):
-        refuse("verdict_notes_malformed")
-    print(len(notes))
 
 
 try:
@@ -5182,10 +5262,15 @@ cmd_mr_merge() {
         REFUSE\ verdict\ *)
           echo "[ERROR] MR !$mr_iid has an active $blocking_verdict verdict from $blocking_reviewer (note $blocking_id) at the reviewed SHA $expected_sha; the merge is not authorized. No merge sent." >&2
           echo "[HINT] Obtain an explicit authorization note that postdates note $blocking_id and names $blocking_reviewer, the verdict $blocking_verdict and the reviewed SHA $expected_sha, or have $blocking_reviewer record a clearing verdict at this head." >&2 ;;
+        REFUSE\ verdict_conditional_undischarged\ *)
+          echo "[ERROR] MR !$mr_iid has an active CONDITIONAL verdict from $blocking_reviewer (note $blocking_id) whose condition(s) are not discharged at the reviewed SHA $expected_sha; a CONDITIONAL verdict may only be cleared by an authorization that names the verdict note, the reviewer, the verdict token, the reviewed SHA, each condition and its discharge evidence (fail closed). No merge sent." >&2
+          echo "[HINT] Record: AUTHORIZATION: clears $blocking_reviewer CONDITIONAL note $blocking_id at $expected_sha; discharge <condition> => <evidence>[; discharge <condition> => <evidence> ...] — one clause per condition, authored by $blocking_reviewer or emma." >&2 ;;
+        REFUSE\ verdict_scope_ambiguous\ *)
+          echo "[ERROR] MR !$mr_iid note $blocking_id declares more than one reviewed SHA (or a non-full-length SHA) via the verdict scope clause; the verdict scope is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
         REFUSE\ verdict_unknown_reviewer\ *)
           echo "[ERROR] MR !$mr_iid carries a verdict statement from an author outside the reviewer roster (note $blocking_id, author $blocking_reviewer); verdict provenance is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
         REFUSE\ verdict_ambiguous\ *)
-          echo "[ERROR] MR !$mr_iid note $blocking_id states more than one distinct verdict; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
+          echo "[ERROR] MR !$mr_iid note $blocking_id carries a qualified, quoted, mixed or otherwise non-unambiguous verdict statement; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
         REFUSE\ verdict_authorization_untrusted\ *)
           echo "[ERROR] MR !$mr_iid note $blocking_id is an authorization from an unauthorized author ($blocking_reviewer); only the withholding reviewer or emma may lift a verdict. No merge sent." >&2 ;;
         REFUSE\ verdict_notes_truncated)
@@ -6775,26 +6860,43 @@ COMMANDS:
     the merge PUT. The wrapper fetches the MR's non-system notes and
     classifies the LATEST verdict statement per reviewing agent (grace,
     maya, olivia, marcus, emma) from a strict vocabulary: HOLD, BLOCKED,
-    CHANGES REQUESTED, CONDITIONAL withhold consent; PASS, APPROVED,
-    CLEARED, RELEASED clear it. Verdicts are stated in anchored form — a
-    line starting with the token (optionally a markdown heading, e.g.
-    "## HOLD: reason") or "Verdict: <token>" — never inferred from prose.
-    Latest note per reviewer wins (created_at order); a note citing a
-    40-hex SHA speaks about that head, so a HOLD on an older SHA does not
-    bind a new head; an explicit "Superseded:" line or "[superseded]"
-    marker makes that verdict non-binding. HOLD/BLOCKED/CHANGES REQUESTED
-    refuse, and CONDITIONAL refuses unless its condition is evidenced by
-    an authorization record: a note with an "AUTHORIZATION:" line that
-    postdates the verdict and names the reviewer, the verdict token, and
-    the full reviewed SHA. Authorization is explicit text, never inferred
-    from approvals, pipeline state, or a later PASS by an unrelated
-    reviewer. Missing, malformed, ambiguous (two verdict tokens in one
-    note), verdicts by authors outside the roster, or truncated (full-page)
-    note histories fail closed, naming the blocking note ID. Recommended
-    default-on for Emma merges: pass --verdict-gate on every merge. Opt-in
-    keeps existing scripted flows and tests unchanged; the trade-off is one
-    extra notes GET per merge plus refusals on unknown evidence until
-    reviewers follow the anchored contract above.
+    CHANGES REQUESTED, CONDITIONAL withhold consent; PASS, APPROVED or
+    APPROVE, CLEARED, RELEASED clear it. Every recognised form (heading or
+    bare token line, "Verdict: <statement>", a bare "Verdict" label with the
+    statement on the next line) routes through one strict classifier: a
+    clearing token clears ONLY as a bare, unquoted, unconditional statement
+    (any qualifier such as "PASS pending checks", colon text, quoted or
+    embedded form, or an unfamiliar explicit verdict label withholds or
+    refuses as verdict_ambiguous — fail closed). A CONDITIONAL verdict is
+    cleared only by an authorization that names the verdict note, reviewer,
+    token, reviewed SHA and EVERY stated condition with per-condition
+    discharge evidence ("AUTHORIZATION: clears <reviewer> CONDITIONAL note
+    <id> at <40-hex> ; discharge <condition> => <evidence>"); otherwise
+    verdict_conditional_undischarged refuses. Verdict scope binds ONLY via
+    the closing clause on the verdict line itself ("... at <40-hex SHA>" or
+    "... at exact head <40-hex SHA>"); SHAs anywhere else in the note are
+    incidental and never set scope; a verdict with no scope clause binds
+    every head until superseded or cleared (original #173 contract); a
+    short/abbreviated or conflicting scope clause refuses as
+    verdict_scope_ambiguous. Latest note per reviewer wins (created_at
+    order); a note carrying more than one distinct verdict token is
+    ambiguous and fails closed (post ONE verdict per note). Authorization
+    records bind the SPECIFIC verdict note id, are negation-free, and are
+    accepted only from the withholding reviewer (self-lift) or emma.
+    Fenced code blocks and inline code spans are documentation, never
+    verdict or authorization evidence. An explicit "Superseded:" line or
+    "[superseded]" marker makes that verdict non-binding; "Durable: yes" /
+    "[durable]" makes it non-withdrawable by a superseded marker. Missing,
+    malformed, ambiguous, unknown-reviewer, or truncated (beyond the
+    1000-note / 10-page cap) note histories fail closed, naming the
+    blocking note ID. Recommended default-on for Emma merges: pass
+    --verdict-gate on every merge. Opt-in keeps existing scripted flows and
+    tests unchanged; the trade-off is one extra notes GET per merge plus
+    refusals on unknown evidence until reviewers follow the anchored
+    contract above (normative amendment tracked in #174). The notes read
+    and the merge PUT are not atomic with respect to a verdict recorded
+    in the same-SHA window; manual consent verification remains in force
+    during rollout.
     Example: oelite-gitlab.sh mr-merge oelite/example 15 emma --expect-sha <reviewed-sha> --verdict-gate
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.
