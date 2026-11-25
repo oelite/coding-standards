@@ -540,6 +540,60 @@ effective_common_hooks_dir() {
   printf '%s\n' "$hooks_dir"
 }
 
+# Canonical second header line of each oelite-managed hook. Every version of
+# the shipped templates starts with this exact line, so it is the ownership
+# marker: an existing hook whose second line matches is a managed copy and may
+# be updated in place when its bytes fall behind the template (#175). A hook
+# with any other content is foreign and must never be touched.
+oelite_hook_header() {
+  case "$1" in
+    pre-commit) print -r -- '# OElite Pre-Commit Hook — Worktree + Branch + Scope Enforcement' ;;
+    pre-push) print -r -- "# Inspect Git's pre-push tuples. Never modify refs or contact the remote." ;;
+  esac
+}
+
+is_managed_oelite_hook() {
+  local hook="$1" dst="$2" expected actual
+  expected=$(oelite_hook_header "$hook") || return 1
+  actual=$(sed -n '2p' "$dst" 2>/dev/null) || return 1
+  [[ "$actual" == "$expected" ]]
+}
+
+# AC-4 (#175): worktree-sync also refreshes an existing stale *managed* hook,
+# so every worktree sharing the repo-level hooks directory picks the update up
+# on the next sync. Foreign hooks are never touched, and a failed refresh only
+# warns here — the push boundary (push-check) still refuses a stale or
+# mismatched guard fail-closed.
+refresh_managed_hooks() {
+  local root="$1" hook src dst staging hooks_dir common_dir
+  hooks_dir=$(git -C "$root" rev-parse --path-format=absolute --git-path hooks 2>/dev/null) || hooks_dir=""
+  common_dir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common_dir=""
+  # Mirror the installer's constraint: only the standard common hooks
+  # directory; never a checkout, a global path, or a core.hooksPath target.
+  [[ -n "$hooks_dir" && "$hooks_dir" == "$common_dir/hooks" && ! -L "$hooks_dir" ]] || return 0
+  for hook in pre-commit pre-push; do
+    src="$SCRIPT_DIR/hooks/$hook"
+    dst="$hooks_dir/$hook"
+    [[ -f "$dst" && -x "$dst" && ! -L "$dst" ]] || continue
+    cmp -s "$src" "$dst" && continue
+    if ! is_managed_oelite_hook "$hook" "$dst"; then
+      continue
+    fi
+    staging=$(mktemp "$hooks_dir/.oelite-refresh.XXXXXX") || {
+      echo "[WARN] Could not stage a refresh of the managed $hook hook at $dst." >&2
+      continue
+    }
+    if cp -- "$src" "$staging" && chmod 755 "$staging" &&
+       cmp -s "$src" "$staging" && mv -f -- "$staging" "$dst" &&
+       cmp -s "$src" "$dst"; then
+      echo "[OK] Refreshed managed $hook hook at $dst"
+    else
+      rm -f -- "$staging" 2>/dev/null
+      echo "[WARN] Managed $hook hook at $dst could not be refreshed; run a worktree-create to reconcile it." >&2
+    fi
+  done
+}
+
 install_worktree_hooks() (
   local wt_path="${1:A}" mode="${2:-install}" hooks_dir lock_dir rc=0 retain_lock=false
   hooks_dir=$(effective_common_hooks_dir "$wt_path") || return 1
@@ -575,6 +629,7 @@ install_worktree_hooks_locked() {
   fi
 
   local hook src dst staging
+  local -A managed_updates=()
   for hook in pre-commit pre-push; do
     src="$SCRIPT_DIR/hooks/$hook"
     dst="$hooks_dir/$hook"
@@ -585,8 +640,14 @@ install_worktree_hooks_locked() {
     fi
     if [[ -e "$dst" || -L "$dst" ]]; then
       if [[ -L "$dst" || ! -f "$dst" || ! -x "$dst" ]] || ! cmp -s "$src" "$dst"; then
-        echo "[ERROR] Refusing to replace or modify existing $hook hook at $dst; ask a maintainer to reconcile it." >&2
-        return 1
+        if is_managed_oelite_hook "$hook" "$dst"; then
+          # A stale managed copy is updated in place below (#175); existing
+          # worktrees share this repo-level hook and receive it immediately.
+          managed_updates[$hook]=1
+        else
+          echo "[ERROR] Refusing to replace or modify existing $hook hook at $dst; ask a maintainer to reconcile it." >&2
+          return 1
+        fi
       fi
     fi
   done
@@ -600,12 +661,21 @@ install_worktree_hooks_locked() {
   local -a pending=() published=()
   stage_dir=$(mktemp -d "$hooks_dir/.oelite-hooks.XXXXXX") || return 1
 
-  # Prepare every missing hook before publishing either destination.
+  # Prepare every missing hook — and every stale managed hook — before
+  # publishing either destination. Updates also back up the previous bytes so
+  # a partial publish can be rolled back.
   for hook in pre-commit pre-push; do
     src="$SCRIPT_DIR/hooks/$hook"
     dst="$hooks_dir/$hook"
-    if [[ -e "$dst" || -L "$dst" ]]; then
+    if [[ -e "$dst" || -L "$dst" ]] && [[ -z "${managed_updates[$hook]:-}" ]]; then
       continue
+    fi
+    if [[ -n "${managed_updates[$hook]:-}" ]]; then
+      staging="$stage_dir/$hook.previous"
+      if ! cp -- "$dst" "$staging" || ! cmp -s "$dst" "$staging"; then
+        failed="Could not back up $hook for update"
+        break
+      fi
     fi
     staging="$stage_dir/$hook"
     if ! cp "$src" "$staging" || ! chmod 755 "$staging" ||
@@ -618,10 +688,19 @@ install_worktree_hooks_locked() {
 
   if [[ -z "$failed" ]]; then
     for hook in "${pending[@]}"; do
-      # A hard link publishes the complete file without replacing any entry.
-      if ! python3 -c 'import os, sys; os.link(sys.argv[1], sys.argv[2])' "$stage_dir/$hook" "$hooks_dir/$hook"; then
-        failed="Could not safely install $hook at $hooks_dir/$hook"
-        break
+      if [[ -n "${managed_updates[$hook]:-}" ]]; then
+        # A managed update replaces the entry atomically (rename(2)); a hook
+        # process already reading the old inode keeps running those bytes.
+        if ! mv -f -- "$stage_dir/$hook" "$hooks_dir/$hook"; then
+          failed="Could not safely install $hook at $hooks_dir/$hook"
+          break
+        fi
+      else
+        # A hard link publishes the complete file without replacing any entry.
+        if ! python3 -c 'import os, sys; os.link(sys.argv[1], sys.argv[2])' "$stage_dir/$hook" "$hooks_dir/$hook"; then
+          failed="Could not safely install $hook at $hooks_dir/$hook"
+          break
+        fi
       fi
       published+=("$hook")
     done
@@ -641,9 +720,17 @@ install_worktree_hooks_locked() {
     echo "[ERROR] $failed" >&2
     for hook in "${published[@]}"; do
       dst="$hooks_dir/$hook"
+      if [[ -n "${managed_updates[$hook]:-}" ]]; then
+        # Restore the backed-up previous bytes: the current inode belongs to
+        # this invocation's rename, so replacing it again is safe.
+        if [[ -f "$stage_dir/$hook.previous" ]] && mv -f -- "$stage_dir/$hook.previous" "$dst"; then
+          continue
+        fi
+        echo "[ERROR] Could not restore the previous $dst; maintainer inspection required." >&2
+        cleanup_failed=true
       # Keep the staging link until rollback so a replacement, even one with
       # identical bytes, is not mistaken for this invocation's file.
-      if [[ ! -L "$dst" && "$dst" -ef "$stage_dir/$hook" ]]; then
+      elif [[ ! -L "$dst" && "$dst" -ef "$stage_dir/$hook" ]]; then
         rm -- "$dst" || { echo "[ERROR] Could not roll back $dst; maintainer inspection required." >&2; cleanup_failed=true; }
       else
         echo "[ERROR] Rollback ownership cannot be verified for $dst; leaving it untouched." >&2
@@ -663,7 +750,7 @@ install_worktree_hooks_locked() {
     echo "[ERROR] Preserving staging files at $stage_dir for inspection." >&2
     return 1
   fi
-  if ! rm -f -- "$stage_dir/pre-commit" "$stage_dir/pre-push" || ! rmdir -- "$stage_dir"; then
+  if ! rm -rf -- "$stage_dir" || [[ -d "$stage_dir" ]]; then
     retain_lock=true
     echo "[ERROR] Could not clean hook staging directory $stage_dir." >&2
     return 1
@@ -1709,19 +1796,21 @@ cmd_worktree_sync() {
         ;;
     esac
   done <<< "$records"
-  $pinned && return 0
+  $pinned && { refresh_managed_hooks "$root"; return 0; }
 
   local old target
   target=$(git rev-parse refs/remotes/origin/develop) || return 1
   old=$(git rev-parse --verify refs/heads/develop 2>/dev/null) || old=""
   if [[ -n "$old" ]] && ! git merge-base --is-ancestor "$old" "$target"; then
     echo "[WARN] Local develop is ahead or divergent; preserved. origin/develop is current."
+    refresh_managed_hooks "$root"
     return 0
   fi
   # Compare-and-swap prevents overwriting a concurrently advanced branch.
   git update-ref refs/heads/develop "$target" "$old" || return 1
   echo "[OK] Local develop synced to origin/develop (fast-forward only)"
   echo "  Current HEAD: $(git log -1 --oneline develop)"
+  refresh_managed_hooks "$root"
 }
 
 cmd_worktree_list() {

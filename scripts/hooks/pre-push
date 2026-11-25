@@ -1,5 +1,22 @@
 #!/usr/bin/env bash
 # Inspect Git's pre-push tuples. Never modify refs or contact the remote.
+#
+# Managed by oelite-gitlab.sh (installed per repo by worktree tooling; local
+# edits are overwritten when the installer refreshes a stale managed copy).
+# The line above is the ownership marker: the installer recognizes any
+# previously installed version by it, so keep it byte-stable (#175).
+#
+# Branch policy (#131, #175):
+#   - Protected destinations (refs/heads/develop|uat|main|master) are refused
+#     outright; use a merge request. Unchanged byte-for-byte.
+#   - Fast-forward updates, new refs, and deletions follow the #131 rules.
+#   - Non-fast-forward feature-branch updates are accepted when rebase-derived
+#     (#175): the pushed history contains the remote side's changes as
+#     patch-identical commits, or the pushed head is based on a develop tip
+#     the remote counterpart does not already contain (rebase onto an
+#     advanced integration tip, including one that resolved conflicts).
+#   - Any other history rewrite is refused; explicit operator opt-in:
+#     OELITE_ALLOW_NON_FF=1 git push --force
 set -euo pipefail
 export LC_ALL=C
 export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
@@ -66,6 +83,46 @@ while IFS= read -r line; do
   else
     rc=$?
     [[ "$rc" == 1 ]] || block "cannot verify ancestry for '$destination'."
-    block "non-fast-forward update to '$destination'; integrate the remote tip first."
   fi
+
+  # ── Non-fast-forward update (issue #175) ──
+  # Protected destinations never reach this point: they were refused above
+  # with the unchanged message. On feature branches the FF-only merge policy
+  # (#341) legitimately replaces a branch's remote history whenever the branch
+  # is rebased onto an advanced develop tip, so a non-fast-forward push is
+  # accepted when it is demonstrably rebase-derived:
+  #   A. Patch-id equivalence: every commit on the remote side of the history
+  #      split has a same-patch twin in the pushed history (the rebase
+  #      replaced commits without changing what they change).
+  #   B. Fresh-integration rebase: the pushed head is based on a develop tip
+  #      (origin/develop, else develop) that the remote counterpart does not
+  #      already contain — i.e. the branch was moved onto an advanced
+  #      integration tip, including one that resolved conflicts (patch-ids
+  #      may differ after resolution).
+  # Any other history rewrite (amend, squash, rewind, or an unrelated head not
+  # derived from the target tip) is refused unless the operator explicitly
+  # opts in with OELITE_ALLOW_NON_FF=1 in the push environment.
+  if [[ -n "${OELITE_ALLOW_NON_FF:-}" ]]; then
+    continue
+  fi
+  rebase_derived=false
+  if unpaired=$(git rev-list --left-only --cherry-pick "$remote_oid...$local_oid" 2>/dev/null); then
+    if [[ -z "$unpaired" ]]; then
+      rebase_derived=true
+    fi
+  fi
+  if [[ "$rebase_derived" != true ]]; then
+    for tip in refs/remotes/origin/develop refs/heads/develop; do
+      tip_oid=$(git rev-parse --verify -q "$tip^{commit}" 2>/dev/null) || continue
+      mb=$(git merge-base "$tip_oid" "$local_oid" 2>/dev/null) || continue
+      if [[ "$mb" == "$tip_oid" ]] && ! git merge-base --is-ancestor "$tip_oid" "$remote_oid" 2>/dev/null; then
+        rebase_derived=true
+        break
+      fi
+    done
+  fi
+  if [[ "$rebase_derived" == true ]]; then
+    continue
+  fi
+  block "non-fast-forward update to '$destination' is not rebase-derived; integrate the remote tip first, or export OELITE_ALLOW_NON_FF=1 to allow an intentional history rewrite."
 done <<< "${tuples%$'\n'}"

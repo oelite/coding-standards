@@ -468,6 +468,30 @@ else
 fi
 rm -f -- "$hooks/pre-push"
 
+# #175: a stale but MANAGED pre-push hook (recognized by its canonical header)
+# is refreshed in place by the installer instead of blocking creation; existing
+# worktrees share this repo-level hook and receive the update immediately.
+{
+  sed -n '1,2p' "${WRAPPER:h}/hooks/pre-push"
+  print '# stale managed copy (issue #175 update fixture)'
+  sed -n '3,$p' "${WRAPPER:h}/hooks/pre-push"
+} > "$hooks/pre-push"
+chmod 755 "$hooks/pre-push"
+RC=0; OUT=$(install_worktree_hooks "$repo" 2>&1) || RC=$?
+if [[ $RC == 0 && -x "$hooks/pre-push" ]] &&
+   cmp -s "${WRAPPER:h}/hooks/pre-push" "$hooks/pre-push"; then
+  pass 'stale managed hook is refreshed in place by the installer (#175)'
+else
+  fail "stale managed hook update: rc=$RC, output=$OUT"
+fi
+if [[ -f "$hooks/pre-commit" && -x "$hooks/pre-commit" ]] &&
+   cmp -s "${WRAPPER:h}/hooks/pre-commit" "$hooks/pre-commit"; then
+  pass 'installer refresh did not disturb the missing-hook install path'
+else
+  fail 'installer refresh broke the companion hook install'
+fi
+rm -f -- "$hooks/pre-push" "$hooks/pre-commit"
+
 RC=0; OUT=$(create_fixture "$branch_name" 131 2>&1) || RC=$?
 if [[ $RC == 0 && -d "$wt" && "$OUT" != *'Refusing protected upstream'* ]] &&
    ! git -C "$wt" config --get "branch.$branch_name.merge" >/dev/null; then
@@ -563,8 +587,9 @@ path_residue=("$lock_hooks"/.oelite-hooks.*(N/))
   pass 'effective path change retains lock and staging evidence without success' || fail "effective path change: $OUT"
 
 check_hook() {
-  local label="$1" expect="$2" input="$3" rc=0 out
-  out=$(cd "$wt" && printf '%s' "$input" | OELITE_HUMAN=1 "$hooks/pre-push" 2>&1) || rc=$?
+  # 4th arg: OELITE_ALLOW_NON_FF value for the invocation (empty = unset).
+  local label="$1" expect="$2" input="$3" allow_non_ff="${4:-}" rc=0 out
+  out=$(cd "$wt" && printf '%s' "$input" | OELITE_HUMAN=1 OELITE_ALLOW_NON_FF="$allow_non_ff" "$hooks/pre-push" 2>&1) || rc=$?
   if [[ -z "$expect" && $rc == 0 || -n "$expect" && $rc == 1 && "$out" == *"$expect"* ]]; then
     pass "$label"
   else
@@ -588,6 +613,49 @@ check_hook 'non-fast-forward feature update' 'non-fast-forward' \
 check_hook 'malformed later tuple' 'malformed' "$feature_tuple $base_oid"$'\ninvalid\n'
 check_hook 'unrecognized destination' 'unsupported' "HEAD $next_oid refs/notes/unknown $zero_oid"$'\n'
 check_hook 'missing terminator' 'unterminated' "$feature_tuple $base_oid"
+
+# ── #175: rebase-derived non-FF pushes on feature branches ──
+# All commits are built with plumbing (no hooks, no worktree churn). The
+# fixture models the obelisk FF-only merge sequence: the remote counterpart
+# holds the pre-rebase branch head, develop advances, and the branch is
+# rebased onto the advanced tip.
+fixture_commit() {
+  local parent="$1" msg="$2" obj_path="$3" content="$4" idx blob tree
+  idx="$TMPROOT/.fixture-index.$$"
+  blob=$(printf '%s\n' "$content" | git -C "$wt" hash-object -w --stdin)
+  GIT_INDEX_FILE="$idx" git -C "$wt" read-tree "$parent"
+  GIT_INDEX_FILE="$idx" git -C "$wt" update-index --add --cacheinfo "100644,$blob,$obj_path"
+  tree=$(GIT_INDEX_FILE="$idx" git -C "$wt" write-tree)
+  rm -f -- "$idx"
+  git -C "$wt" -c user.name=Fixture -c user.email=fixture@example.invalid \
+    commit-tree "$tree" -p "$parent" -m "$msg"
+}
+remote_old=$(fixture_commit "$base_oid" 'remote feature work' feature.txt one)
+rebase_dev=$(fixture_commit "$base_oid" 'develop advanced' develop.txt two)
+rebased=$(fixture_commit "$rebase_dev" 'rebased feature work' feature.txt one)
+amended=$(fixture_commit "$base_oid" 'amended feature work' feature.txt one-amended)
+rebased_tuple="HEAD $rebased refs/heads/feature/131-test $remote_old"$'\n'
+amended_tuple="HEAD $amended refs/heads/feature/131-test $remote_old"$'\n'
+
+# develop has not advanced yet: the amended head's patch differs from the
+# remote counterpart's and is not based on any newer develop tip — a genuine
+# rewrite. Refused, with the documented opt-in named in the message.
+check_hook 'genuine rewrite is refused without opt-in' 'OELITE_ALLOW_NON_FF' "$amended_tuple"
+check_hook 'opt-in allows an intentional rewrite' '' "$amended_tuple" 1
+# Patch-id equivalence: the rebased head carries the remote side's changes
+# even while develop has not moved (accepted by the strict content check).
+check_hook 'rebase-equivalent force-push accepted before develop moves' '' "$rebased_tuple"
+# Advance both develop tips past the remote counterpart's base, modeling the
+# FF-only merge sequence; the same push is the evidence scenario (#175).
+git -C "$repo" update-ref refs/heads/develop "$rebase_dev"
+git -C "$repo" update-ref refs/remotes/origin/develop "$rebase_dev"
+check_hook 'post-rebase force-push onto advanced develop tip accepted' '' "$rebased_tuple"
+# Protected destinations keep the byte-for-byte refusal even when the update
+# would qualify as rebase-derived (AC-2).
+check_hook 'non-FF on protected develop refused regardless of rebase equivalence' 'is protected' \
+  "HEAD $rebased refs/heads/develop $remote_old"$'\n'
+git -C "$repo" update-ref refs/heads/develop "$base_oid"
+git -C "$repo" update-ref refs/remotes/origin/develop "$base_oid"
 
 # ────────────────────────────────────────────────────────────────────
 # #151 regression tests — job-artifact input validation and
