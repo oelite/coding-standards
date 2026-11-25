@@ -39,7 +39,7 @@ TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9
 # ACTION_SEARCH_FOR_NATIVE_PLUGIN reaches the entropy pass and false-positives
 # (coding-standards #189). Strip the key only when it sits immediately before
 # '=' so the VALUE side is still scanned (a high-entropy value must still fail).
-_ENV_KEY_RE = re.compile(rb"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]{2,})(?==)")
+_ENV_KEY_RE = re.compile(rb"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]*_[A-Z0-9_]+)(?==)")
 # Encoded credentials start shorter than raw tokens: the canary encodes to 28
 # characters, so the base64 decode pass accepts runs from 16 characters while
 # the high-entropy pass keeps the 32-character threshold above.

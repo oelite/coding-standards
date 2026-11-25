@@ -168,6 +168,15 @@ class ScannerTests(unittest.TestCase):
         self.assertIn("high-entropy", result.stderr)
         self.assert_no_planted_value_in_output(result, HIGH_ENTROPY_TOKEN)
 
+    def test_uppercase_run_without_underscore_is_not_exempted_as_a_key(self) -> None:
+        # Exemption requires an env-key shape (>=1 underscore). An all-caps
+        # high-entropy run before '=' must still be reported.
+        literal = b"XKCDP" + b"VBNMQ" + b"WRTYZA" + b"BCDEFG" + b"HIJKLM" + b"NOPQRS"
+        result = self.scan(literal + b"=1\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("high-entropy", result.stderr)
+        self.assert_no_planted_value_in_output(result, literal)
+
     def test_directory_recursion_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
