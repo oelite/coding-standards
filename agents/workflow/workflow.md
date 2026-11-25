@@ -335,7 +335,7 @@ scripts/oelite-gitlab.sh worktree-create daniel feature/US-001-auth
 
 ### ✍️ Writing Verdicts the Merge Gate Classifies (#173/#174)
 
-Your MR note is a **consent record**: the mandatory verdict gate (see `GIT-WORKFLOW-STANDARDS.md` §1.9) classifies the latest verdict statement per reviewing agent (grace, maya, olivia, marcus, emma) from the MR's non-system notes and refuses the merge while it withholds consent at the reviewed SHA. Write your review verdict in one of the exact shapes below so the gate can classify it mechanically — refusals on unknown evidence are fail-closed by design.
+Your MR note is a **consent record**: the mandatory verdict gate (see `GIT-WORKFLOW-STANDARDS.md` §1.9) classifies the latest verdict statement per reviewing agent (grace, maya, olivia, marcus, emma, felix) from the MR's non-system notes and refuses the merge while it withholds consent at the reviewed SHA. Write your review verdict in one of the exact shapes below so the gate can classify it mechanically — refusals on unknown evidence are fail-closed by design.
 
 **Exact shapes the gate accepts:**
 

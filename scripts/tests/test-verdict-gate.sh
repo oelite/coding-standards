@@ -542,6 +542,54 @@ gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
   'REFUSE verdict_unknown_reviewer 158 victor' \
   "A29b non-author 'Verdict: no approval given' still refuses"
 
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A12 — #191: frontend reviewer roster (felix) + exact Orion !302 lines"
+
+# #191: felix (frontend reviewer) was missing from the hard-coded roster, so his
+# exact-head PASS on oelite/uranus/orion !302 refused as verdict_unknown_reviewer.
+# The roster is now {grace, maya, olivia, marcus, emma, felix}; every other
+# author still fails closed.
+ORION302_SHA='54437a224515ae877b29817c387c815b805dc08b'
+
+# A30: every roster member's clean scoped clear parses (felix included).
+for member in grace maya olivia marcus emma felix; do
+  F=$(fixture "$(note 300 2026-11-24T10:00:00Z "$member.phanes" "Verdict: APPROVED at $REVIEWED_SHA")")
+  gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+    "A30 $member scoped APPROVED clears (roster member)"
+done
+
+# A31: a roster member's bare HOLD is a real withholding verdict (not unknown).
+F=$(fixture "$(note 301 2026-11-24T10:00:00Z felix.phanes '## HOLD')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 301 felix HOLD' \
+  "A31 felix bare HOLD withholds as a roster verdict"
+
+# A32: fail-closed preserved — an author outside the roster still refuses.
+F=$(fixture "$(note 302 2026-11-24T10:00:00Z victor.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 302 victor' \
+  "A32 non-roster author still fails closed (victor)"
+
+# A33: EXACT Orion !302 note 128153 verdict line (felix, clean scoped clear)
+# now PROCEEDS instead of refusing as verdict_unknown_reviewer.
+F=$(fixture "$(note 128153 2026-11-25T14:56:03Z felix.phanes "Verdict: APPROVED at $ORION302_SHA")")
+gate_allows "$(gate_author "$ORION302_SHA" sophia.phanes "$F")" \
+  "A33 exact Orion !302 felix note 128153 line clears (#191 roster fix)"
+
+# A34: EXACT Orion !302 note 128586, replayed verbatim. It is no longer an
+# unknown-reviewer refusal; the residual refusal is the anchored verdict grammar
+# (trailing parenthetical after the scope clause, §1.9.2), which stays
+# fail-closed by design. The reviewer must re-post the bare verdict line.
+A34BODY=$'## PASS at exact head '"$ORION302_SHA"$' (pipeline 19721 success)\n\nShort re-confirmation of note 128153 after this session\'s full review pass; verdict unchanged, approval unchanged.\n\nFrontend lane: PASS at '"$ORION302_SHA"$'. Merge remains governed by the standing gates.'
+F=$(fixture "$(note 128586 2026-11-25T17:34:52Z felix.phanes "$A34BODY")")
+gate_refuses "$(gate_author "$ORION302_SHA" sophia.phanes "$F")" \
+  'REFUSE verdict_scope_ambiguous 128586' \
+  "A34 exact !302 note 128586 refuses on grammar only (no unknown-reviewer)"
+
+# A35: the remediated shape of the same note (bare scoped clear) proceeds —
+# the end state Orion !302 needs from the frontend reviewer.
+F=$(fixture "$(note 128586 2026-11-25T17:34:52Z felix.phanes "## PASS at exact head $ORION302_SHA")")
+gate_allows "$(gate_author "$ORION302_SHA" sophia.phanes "$F")" \
+  "A35 felix bare scoped PASS proceeds at the Orion !302 head"
+
 print "\nPart B — command integration (cmd_mr_merge, stubbed transport, no network)"
 
 MERGE_CALL_LOG="$TMPROOT/calls.log"

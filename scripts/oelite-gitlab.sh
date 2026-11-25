@@ -5182,9 +5182,16 @@ reject_merge_deletion() {
 #     the documented approval terminology). AUTHORIZATION note binding: the
 #     authorization names the exact verdict note id, so it discharges that
 #     specific withholding record, not any matching verdict.
-#   * Reviewer roster: grace, maya, olivia, marcus, emma (GitLab usernames such
-#     as grace.phanes normalise to grace). A verdict posted by any other author
-#     is unknown evidence and fails closed.
+#   * Reviewer roster: grace, maya, olivia, marcus, emma, felix (GitLab usernames such
+#     as grace.phanes normalise to grace). Felix (felix.phanes) is the designated
+#     frontend reviewer (#191): he routinely posts exact-head verdicts on Orion
+#     frontend MRs. All other authors remain unknown evidence and fail closed.
+#     Other reviewer roles (sophia, daniel, ethan, isabella, jonathan, victor) are
+#     deliberately NOT on the roster: the #188 author-exemption regression suite
+#     depends on implementer roles being non-roster (their status prose stays
+#     unknown-reviewer evidence, not a binding HOLD). Extending the roster to
+#     additional roles is a separate, architecture-reviewed change (Marcus), not
+#     a tooling micro-fix.
 #   * MR-author status prose (#188, precision fix): when the caller supplies
 #     the MR author via `--mr-author <username>`, a statement whose ONLY
 #     verdict property is a consent-withholding phrase in prose (no leading
@@ -5237,7 +5244,7 @@ mr_merge_verdict_gate() {
 import json, re, sys
 from datetime import datetime
 
-ROSTER = {"grace", "maya", "olivia", "marcus", "emma"}
+ROSTER = {"grace", "maya", "olivia", "marcus", "emma", "felix"}
 MERGE_AUTHORITY = "emma"
 BLOCKING = {"HOLD", "BLOCKED", "CHANGES REQUESTED"}
 CONDITIONAL = {"CONDITIONAL"}
