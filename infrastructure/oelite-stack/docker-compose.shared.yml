@@ -390,8 +390,9 @@ services:
       # #37 Phase 3: loopback-only `default` bootstrap account. With
       # CLICKHOUSE_SKIP_USER_SETUP=1 (above) the entrypoint no longer removes
       # `default`, and the stock users.xml definition allows ::/0 with an
-      # empty password while 8123/9000 publish on all interfaces. This mount
-      # restricts `default` to loopback for the dev stack (under the
+      # empty password while ClickHouse HTTP 8123 is published on all
+      # interfaces (native 9000 is container-internal; host 9000 is MinIO).
+      # This mount restricts `default` to loopback for the dev stack (under the
       # pre-migration XML branch it is superseded by default-user.xml, which
       # removes `default`; K8s instances use their own secret-based admin and
       # do NOT mount this file).

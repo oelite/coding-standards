@@ -178,34 +178,74 @@ curl -sf -u "$RABBITMQ_DEFAULT_USER:$RABBITMQ_DEFAULT_PASS" \
 > app-specific startup warning (origin-auth emits `[TASK-1383]`) and for
 > `amqp://guest:guest` in connection logs.
 
-ClickHouse is provisioned from `CLICKHOUSE_ADMIN_USER` and
-`CLICKHOUSE_ADMIN_PASSWORD` in the shared `.env`; the compose service maps these
-to the image's `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` variables. Run
+The shared `.env` provides `CLICKHOUSE_ADMIN_USER` and `CLICKHOUSE_ADMIN_PASSWORD`.
+Compose passes these to the container as `CLICKHOUSE_USER` and
+`CLICKHOUSE_PASSWORD`. With `CLICKHOUSE_SKIP_USER_SETUP=1`, these variables
+supply client credentials but do not provision the SQL user. Run
 `./scripts/init-clickhouse-users.sh` during stack initialization to verify the
-same credentials used by health checks. Existing stacks with
+configured credentials. Existing stacks with
 conflicting legacy ClickHouse user storage must be repaired through the approved
 credential-rotation procedure; this check never deletes volumes or access data.
 
-### ClickHouse admin user storage and credential rotation (issues #37, #152)
+### ClickHouse admin user storage and credential rotation (#37)
 
-**The image entrypoint regenerates the admin user from env on EVERY start.**
-The `clickhouse/clickhouse-server:26.5` entrypoint writes
-`/etc/clickhouse-server/users.d/default-user.xml` from
-`CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD` whenever it runs, defining the admin as
-an XML user (`users_xml` storage). XML-defined users are readonly from SQL —
-in-place `ALTER USER` fails — and the file is re-created on every container
-start, so a recreate would undo any manual user surgery. Consequences:
+**The rotation procedure depends on the user's storage.** The
+`clickhouse/clickhouse-server:26.5` entrypoint normally writes
+`/etc/clickhouse-server/users.d/default-user.xml` from `CLICKHOUSE_USER` and
+`CLICKHOUSE_PASSWORD` on every start, defining the admin in `users_xml`. XML
+users are read-only from SQL, so `ALTER USER` fails; recreating the container
+regenerates the XML user from its environment.
 
-- **Credential rotation is declarative**: replace the value of
-  `CLICKHOUSE_ADMIN_PASSWORD` in `.env`, then
+- **Before `CLICKHOUSE_SKIP_USER_SETUP=1` migration (`users_xml` storage) only:**
+  update `CLICKHOUSE_ADMIN_PASSWORD` in `.env`, then run
   `docker compose -f docker-compose.shared.yml up -d --force-recreate
-  oelite-clickhouse` (a plain `docker restart` re-runs the OLD baked-in env and
-  changes nothing). The named data volume is untouched. Never print the
-  password; compare SHA-256 fingerprints before/after.
-- **Correct SQL syntax for pre-computed credentials is
-  `IDENTIFIED WITH sha256_hash BY '<hex of password>'`** on 26.5 (the
-  parser rejects `sha256_hex_password`; accepted keywords are
-  `SHA256_PASSWORD`, `SHA256_HASH`, …).
+  oelite-clickhouse`. A plain `docker restart` reuses the old environment and
+  does not rotate the password. The named data volume is untouched. Never print
+  the password; compare SHA-256 fingerprints before and after.
+- **After migration (`local_directory` storage): do not use the declarative
+  recreate procedure above.** The account and password are stored on the data
+  volume; changing `.env` and recreating the container does not change the SQL
+  password. Use the loopback-only `default` bootstrap account from inside the
+  ClickHouse container, or the temporary `oelite_admin` break-glass account
+  while it still exists (see the migration steps below). Before starting,
+  confirm the loopback override is mounted and keep a recovery session open
+  until the new login is verified. Derive the SHA-256 hex digest from the new
+  password's exact bytes (no trailing newline) via protected stdin. Treat the
+  digest as sensitive, too. Start an interactive client with query history
+  disabled:
+  ```bash
+  docker exec -it oelite-clickhouse env -u CLICKHOUSE_USER -u CLICKHOUSE_PASSWORD \
+    clickhouse-client --host 127.0.0.1 --port 9000 --history_file /dev/null --user default
+  ```
+  The bootstrap `default` account has an empty password. For the temporary
+  `oelite_admin` account, replace `--user default` with
+  `--user oelite_admin --ask-password` and enter its password at the prompt.
+  Confirm `SELECT name, storage FROM system.users WHERE name = 'oelite';`
+  returns exactly one row in `local_directory`. Stop if it does not. Run:
+  ```sql
+  ALTER USER oelite IDENTIFIED WITH sha256_hash BY '<64 hex digits of the new password SHA-256>';
+  ```
+  Only the hash goes in SQL. After `ALTER USER` succeeds, immediately set
+  `CLICKHOUSE_ADMIN_PASSWORD` in the gitignored `.env` to the same new password
+  using a secure editor. Do not put it in shell history or a command argument.
+  From the stack directory with no stale `CLICKHOUSE_ADMIN_*` shell overrides,
+  run `./scripts/init-clickhouse-users.sh` to verify authenticated `SELECT 1`
+  with the new `.env` value. Stop on failure and reconcile SQL and `.env` via
+  the recovery session before recreating anything.
+
+  The running container's healthcheck still has its old environment. After
+  authentication succeeds, refresh that environment by recreating only
+  ClickHouse with the skip flag and the named data volume intact:
+  ```bash
+  docker compose -f docker-compose.shared.yml up -d --no-deps --force-recreate oelite-clickhouse
+  ```
+  This recreate does not rotate or reset the SQL credential. Once ClickHouse
+  has restarted, rerun `./scripts/init-clickhouse-users.sh` and
+  `./oelite-stack.sh health`; require both to pass before ending the window.
+- For SQL using a pre-computed hash, the correct syntax on 26.5 is
+  `IDENTIFIED WITH sha256_hash BY '<sha256 hex hash>'` (not
+  `sha256_hex_password`; accepted keywords include `SHA256_PASSWORD` and
+  `SHA256_HASH`).
 
 ### ClickHouse admin user storage migration — users_xml → local_directory (#37 Phase 3)
 

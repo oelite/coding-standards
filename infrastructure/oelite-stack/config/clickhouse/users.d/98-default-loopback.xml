@@ -5,8 +5,9 @@
     <!-- service (docker-compose.shared.yml), the image entrypoint no longer -->
     <!-- removes or replaces the stock users.xml `default` user. The stock -->
     <!-- definition allows ::/0 networks with an empty password, and the dev -->
-    <!-- stack publishes 8123/9000 on all interfaces — an unacceptable shape -->
-    <!-- even on a developer machine. This file re-declares `default` with -->
+    <!-- stack publishes ClickHouse HTTP 8123 on all interfaces. Native TCP -->
+    <!-- 9000 is container-internal; host port 9000 belongs to MinIO. -->
+    <!-- This file re-declares `default` with -->
     <!-- loopback-only networks so the bootstrap account (which keeps -->
     <!-- access_management=1 for first-init recovery and the #37 migration -->
     <!-- window) is reachable only from inside the container / localhost. -->
