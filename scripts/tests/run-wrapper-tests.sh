@@ -1595,7 +1595,7 @@ merge_case() {
   case "$expected_calls" in
     none) want_calls='' ;;
     read) want_calls="GET:$endpoint" ;;
-    approvals) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/changes" ;;
+    approvals) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/changes GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at" ;;
     approvals-http) want_calls="GET:$endpoint GET:$endpoint/approvals" ;;
     merge) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/changes GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge" ;;
     conflict) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/changes GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge GET:$endpoint" ;;

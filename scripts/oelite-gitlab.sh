@@ -3545,6 +3545,35 @@ except ValueError:
 if isinstance(mr, dict) and isinstance(mr.get("title"), str):
     sys.stdout.write(mr["title"])
 ') || rb_title=""
+  if [[ "$rb_draft" == false && -n "$rb_sha" && "$rb_sha" != "$head_sha" ]]; then
+    # #197 hardening (Maya !245 note 130376): a push landed between the read and
+    # the PUT, so the draft flag was cleared on a NEW, unreviewed head. The PUT
+    # carries no head precondition (GitLab only offers one on /merge), so the
+    # wrapper restores the flag to undo the write. No merge can follow at the
+    # wrong head (the merge gate binds --expect-sha), but the draft state must
+    # not silently claim "reviewed".
+    local restore_draft=""
+    api_put "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" '{"draft": true}'
+    if [[ "$_API_STATUS" == 200 || "$_API_STATUS" == 201 ]]; then
+      restore_draft=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    mr = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+value = mr.get("draft") if isinstance(mr, dict) else None
+if value is None and isinstance(mr, dict):
+    value = mr.get("work_in_progress")
+print("true" if value is True else "unknown")
+') || restore_draft="unknown"
+    fi
+    if [[ "$restore_draft" != true ]]; then
+      echo "[ERROR] MR !$mr_iid head moved during the draft clear (observed $rb_sha, expected $head_sha) AND the draft-flag restore failed (HTTP ${_API_STATUS:-unknown}, draft=${restore_draft:-unknown}); manual verification required before any merge." >&2
+      return 1
+    fi
+    echo "[ERROR] MR !$mr_iid head moved during the draft clear (observed $rb_sha, expected $head_sha); the draft flag was RESTORED (draft=true) so the new head is not presented as reviewed. Re-review the new head before undrafting. No merge can follow at the wrong head (the merge gate binds --expect-sha)." >&2
+    return 1
+  fi
   if [[ "$rb_draft" != false || -z "$rb_sha" || "$rb_sha" != "$head_sha" ]]; then
     echo "[ERROR] MR !$mr_iid draft clear was not confirmed (draft=$rb_draft, head=$rb_sha, expected head=$head_sha); the head must be unchanged. Check mr-status; no retry attempted." >&2
     return 1
@@ -3708,9 +3737,10 @@ cmd_mr_status() {
     return 1
   fi
 
-  local mr_file approvals_file rc=0
+  local mr_file approvals_file selfv_file rc=0
   mr_file=$(mktemp)
   approvals_file=$(mktemp)
+  selfv_file=$(mktemp)
   printf '%s' "$_API_RESPONSE" > "$mr_file"
   if api_get "/projects/$encoded_path/merge_requests/$mr_iid/approvals" "$pat" && [[ "$_API_STATUS" == "200" ]]; then
     printf '%s' "$_API_RESPONSE" > "$approvals_file"
@@ -3718,8 +3748,84 @@ cmd_mr_status() {
     echo "[WARN] Approval evidence unavailable (HTTP $_API_STATUS)" >&2
     printf 'null' > "$approvals_file"
   fi
-  python3 "$SCRIPT_DIR/mr_readiness.py" status "$mr_file" "$approvals_file" || rc=$?
-  rm -f "$mr_file" "$approvals_file"
+  # #196 Condition C (Emma note 130446): surface author self-verdicts as a
+  # DEFICIT line so an operator sees them BEFORE attempting a merge. Evidence is
+  # the same MR-notes read the merge path uses; unavailable/malformed/truncated
+  # notes are reported as unknown (never rendered as "no self-verdict").
+  local notes_dir page page_file page_count sv_evidence mr_sha mr_author
+  notes_dir=$(mktemp -d)
+  sv_evidence=""
+  page=1
+  while (( page <= 10 )); do
+    page_file="$notes_dir/page-$page.json"
+    if ! api_get "/projects/$encoded_path/merge_requests/$mr_iid/notes?per_page=100&page=$page&sort=asc&order_by=created_at" "$pat" || [[ "$_API_STATUS" != "200" ]]; then
+      sv_evidence="EVIDENCE_UNAVAILABLE"
+      break
+    fi
+    printf '%s' "$_API_RESPONSE" > "$page_file"
+    page_count=$(mr_merge_verdict_gate --page-count "$page_file" 2>/dev/null) || page_count=0
+    if [[ ! "$page_count" =~ ^[0-9]+$ ]]; then
+      sv_evidence="EVIDENCE_UNAVAILABLE"
+      break
+    fi
+    if (( page_count < 100 )); then
+      break
+    fi
+    if (( page == 10 )); then
+      sv_evidence="EVIDENCE_TRUNCATED"
+      break
+    fi
+    page=$((page + 1))
+  done
+  if [[ -z "$sv_evidence" ]]; then
+    mr_sha=$(python3 -c 'import json,sys; mr=json.load(open(sys.argv[1])); print(mr.get("sha") or "")' "$mr_file" 2>/dev/null) || mr_sha=""
+    mr_author=$(python3 -c 'import json,sys; mr=json.load(open(sys.argv[1])); print(((mr.get("author") or {}).get("username") or ""))' "$mr_file" 2>/dev/null) || mr_author=""
+    sv_evidence=$(mr_merge_verdict_gate --self-verdicts-only "$mr_sha" --mr-author "$mr_author" "$notes_dir"/page-*.json 2>/dev/null) || sv_evidence="EVIDENCE_UNAVAILABLE"
+    if [[ "$sv_evidence" == REFUSE* ]]; then
+      sv_evidence="EVIDENCE_UNAVAILABLE"
+    fi
+  fi
+  printf '%s\n' "$sv_evidence" > "$selfv_file"
+  # #190 AC2/AC3: triggered-reviewer and coverage deficit. The clearings are the
+  # classifier's CLEARING records (a clearing exact-head verdict satisfies a
+  # triggered reviewer); the diff decides which rules fire. Reported only.
+  local full_verdict=""
+  if [[ "$sv_evidence" != EVIDENCE_* && -n "$mr_sha" ]]; then
+    full_verdict=$(mr_merge_verdict_gate "$mr_sha" --mr-author "$mr_author" "$notes_dir"/page-*.json 2>/dev/null) || full_verdict=""
+  fi
+  rm -rf "$notes_dir"
+  local changes_file clearing_file deficit_out
+  changes_file=$(mktemp)
+  clearing_file=$(mktemp)
+  if api_get "/projects/$encoded_path/merge_requests/$mr_iid/changes" "$pat" && [[ "$_API_STATUS" == 200 ]]; then
+    printf '%s' "$_API_RESPONSE" > "$changes_file"
+  else
+    rm -f "$changes_file"
+    changes_file=""
+  fi
+  if [[ -n "$full_verdict" ]]; then
+    printf '%s\n' "$full_verdict" | awk '$1 == "CLEARING" { print $2 }' > "$clearing_file"
+  fi
+  deficit_out=$(mr_merge_gate deficits "$mr_file" "$approvals_file" "$changes_file" "$clearing_file" 2>/dev/null) || deficit_out=""
+  python3 "$SCRIPT_DIR/mr_readiness.py" status "$mr_file" "$approvals_file" "$selfv_file" || rc=$?
+  # #190 AC3 / #196 AC5: the DEFICIT lines, not a raw approval count.
+  local dl
+  while IFS= read -r dl; do
+    case "$dl" in
+      DEFICIT_TRIGGER\ *) set -- ${=dl}
+        echo "  DEFICIT: triggered reviewer ${2} not satisfied — rule ${3} matched ${4} (needs an exact-head approval or a clearing exact-head verdict)" ;;
+      DEFICIT_COVERAGE\ *) set -- ${=dl}
+        echo "  DEFICIT: approvals — ${2} distinct non-author exact-head approval(s) (${3}); requires >= 2" ;;
+      DEFICIT_EVIDENCE\ *) set -- ${=dl}
+        echo "  DEFICIT: diff evidence ${2} — triggered-reviewer coverage cannot be evaluated (fail closed)" ;;
+      DEFICIT_CONFIG\ *) set -- ${=dl}
+        echo "  DEFICIT: reviewer configuration refused — ${2} ${3}" ;;
+    esac
+  done <<< "$deficit_out"
+  if [[ "$full_verdict" == REFUSE* ]]; then
+    echo "  DEFICIT: verdict — $full_verdict (active withhold at the reviewed head)"
+  fi
+  rm -f "$mr_file" "$approvals_file" "$selfv_file" "$changes_file" "$clearing_file"
   return "$rc"
 }
 
@@ -5192,34 +5298,123 @@ def normalize_roster(username):
     return username.strip().lower().split("@")[0].removesuffix(".phanes")
 
 
-# #190c: security-relevant diff paths. Configurable so a repo can widen the
-# surface without a wrapper change; defaults cover credentials, auth, scanner
-# tooling and the shared-stack scripts.
+# #190c: security-relevant diff paths. Defaults cover credentials, auth,
+# scanner tooling and the shared-stack scripts.
+# #190c hardening (Maya !245 note 130376, Objection 1): OELITE_SECURITY_PATH_
+# PATTERNS is WIDEN-ONLY. The built-in baseline is always in effect and the
+# environment may only ADD patterns. A "matches-nothing" export therefore can
+# no longer silently remove the security-reviewer requirement.
 DEFAULT_SECURITY_PATTERNS = (
     "*secret*", "*auth*", "*credential*", "*scanner*",
     "infrastructure/oelite-stack/scripts/*",
+    # #190c hardening (Maya !245 note 130376 Objection 2 / 130553 item 3):
+    # the gate's own attack surface is a security path. The wrapper (PAT
+    # handling + merge authorization), the offline test harness, CI config,
+    # the IDE guards, the opencode plugin and the canonical security-patterns
+    # doc all require the security reviewer under the defaults.
+    "scripts/oelite-gitlab.sh",
+    "scripts/tests/*",
+    ".gitlab-ci.yml",
+    "scripts/hooks/*",
+    "scripts/opencode-plugin-oelite/*",
+    "*/security-patterns.md",
+    # Kortex is the edge/auth gateway; the generic *auth* glob does not cover
+    # its middleware paths.
+    "helios/kortex/*",
 )
 
 
 def security_patterns():
+    patterns = list(DEFAULT_SECURITY_PATTERNS)
     raw = os.environ.get("OELITE_SECURITY_PATH_PATTERNS", "")
-    patterns = [part.strip() for part in re.split(r"[,\n]", raw) if part.strip()]
-    return tuple(patterns) if patterns else DEFAULT_SECURITY_PATTERNS
+    for part in re.split(r"[,\n]", raw):
+        part = part.strip()
+        if part and part not in patterns:
+            patterns.append(part)
+    return tuple(patterns)
 
 
-def security_reviewers():
-    raw = os.environ.get("OELITE_SECURITY_REVIEWERS", "maya")
-    reviewers = [normalize_roster(part.strip()) for part in re.split(r"[,\n]", raw)]
-    reviewers = [name for name in reviewers if name]
-    return tuple(reviewers) if reviewers else ("maya",)
+# #190 AC2 (amended — Marcus !245 note 130355 objection): role-derived
+# triggered-reviewer map. Each rule binds a change-class pattern family to the
+# reviewer whose workflow role owns it. The map is PATTERN-derived, not
+# semantic, and deliberately NARROWER than the full role taxonomy; its limits
+# are documented in GIT-WORKFLOW-STANDARDS.md §1.9.8 (a documented narrower
+# map, not a TODO). The rules are not environment-overridable: extending or
+# re-pointing one is an architecture-reviewed amendment (Marcus).
+TRIGGER_RULES = (
+    # The #190 motivating incident (Apex !649, IdempotentWriteRecordRepository.
+    # TryReserveAsync): persistence / CRUD write paths carry data-integrity and
+    # abuse risk -> maya. Must fire for core/.../IdempotentWriteRecordRepository.cs.
+    ("persistence-crud",
+     ("*repository*.cs", "*/migrations/*", "*migration*.cs", "*migration*.sql",
+      "*tryreserve*"),
+     ("maya",)),
+    # Validation endpoints / validators -> olivia.
+    ("validation-endpoint",
+     ("*validator*.cs", "*validation*.cs", "*/validators/*"),
+     ("olivia",)),
+    # Query, projection, denormalization and caching layers -> victor.
+    ("query-projection-cache",
+     ("*projection*.cs", "*denormaliz*", "*readmodel*", "*cache*.cs"),
+     ("victor",)),
+)
+
+
+def security_reviewers(author=None, substitute=None):
+    """Effective security-reviewer requirement for the security-path rule.
+
+    #190c hardening (Maya !245 note 130376, Objection 1):
+    * OELITE_SECURITY_REVIEWERS is WIDEN-ONLY: it may ADD reviewers; it can
+      never replace the built-in `maya` requirement.
+    * A configured reviewer that resolves to the merge authority (emma) or to
+      the MR author refuses outright (`security_reviewer_override_refused`):
+      an ambient export can never re-point the gate at the identity that runs
+      the merge or at the author of the change.
+    * `substitute` (explicit `--substitute-reviewer <named> <reason>` merge-path
+      flag, never ambient alone) replaces the built-in requirement with the
+      named reviewer; the same two refusals apply, named
+      `substitute_reviewer_refused`.
+    """
+    if substitute is not None:
+        if substitute == "emma":
+            refuse("substitute_reviewer_refused", substitute, "merge_authority")
+        if author is not None and substitute == author:
+            refuse("substitute_reviewer_refused", substitute, "mr_author")
+        reviewers = [substitute]
+    else:
+        reviewers = ["maya"]
+    raw = os.environ.get("OELITE_SECURITY_REVIEWERS", "")
+    for part in re.split(r"[,\n]", raw):
+        name = normalize_roster(part.strip())
+        if not name:
+            continue
+        if name == "emma":
+            refuse("security_reviewer_override_refused", name, "merge_authority")
+        if author is not None and name == author:
+            refuse("security_reviewer_override_refused", name, "mr_author")
+        if name not in reviewers:
+            reviewers.append(name)
+    # Fail closed if the effective requirement contains no identity that can
+    # actually consent: the merge authority (emma) and the MR author can never
+    # satisfy it (their approvals do not count). A configured set that leaves
+    # only such identities is invalid on sight — named refusal, no PUT.
+    if not any(r != "emma" and (author is None or r != author) for r in reviewers):
+        refuse("security_reviewer_set_invalid", author or "unknown")
+    return tuple(reviewers)
 
 
 def changed_paths(changes):
     """Extract the changed paths from the /changes payload. Both new_path and
     old_path are checked so a rename away from a security path is still caught.
-    Malformed or empty evidence fails closed."""
+    Malformed, truncated (overflow) or empty evidence fails closed."""
     if not isinstance(changes, dict):
         refuse("changes_malformed")
+    # Maya !245 note 130376 (Objection 3): GitLab sets overflow:true on the
+    # /changes payload when the change list is truncated. A truncated list can
+    # hide a touched security or triggered path, so the diff evidence is
+    # incomplete and the merge fails closed (no PUT).
+    if changes.get("overflow") is True:
+        refuse("changes_overflow")
     items = changes.get("changes")
     if not isinstance(items, list) or not items:
         refuse("changes_empty" if isinstance(items, list) else "changes_malformed")
@@ -5235,13 +5430,130 @@ def changed_paths(changes):
     return paths
 
 
-def matching_security_path(paths):
+def triggered_rules(paths, author, substitute, security_reviewer_set=None):
+    """#190 AC2: (rule_name, reviewers, matched_path) for every rule whose
+    pattern family matches a changed path. One path may fire several rules;
+    every fired rule must then be satisfied (exact-head approval OR clearing
+    exact-head verdict)."""
+    fired = []
+    security = security_patterns()
+    reviewers = security_reviewers(author, substitute) if security_reviewer_set is None else security_reviewer_set
     for path in paths:
         lowered = path.lower()
-        for pattern in security_patterns():
+        for pattern in security:
             if fnmatch.fnmatch(lowered, pattern.lower()):
-                return path
-    return None
+                fired.append(("security-path", reviewers, path))
+                break
+        for rule_name, patterns, rule_reviewers in TRIGGER_RULES:
+            if any(fnmatch.fnmatch(lowered, pattern.lower()) for pattern in patterns):
+                fired.append((rule_name, rule_reviewers, path))
+    return fired
+
+
+def report_deficits(mr, head, approvals_path, changes_path, clearing_path):
+    """#190 AC3 / #196 AC5 diagnostic for `mr-status`: print DEFICIT lines
+    (missing triggered reviewers with the triggering rule, coverage deficit,
+    configuration refusals) instead of a raw approval count. Never refuses and
+    never writes; evidence gaps are reported as deficits (fail-closed
+    reporting)."""
+    author = mr.get("author")
+    raw_author = author.get("username") if isinstance(author, dict) else None
+    author_role = normalize_roster(raw_author) if isinstance(raw_author, str) and raw_author else None
+    pipeline = mr.get("head_pipeline") if isinstance(mr, dict) else None
+    pipeline_created = parse_ts(pipeline.get("created_at")) if isinstance(pipeline, dict) else None
+    if pipeline_created is None:
+        print("DEFICIT_EVIDENCE pipeline_created_at")
+    try:
+        approvals = load(approvals_path) if approvals_path else None
+    except Exception:
+        approvals = None
+    if not isinstance(approvals, dict):
+        print("DEFICIT_EVIDENCE approvals_unavailable")
+        return
+    approved_by = approvals.get("approved_by")
+    if not isinstance(approved_by, list):
+        approved_by = []
+    fresh = set()
+    for entry in approved_by:
+        if not isinstance(entry, dict):
+            continue
+        user = entry.get("user")
+        username = user.get("username") if isinstance(user, dict) else None
+        name = normalize_roster(username) if isinstance(username, str) else ""
+        ts = parse_ts(entry.get("approved_at"))
+        if not name or (author_role is not None and name == author_role):
+            continue
+        if ts is not None and pipeline_created is not None and ts >= pipeline_created:
+            fresh.add(name)
+    if len(fresh) < 2:
+        print("DEFICIT_COVERAGE", str(len(fresh)), ",".join(sorted(fresh)) or "none")
+    # Reviewer configuration (widen-only). Invalid entries are reported, never
+    # silently honoured.
+    substitute = normalize_roster(
+        os.environ.get("OELITE_SECURITY_REVIEWER_SUBSTITUTE", "")) or None
+    effective = ["maya"]
+    invalid = []
+    for part in re.split(r"[,\n]", os.environ.get("OELITE_SECURITY_REVIEWERS", "")):
+        name = normalize_roster(part.strip())
+        if not name:
+            continue
+        if name == "emma" or (author_role is not None and name == author_role):
+            invalid.append(name)
+            continue
+        if name not in effective:
+            effective.append(name)
+    if invalid:
+        print("DEFICIT_CONFIG security_reviewer_override_refused", ",".join(invalid))
+    if substitute is not None:
+        if substitute == "emma" or (author_role is not None and substitute == author_role):
+            print("DEFICIT_CONFIG substitute_reviewer_refused", substitute)
+            effective = ["maya"]
+        else:
+            effective = [substitute]
+    clearing = set()
+    if clearing_path:
+        try:
+            with open(clearing_path) as handle:
+                clearing = {normalize_roster(line.strip()) for line in handle if line.strip()}
+        except OSError:
+            clearing = set()
+    satisfied = set(fresh) | set(clearing)
+    if not changes_path:
+        print("DEFICIT_EVIDENCE changes_unavailable")
+        return
+    try:
+        changes = load(changes_path)
+    except Exception:
+        print("DEFICIT_EVIDENCE changes_unavailable")
+        return
+    if not isinstance(changes, dict):
+        print("DEFICIT_EVIDENCE changes_unavailable")
+        return
+    if changes.get("overflow") is True:
+        print("DEFICIT_EVIDENCE changes_overflow")
+        return
+    items = changes.get("changes")
+    if not isinstance(items, list) or not items:
+        print("DEFICIT_EVIDENCE changes_malformed")
+        return
+    paths = []
+    for item in items:
+        if not isinstance(item, dict):
+            print("DEFICIT_EVIDENCE changes_malformed")
+            return
+        for key in ("new_path", "old_path"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value:
+                print("DEFICIT_EVIDENCE changes_malformed")
+                return
+            paths.append(value)
+    for rule_name, rule_reviewers, matched_path in triggered_rules(
+            paths, author_role, substitute, security_reviewer_set=tuple(effective)):
+        for reviewer in rule_reviewers:
+            if reviewer in satisfied:
+                print("TRIGGER", reviewer, rule_name, matched_path)
+            else:
+                print("DEFICIT_TRIGGER", reviewer, rule_name, matched_path)
 
 
 def main():
@@ -5282,6 +5594,15 @@ def main():
             print("PROCEED failed_override")
             return
         print("PROCEED")
+        return
+    # #190 AC3 / #196 AC5: `mr-status` diagnostic mode — report the deficit
+    # (triggered reviewers + rule, coverage, configuration) without refusing
+    # and without any write.
+    if mode == "deficits":
+        report_deficits(mr, head,
+                        sys.argv[3] if len(sys.argv) > 3 else "",
+                        sys.argv[4] if len(sys.argv) > 4 else "",
+                        sys.argv[5] if len(sys.argv) > 5 else "")
         return
     # Approval axis: live approvals readback bound to the reviewed head.
     if pipeline is None:
@@ -5326,20 +5647,51 @@ def main():
         )
     # #190c reviewer-coverage gate. approvals_required is never sufficient: the
     # contract requires at least TWO DISTINCT non-author approvals bound to the
-    # exact head, and — when the MR diff touches a security-relevant path — the
-    # configured security reviewer among those approvals. Paths/patterns and the
-    # reviewer are configurable so a repo can widen the security surface without
-    # a wrapper change (OELITE_SECURITY_PATH_PATTERNS, OELITE_SECURITY_REVIEWERS).
+    # exact head, and every TRIGGERED reviewer (security path, persistence/CRUD,
+    # validation, query/projection/cache) must be satisfied by an exact-head
+    # approval or a clearing exact-head verdict. The path patterns and the
+    # security reviewer are WIDEN-ONLY configurable (see security_patterns /
+    # security_reviewers); a substitution is an explicit merge-path flag.
     fresh_names = sorted({normalize_roster(name) for name, _ts in fresh})
     if len(fresh_names) < 2:
         refuse("approvals_coverage", str(len(fresh_names)),
                ",".join(fresh_names) if fresh_names else "none")
+    author_role = normalize_roster(author_name)
+    # Validate the reviewer configuration up front: an override or substitution
+    # that re-points the requirement at the merge authority or the MR author is
+    # invalid on sight (refuses, no PUT), independent of which paths matched.
+    substitute = normalize_roster(
+        os.environ.get("OELITE_SECURITY_REVIEWER_SUBSTITUTE", "")) or None
+    security_reviewers(author_role, substitute)
     changes = load(sys.argv[4])
-    matched = matching_security_path(changed_paths(changes))
-    if matched is not None:
-        reviewers = security_reviewers()
-        if not (set(fresh_names) & set(reviewers)):
-            refuse("approvals_security_reviewer", matched, ",".join(reviewers))
+    paths = changed_paths(changes)
+    # #190 AC2: a triggered reviewer is satisfied by an exact-head approval OR
+    # a clearing exact-head verdict (reported by the verdict gate via CLEARING
+    # records). Missing clearing evidence degrades to approval-only, the
+    # stricter direction.
+    clearing = set()
+    if len(sys.argv) > 5:
+        try:
+            with open(sys.argv[5]) as handle:
+                clearing = {normalize_roster(line.strip()) for line in handle if line.strip()}
+        except OSError:
+            clearing = set()
+    satisfied = set(fresh_names) | set(clearing)
+    for rule_name, rule_reviewers, matched_path in triggered_rules(paths, author_role, substitute):
+        missing = [name for name in rule_reviewers if name not in satisfied]
+        if not missing:
+            continue
+        if rule_name == "security-path":
+            refuse("approvals_security_reviewer", matched_path, ",".join(rule_reviewers))
+        refuse("approvals_triggered_reviewer", missing[0], rule_name, matched_path)
+    raw_patterns = os.environ.get("OELITE_SECURITY_PATH_PATTERNS", "").strip()
+    if raw_patterns:
+        print("SECURITY_PATTERN_OVERRIDE", raw_patterns.replace("\n", " "))
+    raw_reviewers = os.environ.get("OELITE_SECURITY_REVIEWERS", "").strip()
+    if raw_reviewers:
+        print("SECURITY_REVIEWER_OVERRIDE", raw_reviewers.replace("\n", " "))
+    if substitute is not None:
+        print("SECURITY_SUBSTITUTION", substitute)
     print("PROCEED")
 
 
@@ -5398,6 +5750,28 @@ mr_merge_gate_refuse() {
       echo "[HINT] Check mr-status; if the MR diff remains unreadable the merge cannot proceed." >&2 ;;
     REFUSE\ changes_malformed|REFUSE\ changes_empty)
       echo "[ERROR] MR !$mr_iid changed-path evidence is missing, empty or malformed (${verdict#REFUSE }); reviewer coverage cannot be verified (fail closed). No merge sent." >&2 ;;
+    REFUSE\ changes_overflow)
+      echo "[ERROR] MR !$mr_iid changed-path evidence is truncated (overflow:true); a truncated change list can hide a touched security or triggered path, so the coverage rules cannot be evaluated (fail closed). No merge sent." >&2
+      echo "[HINT] Fetch the full diff evidence (smaller MR or explicit file evidence) before merging." >&2 ;;
+    REFUSE\ security_reviewer_override_refused\ *)
+      local override_name override_reason
+      override_name="${verdict#REFUSE security_reviewer_override_refused }"
+      override_reason="${override_name#* }"
+      override_name="${override_name%% *}"
+      echo "[ERROR] MR !$mr_iid security_reviewer_override_refused: OELITE_SECURITY_REVIEWERS re-points the security requirement at '$override_name' ($override_reason), which is the merge authority or the MR author; the override is refused (fail closed) and the built-in requirement stands. No merge sent." >&2
+      echo "[HINT] Unset OELITE_SECURITY_REVIEWERS (it may only ADD reviewers, never replace maya), or use the explicit --substitute-reviewer <named> <reason> merge-path flag for a named, echoed substitution." >&2 ;;
+    REFUSE\ substitute_reviewer_refused\ *)
+      local substitute_name substitute_reason
+      substitute_name="${verdict#REFUSE substitute_reviewer_refused }"
+      substitute_reason="${substitute_name#* }"
+      substitute_name="${substitute_name%% *}"
+      echo "[ERROR] MR !$mr_iid substitute_reviewer_refused: the substitute reviewer '$substitute_name' cannot be the merge authority ($substitute_reason == merge_authority) or the MR author. No merge sent." >&2
+      echo "[HINT] Name a reviewer other than emma and the MR author, and record the reason; the substitution is echoed into the merge record (§1.9.8)." >&2 ;;
+    REFUSE\ security_reviewer_set_invalid\ *)
+      local invalid_author
+      invalid_author="${verdict#REFUSE security_reviewer_set_invalid }"
+      echo "[ERROR] MR !$mr_iid security_reviewer_set_invalid: the security-reviewer requirement resolves only to identities that cannot consent (the merge authority emma and/or the MR author '$invalid_author'). The configured set is refused (fail closed). No merge sent." >&2
+      echo "[HINT] Add a distinct non-author, non-emma reviewer via OELITE_SECURITY_REVIEWERS, or use --substitute-reviewer <named> <reason>." >&2 ;;
     REFUSE\ approvals_coverage\ *)
       local coverage_detail covered approvers
       coverage_detail="${verdict#REFUSE approvals_coverage }"
@@ -5412,6 +5786,16 @@ mr_merge_gate_refuse() {
       required_reviewers="${security_detail#* }"
       echo "[ERROR] MR !$mr_iid diff touches the security-relevant path '$security_path'; the security reviewer (${required_reviewers:-maya}) must be among the exact-head approvals (#190). No merge sent." >&2
       echo "[HINT] Have the security reviewer approve the current head: oelite-gitlab.sh mr-approve <project-path> $mr_iid ${required_reviewers%%,*}" >&2 ;;
+    REFUSE\ approvals_triggered_reviewer\ *)
+      local triggered_detail triggered_reviewer triggered_rule triggered_path
+      triggered_detail="${verdict#REFUSE approvals_triggered_reviewer }"
+      triggered_reviewer="${triggered_detail%% *}"
+      triggered_rule="${triggered_detail#* }"
+      triggered_rule="${triggered_rule%% *}"
+      triggered_path="${triggered_detail#* $triggered_reviewer }"
+      triggered_path="${triggered_path#* $triggered_rule }"
+      echo "[ERROR] MR !$mr_iid diff touches '$triggered_path' (rule $triggered_rule): the triggered reviewer '$triggered_reviewer' is neither among the exact-head approvals nor the holder of a clearing exact-head verdict (#190 AC2). No merge sent." >&2
+      echo "[HINT] Record an exact-head approval by $triggered_reviewer (oelite-gitlab.sh mr-approve <project-path> $mr_iid $triggered_reviewer) or a bare clearing verdict at $expected_sha." >&2 ;;
     *)
       echo "[ERROR] MR !$mr_iid merge preflight could not be evaluated ($verdict); refusing (fail closed). No merge sent." >&2 ;;
   esac
@@ -5517,13 +5901,27 @@ reject_merge_deletion() {
 #     explicitly scoped to a pipeline-pending qualifier ("... head pipeline
 #     remains failed ... so no approval is cast at this head", apex !648 note
 #     129980) is commentary on CI state, not a second HOLD. A note that LEADS
-#     with a withhold phrase still withholds.
-#   * Self-author refusal (#196). A roster member who authored the MR cannot
-#     be the consenting reviewer for their own MR: their verdict statements are
-#     excluded from the reviewer verdict set (they neither clear nor withhold)
-#     and surfaced as `SELF_VERDICT <note-id> <reviewer> <token>` records. The
-#     reviewer-coverage gate (#190) independently requires distinct non-author
-#     exact-head approvals, so a self-verdict can never satisfy consent.
+#     with a withhold phrase still withholds. Precision (Maya !245 note 130376):
+#     the withheld phrase and the pipeline-pending qualifier must share ONE
+#     sentence — an incidental red-pipeline mention in a different sentence or
+#     clause never scopes the withhold, so a withhold for an unrelated reason
+#     still fails closed.
+#   * Self-author verdicts (#196, AC4-plus-conditions — Emma note 130446).
+#     A roster member who authored the MR cannot be the consenting reviewer for
+#     their own MR: their verdict statements are excluded from the reviewer
+#     verdict set and surfaced as `SELF_VERDICT <note-id> <reviewer> <token>`
+#     records. The reviewer-coverage gate (#190) independently requires distinct
+#     non-author exact-head approvals, so a self-verdict can never satisfy
+#     consent. Condition A: a WITHHOLDING self-verdict (HOLD / BLOCKED /
+#     CHANGES REQUESTED / CONDITIONAL, bare or explicit-label) REFUSES as
+#     `verdict_self_author_withheld` unless a LATER emma-authored override note
+#     clears that specific note at the exact reviewed head with the §1.9.4
+#     AUTHORIZATION grammar. A later clearing self-verdict from the same author
+#     supersedes an earlier withholding one (latest wins, as for any reviewer).
+#     Clearing self-verdicts (PASS / APPROVED / CLEARED / RELEASED) stay
+#     excluded-and-surfaced, non-blocking. Condition C: `--self-verdicts-only`
+#     prints the SELF_VERDICT records for `mr-status`'s DEFICIT line without
+#     evaluating verdicts.
 #   * `Superseded:` / `[superseded]` withdraw only as affirmative, line-anchored
 #     markers (B4 unchanged); `Durable: yes` / `[durable]` makes a verdict
 #     non-withdrawable by a superseded marker (W6, unchanged); a later verdict
@@ -5546,6 +5944,8 @@ reject_merge_deletion() {
 # Output: `PROCEED` (optionally followed by one `SELF_VERDICT <note-id>
 # <reviewer> <token>` line per excluded self-author verdict, #196), or
 # `REFUSE verdict <note-id> <reviewer> <verdict>` /
+# `REFUSE verdict_self_author_withheld <note-id> <reviewer> <token>`
+# (`#196` Condition A) /
 # `REFUSE verdict_ambiguous <note-id>` / `REFUSE verdict_scope_ambiguous
 # <note-id>` / `REFUSE verdict_conditional_undischarged <note-id> <reviewer>` /
 # `REFUSE verdict_unknown_reviewer <note-id> <reviewer>` /
@@ -5729,6 +6129,18 @@ def withheld_prose(statement):
     return LEADING.match(statement) is None and WITHHELD_PHRASE.search(statement) is not None
 
 
+def pipeline_scoped_withhold(text):
+    """#190b precision (Maya !245 note 130376): True only when the withheld
+    phrase and the pipeline-pending qualifier share ONE sentence (split on
+    sentence punctuation). An incidental red-pipeline mention in a separate
+    clause or sentence never scopes a withhold for an unrelated reason — that
+    withhold still fails closed."""
+    for sentence in re.split(r"[.;!?]", text):
+        if WITHHELD_PHRASE.search(sentence) and PIPELINE_PENDING.search(sentence):
+            return True
+    return False
+
+
 def verdicts_in(lines, author_is_mr_author=False):
     """Yield (token, sha, conditions, refusal) per verdict statement found in
     the note's (line, fenced) pairs. Bare `Verdict` labels consume the next
@@ -5812,6 +6224,13 @@ def verdicts_in(lines, author_is_mr_author=False):
             # line scopes the withhold to a pipeline-pending qualifier, it is
             # commentary about CI, not a second verdict.
             if explicit_seen and PIPELINE_PENDING.search(text):
+                # Precision (#190b, Maya !245 note 130376): an incidental
+                # red-pipeline mention in a *different* sentence or clause must
+                # not scope a withhold for an unrelated reason. The withheld
+                # phrase and the pipeline qualifier must share one sentence.
+                if not pipeline_scoped_withhold(text):
+                    yield "HOLD", None, None, None
+                    explicit_seen = True
                 continue
             # #188: the MR author's own status prose ("No approval or merge
             # action taken.") is NOT a consent record — an author cannot
@@ -5951,6 +6370,11 @@ def main():
     if args and args[0] == "--page-count":
         page_count(args[1])
         return
+    # Condition C (#196, Emma 130446): disclosure-only mode for `mr-status`.
+    self_verdicts_only = False
+    if args and args[0] == "--self-verdicts-only":
+        self_verdicts_only = True
+        args = args[1:]
     if len(args) < 2:
         refuse("verdict_notes_malformed")
     expected_sha = args[0].lower()
@@ -6003,6 +6427,10 @@ def main():
     # #196: roster-member MR authors' own verdict statements are excluded from
     # the reviewer verdict set and surfaced as SELF_VERDICT records so that
     # author self-approval can never clear (or block) a gate silently.
+    # Condition A (Emma 130446): a WITHHOLDING self-verdict additionally
+    # REFUSES unless a later emma-authored override note clears it at the
+    # exact reviewed head (§1.9.4 AUTHORIZATION grammar), or a later clearing
+    # self-verdict from the same author supersedes it (latest wins).
     self_verdicts = []
     for created, note_id, lines, reviewer in ordered:
         # #188: only the MR author's own withheld-phrase prose is exempt; every
@@ -6019,9 +6447,10 @@ def main():
             # withhold; they are reported so the attempt is visible, and the
             # reviewer-coverage gate requires independent exact-head approvals.
             tokens_seen = sorted({token for token, _s, _c, _r in records if token})
-            self_verdicts.append((str(note_id) if note_id is not None else "unknown",
-                                  reviewer,
-                                  " ".join(tokens_seen) if tokens_seen else "ambiguous"))
+            withholding = any(token in WITHHOLDING for token, _s, _c, _r in records)
+            conditions = next((c for t, _s, c, _r in records if t == "CONDITIONAL" and c), None)
+            self_verdicts.append((created, note_id, reviewer,
+                                  tuple(tokens_seen), conditions, withholding))
             continue
         scopes = {sha for _t, sha, _c, _r in records}
         if len(scopes) == 1 and None not in scopes and expected_sha not in scopes:
@@ -6043,10 +6472,33 @@ def main():
         text = "\n".join(raw for raw, fenced in lines if not fenced)
         latest[reviewer] = (created, note_id, token, conditions, reason, text)
 
+    def emit_self_verdicts():
+        for _c, self_note, self_reviewer, self_tokens, _cond, _withholding in self_verdicts:
+            print("SELF_VERDICT",
+                  str(self_note) if self_note is not None else "unknown",
+                  self_reviewer or "unknown",
+                  " ".join(self_tokens) if self_tokens else "ambiguous")
+
+    # Condition C (#196, Emma 130446): `mr-status` asks for the disclosure
+    # records only. This mode never evaluates verdicts (an unrelated reviewer
+    # HOLD must not suppress the self-verdict disclosure), and it never refuses
+    # on Condition A (it is a report, not a merge).
+    if self_verdicts_only:
+        emit_self_verdicts()
+        return
+
+    clearing_records = []
     for reviewer, (created, note_id, token, conditions, reason, text) in sorted(latest.items()):
         if reason:
             refuse(reason, note_id or "unknown")
-        if token in CLEARING or (withdrawn(text) and not durable(text)):
+        if token in CLEARING:
+            # #190 AC2: a clearing exact-head verdict satisfies a triggered
+            # reviewer even without a GitLab approval. Report it as a CLEARING
+            # record; the merge path passes the reviewer set to the
+            # approvals/trigger gate.
+            clearing_records.append((reviewer, note_id, token))
+            continue
+        if withdrawn(text) and not durable(text):
             continue
         untrusted = None
         cleared = False
@@ -6068,9 +6520,51 @@ def main():
             refuse("verdict_conditional_undischarged", note_id or "unknown", reviewer)
         refuse("verdict", note_id or "unknown", reviewer, token)
 
+    # Condition A (#196, Emma 130446): a WITHHOLDING self-verdict blocks the
+    # merge unless a LATER emma-authored override note clears that specific
+    # note at the exact reviewed head. Clearing self-verdicts never block.
+    for created, self_note, self_reviewer, self_tokens, self_conditions, withholding in self_verdicts:
+        if not withholding:
+            continue
+        # Latest wins within the author's own self-verdict notes: a later
+        # clearing self-verdict supersedes an earlier withholding one, exactly
+        # as for any reviewer's notes.
+        if any(later_created > created
+               and any(t in CLEARING for t in later_tokens)
+               for later_created, _n, later_reviewer, later_tokens, _lc, _lw in self_verdicts
+               if later_reviewer == self_reviewer):
+            continue
+        cleared = False
+        untrusted = None
+        # A multi-token self-verdict note cannot be matched by the single-token
+        # AUTHORIZATION grammar; fail closed (no override can apply).
+        if len(self_tokens) == 1:
+            for auth_created, auth_id, auth_lines, auth_author in ordered:
+                if auth_created <= created:
+                    continue
+                if not any(authorization_matches(raw, self_reviewer, self_note,
+                                                 self_tokens[0], expected_sha, self_conditions)
+                           for raw, fenced in auth_lines if not fenced):
+                    continue
+                if auth_author == MERGE_AUTHORITY:
+                    cleared = True
+                    break
+                untrusted = (auth_id or "unknown", auth_author or "unknown")
+        if cleared:
+            continue
+        if untrusted is not None:
+            refuse("verdict_authorization_untrusted", *untrusted)
+        refuse("verdict_self_author_withheld",
+               str(self_note) if self_note is not None else "unknown",
+               self_reviewer or "unknown",
+               " ".join(self_tokens) if self_tokens else "ambiguous")
+
     print("PROCEED")
-    for self_note, self_reviewer, self_tokens in self_verdicts:
-        print("SELF_VERDICT", self_note, self_reviewer, self_tokens)
+    for clearing_reviewer, clearing_note, clearing_token in clearing_records:
+        print("CLEARING", clearing_reviewer,
+              str(clearing_note) if clearing_note is not None else "unknown",
+              clearing_token)
+    emit_self_verdicts()
 
 
 try:
@@ -6088,6 +6582,7 @@ cmd_mr_merge() {
   local mr_iid="${2:-}"
   local agent=emma expected_sha=""
   local allow_failed_pipeline=0 pipeline_override_arg=""
+  local substitute_reviewer="" substitute_reason=""
   reject_merge_deletion "$@" || return 1
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
@@ -6130,6 +6625,31 @@ cmd_mr_merge() {
         # with a red pipeline; see the gate below for the enforced scope).
         allow_failed_pipeline=1
         shift ;;
+      --substitute-reviewer)
+        # #190c / Maya !245 note 130376: the ONE sanctioned way to change the
+        # security-reviewer requirement for this merge. Explicit on the command
+        # line (never ambient), a named reviewer and a recorded reason, echoed
+        # into the merge record, and refused for the merge authority (emma) or
+        # the MR author (checked again in the gate against the API-reported
+        # author). Ambient OELITE_SECURITY_REVIEWERS may only ADD reviewers.
+        [[ -z "$substitute_reviewer" ]] || { echo "[ERROR] Supply --substitute-reviewer only once" >&2; return 1; }
+        local sub_named="${2:-}" sub_reason="${3:-}"
+        if [[ -z "$sub_named" || -z "$sub_reason" || "$sub_named" == -* || "$sub_reason" == -* ]]; then
+          echo "[ERROR] --substitute-reviewer requires <named> <reason> (both required, reason recorded in the merge record)" >&2
+          return 1
+        fi
+        if [[ "$sub_reason" == *$'\n'* || "$sub_reason" == *$'\r'* ]]; then
+          echo "[ERROR] --substitute-reviewer reason must be a single line" >&2
+          return 1
+        fi
+        validate_agent "$sub_named" || return 1
+        if [[ "$sub_named" == emma ]]; then
+          echo "[ERROR] --substitute-reviewer refuses: the substitute reviewer cannot be the merge authority (emma). No merge attempted." >&2
+          return 1
+        fi
+        substitute_reviewer="$sub_named"
+        substitute_reason="$sub_reason"
+        shift 3 ;;
       *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
     esac
   done
@@ -6168,6 +6688,21 @@ cmd_mr_merge() {
   # author) leaves the exemption inert (strict classification, fail closed).
   local gate_mr_author
   gate_mr_author=$(printf '%s' "$mr_json" | mr_merge_author_username) || gate_mr_author=""
+  # #190c: the substitution is refused when the named reviewer resolves to the
+  # MR author, and — defensively — when the merge identity is the MR author.
+  # (mr-merge is emma-only, so the latter cannot normally occur.)
+  if [[ -n "$substitute_reviewer" ]]; then
+    local mr_author_role="${gate_mr_author%%@*}"
+    mr_author_role="${${mr_author_role%.phanes}:l}"
+    if [[ -n "$mr_author_role" && "$mr_author_role" == "$agent" ]]; then
+      echo "[ERROR] --substitute-reviewer refuses: the merge identity ($agent) is the MR author; the author cannot relax the security requirement on their own MR. No merge sent." >&2
+      return 1
+    fi
+    if [[ -n "$mr_author_role" && "$mr_author_role" == "$substitute_reviewer" ]]; then
+      echo "[ERROR] --substitute-reviewer refuses: '$substitute_reviewer' is the MR author and cannot be the security reviewer on their own change. No merge sent." >&2
+      return 1
+    fi
+  fi
 
   if [[ $allow_failed_pipeline -eq 1 ]]; then
     pipeline_override_arg="allow_failed_pipeline"
@@ -6196,19 +6731,11 @@ cmd_mr_merge() {
   fi
   printf '%s' "$_API_RESPONSE" > "$gate_changes_file"
 
-  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file")
-  if [[ "$verdict" != PROCEED ]]; then
-    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
-    return 1
-  fi
-  rm -f "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
-
-  # #173 verdict gate (mandatory): latest named verdict per reviewer at the
-  # reviewed SHA. Fail closed on HOLD/BLOCKED/CHANGES REQUESTED/CONDITIONAL
-  # unless an explicit authorization note postdates the verdict and names the
-  # reviewer, the verdict token, and the exact reviewed SHA. The evaluation is
-  # unconditional on this governed merge path (Marcus !211 125836): no flag or
-  # invocation form can skip it.
+  # #190/#196 gate order: the verdict gate runs first so its CLEARING records
+  # can satisfy a triggered reviewer (AC2: exact-head approval OR clearing
+  # exact-head verdict), then the approvals/trigger gate runs with that
+  # evidence. Neither gate writes anything; the merge PUT comes after both.
+  # (#173 verdict gate is mandatory and unconditional on this path.)
   local gate_notes_dir gate_notes_file verdict_verdict page page_file page_count
   gate_notes_dir=$(mktemp -d) || return 1
   # W5: guarantee cleanup even if the embedded classifier exits non-zero.
@@ -6264,6 +6791,9 @@ cmd_mr_merge() {
         echo "[ERROR] MR !$mr_iid carries a verdict statement from an author outside the reviewer roster (note $blocking_id, author $blocking_reviewer); verdict provenance is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
       REFUSE\ verdict_ambiguous\ *)
         echo "[ERROR] MR !$mr_iid note $blocking_id carries a qualified, quoted, mixed or otherwise non-unambiguous verdict statement; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
+      REFUSE\ verdict_self_author_withheld\ *)
+        echo "[ERROR] MR !$mr_iid carries a WITHHOLDING self-verdict (verdict_self_author_withheld): the MR author ($blocking_reviewer) records $blocking_verdict on their own MR (note $blocking_id) at the reviewed SHA $expected_sha; the author's own objection must be PO-overridden before merge. No merge sent." >&2
+        echo "[HINT] A roster-member author's HOLD/BLOCKED/CHANGES REQUESTED/CONDITIONAL on their own MR blocks (#196 Condition A, Emma note 130446). The ONLY remedy is a later emma-authored override note that names the self-verdict note, the reviewer, the verdict token and the exact reviewed SHA: AUTHORIZATION: clears $blocking_reviewer $blocking_verdict note $blocking_id at $expected_sha (or the author posts a later clearing verdict at this head)." >&2 ;;
       REFUSE\ verdict_authorization_untrusted\ *)
         echo "[ERROR] MR !$mr_iid note $blocking_id is an authorization from an unauthorized author ($blocking_reviewer); only the withholding reviewer or emma may lift a verdict. No merge sent." >&2 ;;
       REFUSE\ verdict_notes_truncated)
@@ -6275,19 +6805,57 @@ cmd_mr_merge() {
     esac
     return 1
   fi
-  # #196: a roster-member author's own verdict statements are excluded from the
-  # consent set by the classifier; surface them explicitly so a self-clear
-  # attempt is never silent. The reviewer-coverage gate above independently
-  # requires distinct non-author approvals, so this verdict cannot satisfy
-  # consent.
+  # #196 (Emma 130446, Conditions A/B): a roster-member author's own verdict
+  # statements are excluded from the consent set by the classifier; surface them
+  # explicitly so a self-clear attempt is never silent. Withholding self-verdicts
+  # refuse inside the classifier (Condition A) and never reach this merge path —
+  # what reaches here is the CLEARING shape, which stays non-blocking. The
+  # reviewer-coverage gate above independently requires distinct non-author
+  # approvals, so this verdict cannot satisfy consent. Condition B: the marker
+  # is echoed in this output block AND recorded in a GitLab note after the merge
+  # is confirmed (see below).
+  local -a self_verdict_lines=()
   if printf '%s\n' "$verdict_verdict" | grep -q '^SELF_VERDICT '; then
     local self_line
     while IFS= read -r self_line; do
       [[ "$self_line" == SELF_VERDICT\ * ]] || continue
+      self_verdict_lines+=("$self_line")
       set -- ${=self_line}
       echo "[WARN] MR !$mr_iid carries a self-author verdict (verdict_self_author): note ${2:-unknown} by ${3:-unknown} states ${4:-ambiguous} on the author's own MR; it is NOT counted as reviewer consent (#196)." >&2
     done <<< "$verdict_verdict"
   fi
+  # #190c/AC2 approvals + triggered-reviewer gate, run AFTER the verdict gate so
+  # a clearing exact-head verdict (CLEARING record) can satisfy a triggered
+  # reviewer. The substitution is only ever the explicit merge-path flag; the
+  # ambient review-surface overrides are widen-only inside the gate.
+  gate_clearing_file=$(mktemp) || return 1
+  printf '%s\n' "$verdict_verdict" | awk '$1 == "CLEARING" { print $2 }' > "$gate_clearing_file"
+  export OELITE_SECURITY_REVIEWER_SUBSTITUTE="${substitute_reviewer:-}"
+  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file" "$gate_clearing_file")
+  unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
+  # #190c: the gate may emit audit records alongside the decision; the merge is
+  # authorized ONLY by an exact PROCEED line (never by a prefix on other text).
+  if ! printf '%s\n' "$verdict" | grep -qx 'PROCEED'; then
+    rm -f "$gate_clearing_file"
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "$verdict" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
+    return 1
+  fi
+  # Condition B / override audit: every override and substitution is printed as
+  # a MERGE-RECORD line so it can be quoted into the durable merge-evidence note.
+  local record_line
+  while IFS= read -r record_line; do
+    case "$record_line" in
+      SECURITY_SUBSTITUTION\ *) set -- ${=record_line}
+        echo "[MERGE-RECORD] security_reviewer_substitution: required=maya -> required=$2 (reason: ${substitute_reason:-none}; merge identity: $agent; flag: --substitute-reviewer)" ;;
+      SECURITY_PATTERN_OVERRIDE\ *) set -- ${=record_line}
+        shift
+        echo "[MERGE-RECORD] security_pattern_override_added (widen-only): $*" ;;
+      SECURITY_REVIEWER_OVERRIDE\ *) set -- ${=record_line}
+        shift
+        echo "[MERGE-RECORD] security_reviewer_override_added (widen-only; maya retained): $*" ;;
+    esac
+  done <<< "$verdict"
+  rm -f "$gate_clearing_file" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
   # Only the SHA on the PUT can guard against a push after the read above.
   # The validated hex SHA needs no JSON escaping.
   data=$(printf '{"sha": "%s", "should_remove_source_branch": false, "squash": false, "auto_merge": false}' "$expected_sha")
@@ -6321,6 +6889,42 @@ cmd_mr_merge() {
   echo "  State:      $state"
   echo "  Source SHA: $observed_sha"
   echo "  Source branch and local worktrees preserved."
+  if (( ${#self_verdict_lines[@]} > 0 )); then
+    # Condition B (#196, Emma 130446): the SELF_VERDICT marker is part of this
+    # merge output block, not stderr alone.
+    local sv_line self_marker_text self_notes_payload sv_note_id
+    self_marker_text=""
+    for sv_line in "${self_verdict_lines[@]}"; do
+      echo "  $sv_line"
+      self_marker_text+="$sv_line"$'\n'
+    done
+    self_marker_text="${self_marker_text%$'\n'}"
+    # Appended to the MR as a note so the marker is an auditable GitLab record
+    # (a stderr WARN is not durable evidence). The body is value-free: note ids,
+    # reviewer names and verdict tokens only.
+    self_notes_payload=$(python3 -c '
+import json, sys
+sha, markers, agent = sys.argv[1], sys.argv[2], sys.argv[3]
+body = (
+    "## Merge record — self-verdict disclosure (#196 Conditions A/B; Emma note 130446)\n\n"
+    "Merged at head `" + sha + "` by " + agent + ". The author self-verdict(s) below are excluded "
+    "from reviewer consent (#196); the reviewer-coverage gate (two or more distinct non-author "
+    "exact-head approvals, plus the security reviewer where a security-relevant path is touched) "
+    "was verified at this head before the merge PUT.\n\n"
+    "```\n" + markers + "\n```\n\n"
+    "Recorded automatically by `oelite-gitlab.sh mr-merge` — Condition B requires the SELF_VERDICT "
+    "marker in the merge record, not stderr alone."
+)
+print(json.dumps({"body": body}))
+' "$expected_sha" "$self_marker_text" "$agent" 2>/dev/null) || self_notes_payload=""
+    if [[ -n "$self_notes_payload" ]] && api_post "$endpoint/notes" "$pat" "$self_notes_payload" &&
+       [[ "$_API_STATUS" == "200" || "$_API_STATUS" == "201" ]]; then
+      sv_note_id=$(printf '%s' "$_API_RESPONSE" | json_scalar id '')
+      echo "  SELF_VERDICT:   recorded in merge note ${sv_note_id:-unknown} (#196 Condition B)"
+    else
+      echo "[WARN] MR !$mr_iid SELF_VERDICT merge note could not be recorded (HTTP ${_API_STATUS:-unknown}); the merge stands. Record the SELF_VERDICT line(s) above in the MR manually (#196 Condition B)." >&2
+    fi
+  fi
   return 0
 }
 
