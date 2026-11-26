@@ -5226,6 +5226,29 @@ def normalize_roster(username):
 DEFAULT_SECURITY_PATTERNS = (
     "*secret*", "*auth*", "*credential*", "*scanner*",
     "infrastructure/oelite-stack/scripts/*",
+    # #190c (Maya !245 note 130553 item 3): the gate's own surface. Every path
+    # below is verified to exist in this repository — before this change a diff
+    # touching only these paths merged on two arbitrary approvals with no
+    # security reviewer (Maya reproduced it with scripts/oelite-gitlab.sh at
+    # 30bf0c2, i.e. against this MR's own file).
+    "scripts/oelite-gitlab.sh",
+    "scripts/mr_readiness.py",
+    "scripts/tests/*",
+    "scripts/hooks/*",
+    "scripts/opencode-plugin-oelite/*",
+    ".gitlab-ci.yml",
+    "1_dotNet_coding_standards/SECURITY-PATTERNS.md",
+    # Kortex — the auth gateway and edge (WAF / rate limiting / bot
+    # mitigation). `*kortex*` is deliberate: GitLab diff paths are REPO-RELATIVE,
+    # so a workspace-style `helios/kortex/*` pattern could never match a real
+    # diff and would be dead weight. `*kortex*` matches the Kortex project's own
+    # paths (verified at /helios/kortex: src/OElite.Servers.Kortex/Middleware/
+    # BotDetectionMiddleware.cs, src/OElite.Common.Kortex/Proxy/
+    # ProxySecurityConfig.cs, src/OElite.Servers.Kortex/Middleware/
+    # TrafficRulesMiddleware.cs — none of which match *auth*/*secret*/
+    # *credential*/*scanner*) and any workspace-style path that does carry the
+    # `helios/kortex/` prefix.
+    "*kortex*",
 )
 
 # Roles that may act as a merge consenting reviewer. Mirrors the verdict gate's
@@ -5248,10 +5271,19 @@ def security_patterns():
 
 
 def security_reviewers(author, substitute="", reason=""):
-    """Effective security-reviewer set. Fail-closed in every direction.
+    """Effective security-reviewer requirement. Fail-closed in every direction.
 
     * Ambient `OELITE_SECURITY_REVIEWERS` may only ADD to the built-in reviewer
       (maya). It can never replace or narrow the set.
+    * SEMANTICS (explicit for review, Maya 130553 item 1): the effective set is
+      `{maya} + additions` and **EVERY member must appear among the exact-head
+      approvals** — an added reviewer is an additional requirement, never a
+      substitute for maya. A stray export can therefore only make a merge
+      HARDER, which is the widen-only direction; the only way to re-point the
+      requirement is the recorded `--substitute-reviewer <named> <reason>`
+      merge-path flag. (An earlier draft used intersection semantics, where any
+      member of the set satisfied the rule; that re-pointed the control through
+      the environment, which the widen-only doctrine forbids.)
     * An ambient entry that resolves to the merge authority or to the MR author
       refuses outright (`security_reviewer_override_refused`): that is a silent
       re-point of the control at the identity that runs the merge (Maya's
@@ -5423,8 +5455,13 @@ def main():
     matched = matching_security_path(changed_paths(changes))
     if matched is not None:
         reviewers = security_reviewers(author_name, substitute, reason)
-        if not (set(fresh_names) & set(reviewers)):
-            refuse("approvals_security_reviewer", matched, ",".join(reviewers))
+        # Widening semantics: EVERY member of the effective set must hold an
+        # exact-head approval. Additions are additional requirements, so no
+        # environment value can weaken the rule.
+        missing = [name for name in reviewers if name not in fresh_names]
+        if missing:
+            refuse("approvals_security_reviewer", matched,
+                   ",".join(reviewers), ",".join(missing))
     print("PROCEED")
 
 
@@ -5491,12 +5528,15 @@ mr_merge_gate_refuse() {
       echo "[ERROR] MR !$mr_iid has only $covered distinct exact-head non-author approval(s) (${approvers:-none}); the merge gate requires >= 2 distinct non-author approvals bound to the reviewed SHA $expected_sha (#190). approvals_required=0 is not sufficient. No merge sent." >&2
       echo "[HINT] Record a second independent exact-head approval: oelite-gitlab.sh mr-approve <project-path> $mr_iid <agent>" >&2 ;;
     REFUSE\ approvals_security_reviewer\ *)
-      local security_detail security_path required_reviewers
+      local security_detail security_path required_reviewers missing_reviewers
       security_detail="${verdict#REFUSE approvals_security_reviewer }"
       security_path="${security_detail%% *}"
       required_reviewers="${security_detail#* }"
-      echo "[ERROR] MR !$mr_iid diff touches the security-relevant path '$security_path'; the security reviewer (${required_reviewers:-maya}) must be among the exact-head approvals (#190). No merge sent." >&2
-      echo "[HINT] Have the security reviewer approve the current head: oelite-gitlab.sh mr-approve <project-path> $mr_iid ${required_reviewers%%,*}" >&2 ;;
+      missing_reviewers="${required_reviewers#* }"
+      required_reviewers="${required_reviewers%% *}"
+      [[ "$missing_reviewers" != "$required_reviewers" ]] || missing_reviewers="$required_reviewers"
+      echo "[ERROR] MR !$mr_iid diff touches the security-relevant path '$security_path'; the security reviewer(s) ${required_reviewers:-maya} must be among the exact-head approvals (#190); missing: ${missing_reviewers:-unknown}. No merge sent." >&2
+      echo "[HINT] Have the missing security reviewer approve the current head: oelite-gitlab.sh mr-approve <project-path> $mr_iid ${missing_reviewers%%,*}" >&2 ;;
     REFUSE\ security_reviewer_override_refused\ *)
       local override_detail override_name override_reason override_why
       override_detail="${verdict#REFUSE security_reviewer_override_refused }"
@@ -8197,13 +8237,19 @@ COMMANDS:
     approved flag are never treated as approval (#165). Reviewer coverage
     (#190) is then enforced: at least TWO DISTINCT non-author approvals bound
     to the exact reviewed head are required, and when the MR diff touches a
-    security-relevant path (default globs *secret*, *auth*, *credential*,
-    *scanner*, infrastructure/oelite-stack/scripts/*; OELITE_SECURITY_PATH_PATTERNS
-    may only ADD patterns) the security reviewer (maya, always in the set;
-    OELITE_SECURITY_REVIEWERS may only ADD reviewers) must be among the
-    exact-head approvals. An ambient entry resolving to emma or the MR author
-    refuses (security_reviewer_override_refused): the surface can never be
-    narrowed or re-pointed from the environment. A substitution is only the
+    security-relevant path (built-in globs: credentials/auth/scanner, the
+    shared-stack scripts, the gate's own files scripts/oelite-gitlab.sh,
+    scripts/mr_readiness.py, scripts/tests/*, scripts/hooks/*,
+    scripts/opencode-plugin-oelite/*, .gitlab-ci.yml,
+    1_dotNet_coding_standards/SECURITY-PATTERNS.md and *kortex*;
+    OELITE_SECURITY_PATH_PATTERNS may only ADD patterns) the security
+    reviewer(s) must be among the exact-head approvals. The effective set is
+    maya plus any OELITE_SECURITY_REVIEWERS additions, and EVERY member of it
+    must approve (an addition is an extra requirement, never a replacement),
+    so the env can only make a merge harder. An ambient entry resolving to
+    emma or the MR author refuses (security_reviewer_override_refused): the
+    surface can never be narrowed or re-pointed from the environment. A
+    substitution is only the
     recorded --substitute-reviewer <named-reviewer> <reason> flag (both args
     required, once per merge, roster member, not emma, not the MR author); it
     is echoed as [MERGE-RECORD] SECURITY_SUBSTITUTION and carried into the

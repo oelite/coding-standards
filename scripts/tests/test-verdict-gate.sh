@@ -18,6 +18,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
+# Captured before the wrapper is sourced: the wrapper reassigns SCRIPT_DIR to its
+# own directory, so REPO_ROOT must be derived here.
+REPO_ROOT="${SCRIPT_DIR}/../.."
 WRAPPER="$SCRIPT_DIR/../oelite-gitlab.sh"
 FIXTURES="$SCRIPT_DIR/fixtures"
 
@@ -1430,20 +1433,20 @@ else
   fail "M1 got rc=$RC out=$OUT"
 fi
 
-# M2: the override only ADDS. A Kortex path matches no default; with the extra
-# pattern exported the requirement must now apply.
-kortex_change='{"changes":[{"old_path":"helios/kortex/middleware/RateLimit.cs","new_path":"helios/kortex/middleware/RateLimit.cs"}]}'
-changes_fixture="$kortex_change"
+# M2: the override only ADDS. A path matching no default is unaffected until the
+# extra pattern is exported; then the requirement applies.
+neutral_change='{"changes":[{"old_path":"src/Reporting/MonthlyReport.cs","new_path":"src/Reporting/MonthlyReport.cs"}]}'
+changes_fixture="$neutral_change"
 approvals_fixture="$grace_felix"
 merge_run emma --sha "$REVIEWED_SHA"
 m2_baseline_rc=$RC
-export OELITE_SECURITY_PATH_PATTERNS='*kortex*'
-changes_fixture="$kortex_change"
+export OELITE_SECURITY_PATH_PATTERNS='*reporting*'
+changes_fixture="$neutral_change"
 approvals_fixture="$grace_felix"
 merge_run emma --sha "$REVIEWED_SHA"
 unset OELITE_SECURITY_PATH_PATTERNS
 if [[ $m2_baseline_rc -eq 0 && $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* ]]; then
-  pass "M2 OELITE_SECURITY_PATH_PATTERNS only adds patterns (Kortex path now covered)"
+  pass "M2 OELITE_SECURITY_PATH_PATTERNS only adds patterns (new path now covered)"
 else
   fail "M2 got baseline_rc=$m2_baseline_rc rc=$RC out=$OUT"
 fi
@@ -1461,23 +1464,24 @@ else
   fail "M3 got rc=$RC out=$OUT"
 fi
 
-# M4: ambient reviewers are ADDITIVE, never a replacement. Adding olivia leaves
-# maya in the effective set (the refusal names "maya,olivia"), and olivia's own
-# approval then satisfies the requirement.
+# M4: ambient reviewers are ADDITIVE in the widen-only direction: adding olivia
+# leaves maya REQUIRED and adds olivia as an additional requirement. The refusal
+# names "maya,olivia" and the missing reviewer; both approvals then proceed.
 grace_felix_olivia='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+grace_felix_olivia_maya='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "maya.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 export OELITE_SECURITY_REVIEWERS='olivia'
 changes_fixture="$credential_change"
-approvals_fixture="$grace_felix"
+approvals_fixture="$grace_felix_olivia"
 merge_run emma --sha "$REVIEWED_SHA"
 m4a_rc=$RC
 m4a_out="$OUT"
 changes_fixture="$credential_change"
-approvals_fixture="$grace_felix_olivia"
+approvals_fixture="$grace_felix_olivia_maya"
 merge_run emma --sha "$REVIEWED_SHA"
 unset OELITE_SECURITY_REVIEWERS
-if [[ $m4a_rc -ne 0 && "$m4a_out" == *'maya,olivia'* && "$m4a_out" != *'maya,' ]] &&
+if [[ $m4a_rc -ne 0 && "$m4a_out" == *'maya,olivia must be among'* && "$m4a_out" == *'missing: maya'* ]] &&
    [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]]; then
-  pass "M4 OELITE_SECURITY_REVIEWERS adds reviewers without replacing maya"
+  pass "M4 OELITE_SECURITY_REVIEWERS adds a requirement without replacing maya"
 else
   fail "M4 got m4a_rc=$m4a_rc m4a_out=$m4a_out rc=$RC out=$OUT"
 fi
@@ -1546,6 +1550,93 @@ else
   fail "S6 got rc=$RC out=$OUT"
 fi
 mr_author_fixture=""
+changes_fixture=""
+approvals_fixture=""
+
+# ────────────────────────────────────────────────────────────────────
+# Part B8 — #190c widened defaults (Maya 130553 item 3)
+# Each new default must match a REAL path in this repository, and a diff
+# touching only that path must require the security reviewer.
+# ────────────────────────────────────────────────────────────────────
+print "\nPart B8 — widened default security surface (Maya 130553 item 3)"
+
+p_changes() {
+  python3 -c 'import json,sys; print(json.dumps({"changes":[{"old_path":sys.argv[1],"new_path":sys.argv[1]}]}))' "$1"
+}
+
+# P1: every widened default has a real file in this repository behind it.
+p_repo_paths=(
+  "scripts/oelite-gitlab.sh"
+  "scripts/mr_readiness.py"
+  "scripts/tests/test-verdict-gate.sh"
+  "scripts/hooks/oelite-guard.sh"
+  "scripts/opencode-plugin-oelite/index.ts"
+  ".gitlab-ci.yml"
+  "1_dotNet_coding_standards/SECURITY-PATTERNS.md"
+)
+for p_path in "${p_repo_paths[@]}"; do
+  if [[ ! -e "$REPO_ROOT/$p_path" ]]; then
+    fail "P1 default pattern has no real repo path: $p_path"
+    continue
+  fi
+  changes_fixture=$(p_changes "$p_path")
+  approvals_fixture="$grace_felix"
+  merge_run emma --sha "$REVIEWED_SHA"
+  if [[ $RC -ne 0 && "$OUT" == *"diff touches the security-relevant path '$p_path'"* ]]; then
+    pass "P1 default covers real path $p_path"
+  else
+    fail "P1 $p_path -> rc=$RC out=$OUT"
+  fi
+done
+
+# P2: the Kortex gateway surface. Kortex is a SEPARATE GitLab project, so its
+# diff paths are repo-relative and cannot be verified against this checkout; the
+# three files below were read from /helios/kortex when this change was made and
+# match none of the pre-existing defaults (*auth*/*secret*/*credential*/*scanner*)
+# — that gap is Maya's finding. `*kortex*` covers them.
+p_kortex_paths=(
+  "src/OElite.Servers.Kortex/Middleware/BotDetectionMiddleware.cs"
+  "src/OElite.Common.Kortex/Proxy/ProxySecurityConfig.cs"
+  "src/OElite.Servers.Kortex/Middleware/TrafficRulesMiddleware.cs"
+)
+for p_path in "${p_kortex_paths[@]}"; do
+  changes_fixture=$(p_changes "$p_path")
+  approvals_fixture="$grace_felix"
+  merge_run emma --sha "$REVIEWED_SHA"
+  if [[ $RC -ne 0 && "$OUT" == *"diff touches the security-relevant path '$p_path'"* ]]; then
+    pass "P2 default covers Kortex path $p_path"
+  else
+    fail "P2 $p_path -> rc=$RC out=$OUT"
+  fi
+done
+
+# P3: the widened defaults are still WIDEN-ONLY — a matches-nothing export
+# cannot remove any of the new entries either.
+export OELITE_SECURITY_PATH_PATTERNS='zzz-matches-nothing'
+changes_fixture=$(p_changes "scripts/oelite-gitlab.sh")
+approvals_fixture="$grace_felix"
+merge_run emma --sha "$REVIEWED_SHA"
+unset OELITE_SECURITY_PATH_PATTERNS
+if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* ]]; then
+  pass "P3 widen-only still holds with the larger default set"
+else
+  fail "P3 got rc=$RC out=$OUT"
+fi
+
+# P4: a credential-path diff with maya among the approvers still proceeds
+# (the widened set does not over-block the classic case).
+p_grace_felix_maya='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "maya.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+changes_fixture="$credential_change"
+approvals_fixture="$p_grace_felix_maya"
+mr_author_fixture=grace.phanes
+merge_run emma --sha "$REVIEWED_SHA"
+mr_author_fixture=""
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]]; then
+  pass "P4 credential path with maya approving still proceeds"
+else
+  fail "P4 got rc=$RC out=$OUT"
+fi
+
 changes_fixture=""
 approvals_fixture=""
 
