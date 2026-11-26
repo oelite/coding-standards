@@ -6458,10 +6458,27 @@ def main():
                 continue
             tokens_seen = sorted({token for token, _s, _c, _r in records if token})
             withholding = any(token in WITHHOLDING for token, _s, _c, _r in records)
-            conditions = next((c for t, _s, c, _r in records if t == "CONDITIONAL" and c), None)
+            reasons_seen = {reason for _t, _s, _c, reason in records}
+            cond_lists = [c for t, _s, c, _r in records if t == "CONDITIONAL" and c]
+            # #245 round 3 (Marcus 131264 must-fix 2): the self-verdict path must
+            # fail closed on the SAME ambiguity shapes as the non-author path.
+            # Reducing several CONDITIONAL records to the FIRST condition list
+            # let an emma override that discharges only list A silently drop
+            # list B, while the non-author path refuses that shape as
+            # verdict_ambiguous. Multi-token, multi-scope and multi-condition-
+            # list self-verdicts are therefore ambiguous: no override can clear
+            # them (single-token / single-condition-list grammar only).
+            self_reason = None
+            if len(tokens_seen) > 1 or "verdict_ambiguous" in reasons_seen:
+                self_reason = "verdict_ambiguous"
+            elif len(scopes) > 1 or "verdict_scope_ambiguous" in reasons_seen:
+                self_reason = "verdict_scope_ambiguous"
+            elif cond_lists and any(other != cond_lists[0] for other in cond_lists):
+                self_reason = "verdict_ambiguous"
+            conditions = cond_lists[0] if cond_lists else None
             self_verdicts.append((created, note_id, reviewer,
                                   tuple(tokens_seen), frozenset(scopes),
-                                  conditions, withholding))
+                                  conditions, withholding, self_reason))
             continue
         scopes = {sha for _t, sha, _c, _r in records}
         if len(scopes) == 1 and None not in scopes and expected_sha not in scopes:
@@ -6484,7 +6501,7 @@ def main():
         latest[reviewer] = (created, note_id, token, conditions, reason, text)
 
     def emit_self_verdicts():
-        for _c, self_note, self_reviewer, self_tokens, _scopes, _cond, _withholding in self_verdicts:
+        for _c, self_note, self_reviewer, self_tokens, _scopes, _cond, _withholding, _reason in self_verdicts:
             print("SELF_VERDICT",
                   str(self_note) if self_note is not None else "unknown",
                   self_reviewer or "unknown",
@@ -6534,7 +6551,7 @@ def main():
     # Condition A (#196, Emma 130446): a WITHHOLDING self-verdict blocks the
     # merge unless a LATER emma-authored override note clears that specific
     # note at the exact reviewed head. Clearing self-verdicts never block.
-    for created, self_note, self_reviewer, self_tokens, self_scopes, self_conditions, withholding in self_verdicts:
+    for created, self_note, self_reviewer, self_tokens, self_scopes, self_conditions, withholding, self_reason in self_verdicts:
         if not withholding:
             continue
         # Defensive re-check: an off-head self-verdict does not bind the
@@ -6548,9 +6565,17 @@ def main():
         if any(later_created > created
                and any(t in CLEARING for t in later_tokens)
                and (None in later_scopes or expected_sha in later_scopes)
-               for later_created, _n, later_reviewer, later_tokens, later_scopes, _lc, _lw in self_verdicts
+               for later_created, _n, later_reviewer, later_tokens, later_scopes, _lc, _lw, _lr in self_verdicts
                if later_reviewer == self_reviewer):
             continue
+        # #245 round 3 (Marcus 131264 must-fix 2): an ambiguous self-verdict note
+        # (multi-token, multi-scope, or several CONDITIONAL records with
+        # different condition lists) cannot be matched by the single-token /
+        # single-condition-list AUTHORIZATION grammar. Fail closed exactly as
+        # the non-author path does, so an override that discharges only one of
+        # two condition lists can NEVER clear the note.
+        if self_reason:
+            refuse(self_reason, str(self_note) if self_note is not None else "unknown")
         cleared = False
         untrusted = None
         # A multi-token self-verdict note cannot be matched by the single-token
