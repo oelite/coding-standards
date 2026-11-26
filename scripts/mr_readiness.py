@@ -105,14 +105,37 @@ def eligibility(mr):
     return not reasons, reasons, merge_raw, pipeline_raw
 
 
-def status_report(mr, approvals):
+def self_verdict_axis(evidence):
+    """#196 Condition C (Emma 130446): pre-merge visibility of author
+    self-verdicts. `evidence` is the classifier's SELF_VERDICT lines (one per
+    author self-verdict note) or a sentinel when the notes read could not be
+    performed. Missing evidence never renders as 'no self-verdict'."""
+    if evidence is None:
+        return None
+    lines = [line.strip() for line in evidence.splitlines() if line.strip()]
+    if not lines:
+        return []
+    if lines[0] in {"EVIDENCE_UNAVAILABLE", "EVIDENCE_TRUNCATED"}:
+        return lines[0]
+    records = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4 or parts[0] != "SELF_VERDICT":
+            return "EVIDENCE_UNAVAILABLE"
+        records.append((parts[1], parts[2], " ".join(parts[3:])))
+    return records
+
+
+def status_report(mr, approvals, self_verdict_evidence=None):
     merge, merge_raw = merge_axis(mr)
     pipeline, pipeline_raw = pipeline_axis(mr)
     approval, approved_by, approvals_required = approval_axis(approvals, mr)
+    deficits = self_verdict_axis(self_verdict_evidence)
     iid = mr.get("iid", "")
     state = mr.get("state", "unknown")
     print("=== MR Status ===")
-    print("  Endpoint:        GET /merge_requests/:iid + GET /merge_requests/:iid/approvals")
+    print("  Endpoint:        GET /merge_requests/:iid + GET /merge_requests/:iid/approvals"
+          + (" + GET /merge_requests/:iid/notes (self-verdict disclosure)" if self_verdict_evidence is not None else ""))
     print(f"  IID:             !{iid}")
     print(f"  Title:           {mr.get('title', '')}")
     print(f"  State:           {state}")
@@ -122,6 +145,13 @@ def status_report(mr, approvals):
     print(f"  Source Branch:   {mr.get('source_branch', '')}")
     print(f"  Target Branch:   {mr.get('target_branch', '')}")
     print(f"  URL:             {mr.get('web_url', '')}")
+    if isinstance(deficits, list):
+        for note_id, reviewer, token in deficits:
+            print(f"  DEFICIT: self-verdict by author {reviewer} ({token}, note {note_id})")
+    elif deficits == "EVIDENCE_UNAVAILABLE":
+        print("  DEFICIT: self-verdict evidence unavailable — cannot prove absence (fail closed)")
+    elif deficits == "EVIDENCE_TRUNCATED":
+        print("  DEFICIT: self-verdict evidence truncated at the 1000-note cap — cannot prove absence (fail closed)")
     print()
     if state == "merged":
         print(f"[OK] MR !{iid} is MERGED")
@@ -167,7 +197,11 @@ def main():
         if len(sys.argv) > 3:
             with open(sys.argv[3]) as handle:
                 approvals = json.load(handle)
-        status_report(mr, approvals)
+        self_verdict_evidence = None
+        if len(sys.argv) > 4:
+            with open(sys.argv[4]) as handle:
+                self_verdict_evidence = handle.read()
+        status_report(mr, approvals, self_verdict_evidence)
     elif command == "eligible":
         eligible_report(load_mrs(sys.argv[2]))
     elif command == "ids":

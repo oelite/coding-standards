@@ -79,6 +79,7 @@ curl() {
     GET)
       case "$ep" in
         */approvals) resp="$GET_APPROVALS_BODY" code="$GET_APPROVALS_STATUS" ;;
+        */changes)   resp='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}' code=200 ;;  # #190c non-security diff
         */user)      resp="$GET_USER_BODY" code="$GET_USER_STATUS" trc="$GET_USER_RC" ;;
         */notes*)    resp='[]' code=200 ;;  # #173 mandatory verdict gate: clear slate fixture
         *)           resp="$GET_MR_BODY" code="$GET_MR_STATUS" ;;
@@ -117,7 +118,7 @@ NO_PIPELINE_MR_JSON=$(printf '{"iid":99,"state":"opened","sha":"%s","author":{"u
 # is status-axis-only, so this must still refuse on the pipeline_sha axis.
 OTHER_SHA=$(printf 'b%.0s' {1..40})
 FAILED_OTHER_SHA_MR_JSON=$(printf '{"iid":99,"state":"opened","sha":"%s","author":{"username":"daniel.phanes"},"head_pipeline":{"id":7,"sha":"%s","status":"failed","created_at":"%s"},"diff_refs":{"head_sha":"%s"}}' "$SHA" "$OTHER_SHA" "$PIPELINE_CREATED" "$SHA")
-APPROVALS_JSON=$(printf '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"%s"}]}' "$APPROVED_AT")
+APPROVALS_JSON=$(printf '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"%s"},{"user":{"username":"felix.phanes"},"approved_at":"%s"}]}' "$APPROVED_AT" "$APPROVED_AT")
 APPROVALS_EMPTY='{"approvals_required":0,"approved_by":[]}'
 MERGED_JSON=$(printf '{"state":"merged","sha":"%s","diff_refs":{"head_sha":"%s"}}' "$SHA" "$SHA")
 

@@ -1465,10 +1465,12 @@ approvals_fixture_json() {
     no-approvals) print '{"approvals_required":0,"approved_by":[]}' ;;
     author-only|pipeline-failed-author-only) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"sophia.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
     stale-approval) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$STALE_TS\"}]}" ;;
-    approvals-mixed) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$STALE_TS\"},{\"user\":{\"username\":\"maya.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
+    # #190c reviewer coverage: a passing merge needs TWO DISTINCT fresh
+    # non-author approvals; grace and felix both approve after the pipeline.
+    approvals-mixed) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$STALE_TS\"},{\"user\":{\"username\":\"maya.phanes\"},\"approved_at\":\"$APPROVE_TS\"},{\"user\":{\"username\":\"felix.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
     approvals-no-ts) print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"}}]}' ;;
     approvals-malformed) print '{"approvals_required":0,"approved_by":{"user":{"username":"grace.phanes"}}}' ;;
-    *) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
+    *) print "{\"approvals_required\":0,\"approved_by\":[{\"user\":{\"username\":\"grace.phanes\"},\"approved_at\":\"$APPROVE_TS\"},{\"user\":{\"username\":\"felix.phanes\"},\"approved_at\":\"$APPROVE_TS\"}]}" ;;
   esac
 }
 api_get() {
@@ -1505,6 +1507,9 @@ api_get() {
       else
         _API_RESPONSE="$(approvals_fixture_json)"
       fi ;;
+    */changes)
+      # #190c reviewer-coverage evidence: non-security diff path by default.
+      _API_RESPONSE='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}' ;;
     *) _API_RESPONSE="$(mr_fixture_json)" ;;
   esac
   case "$scenario" in
@@ -1590,9 +1595,10 @@ merge_case() {
   case "$expected_calls" in
     none) want_calls='' ;;
     read) want_calls="GET:$endpoint" ;;
-    approvals) want_calls="GET:$endpoint GET:$endpoint/approvals" ;;
-    merge) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge" ;;
-    conflict) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge GET:$endpoint" ;;
+    approvals) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/changes GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at" ;;
+    approvals-http) want_calls="GET:$endpoint GET:$endpoint/approvals" ;;
+    merge) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/changes GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge" ;;
+    conflict) want_calls="GET:$endpoint GET:$endpoint/approvals GET:$endpoint/changes GET:$endpoint/notes?per_page=100&page=1&sort=asc&order_by=created_at PUT:$endpoint/merge GET:$endpoint" ;;
   esac
 
   if [[ "$RC" == "$expected_rc" && "$OUT" == *"$expected_diag"* && "${(j: :)calls}" == "$want_calls" ]] &&
@@ -1659,7 +1665,7 @@ merge_case pipeline-stale 1 'stale or other-SHA evidence cannot authorize a merg
 merge_case pipeline-failed 1 "head pipeline is 'failed' (not success)" read emma --sha "$REVIEWED_SHA"
 merge_case pipeline-pending 1 "head pipeline is 'running' (not success)" read emma --sha "$REVIEWED_SHA"
 # Approval axis, fail closed on unavailable evidence.
-merge_case approvals-http 1 'approval evidence unavailable' approvals emma --sha "$REVIEWED_SHA"
+merge_case approvals-http 1 'approval evidence unavailable' approvals-http emma --sha "$REVIEWED_SHA"
 merge_case approvals-malformed 1 'unreadable or malformed' approvals emma --sha "$REVIEWED_SHA"
 # AC-1: zero recorded approvals refuse with the exact command to record one;
 # approvals_required=0 is never approval evidence.
