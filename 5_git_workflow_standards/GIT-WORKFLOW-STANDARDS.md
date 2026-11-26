@@ -351,7 +351,7 @@ These limitations do not weaken the fail-closed direction: unknown evidence refu
   1. `POST /projects/:id` (the verb in the shipped command) is not an edit route on this instance — it returned **HTTP 404** on all five repos, with the read-back confirming unchanged `0/false`. The verb was corrected to `PUT` (project edit) in the wrapper and pinned by the offline suite.
   2. With `PUT /projects/:id`, the write gate accepted the response but the independent read-back still observed `0/false` on all five repos — i.e. the deprecated `approvals_before_merge` / `reset_approvals_on_push` project-edit fields are silently ignored on this GitLab version. The write **still refuses to claim success**.
   3. The effective surfaces are the EE `PUT /projects/:id/merge_request_approval_setting` (boolean settings incl. `reset_approvals_on_push`) and `POST /projects/:id/approval_rules` (the approval **count**, which is where the #190 note 133880 rules-artifact hazard lives and why `GET /approval_rules` is 403 for agent PATs — the human-gated `134047` audit is a prerequisite for any rule write).
-  The rollout therefore remained **blocked** at the end of this pass; `#228` stays open and the endpoint-surface work is tracked in the follow-up issue referenced from the wrapper comment. No approval, merge, or rule write was performed.
+  The rollout therefore remained **blocked** at the end of this pass; `#228` stays open and the endpoint-surface work is tracked in the follow-up issue `oelite/coding-standards#229` (also cited from the `cmd_project_approvals_set` wrapper comment). No approval, merge, or rule write was performed.
 - **Fail-closed refusals.**
 
   | Condition | Refusal |

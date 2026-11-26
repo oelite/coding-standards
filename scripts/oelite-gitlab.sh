@@ -8981,7 +8981,8 @@ cmd_project_approvals_set() {
   # is PUT (issue #228 rollout: POST /projects/:id is not an edit route — it
   # returned HTTP 404 on every live repo, first observed 2026-11-27); PUT
   # returns 200 (typically) or 201; both count as write-accepted, and neither
-  # is ever verification.
+  # is ever verification. The deprecated project-edit fields are a silent
+  # no-op on this instance — the endpoint-surface fix is tracked in #229.
   local payload="{\"approvals_before_merge\":$required,\"reset_approvals_on_push\":$desired_reset}"
   if ! api_put "$base" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
     echo "[ERROR] project-approvals-set write: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
