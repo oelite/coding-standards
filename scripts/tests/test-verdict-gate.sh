@@ -1345,6 +1345,210 @@ else
 fi
 notes_fixture="$TMPROOT/none.json"
 
+# ────────────────────────────────────────────────────────────────────
+# Part B6 — author self-verdict HEAD SCOPE (Grace @abd35ee findings 1 & 2)
+# The scope filter used to sit below the self-verdict branch, so an author's
+# PASS at an unrelated head lifted their own HOLD at the reviewed head (fail
+# open) and an author's HOLD at an old head blocked every later head (fail
+# closed false block).
+# ────────────────────────────────────────────────────────────────────
+print "\nPart B6 — author self-verdict head scope (Grace findings 1–2)"
+
+# G1: HOLD scoped to another head does not block the reviewed head.
+F=$(fixture "$(note 401 2026-11-25T22:01:00Z grace.phanes "## HOLD at $OLD_SHA")")
+OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT" == 'PROCEED' ]]; then
+  pass "G1 author HOLD at another head does not block the reviewed head"
+else
+  fail "G1 got: $OUT"
+fi
+
+# G2 (the fail-open): HOLD at the reviewed head + PASS at an UNRELATED head
+# must still refuse. Before the fix the later-created PASS superseded on
+# timestamp alone and the merge proceeded with no emma override.
+F=$(fixture "$(note 402 2026-11-25T22:01:00Z grace.phanes "## HOLD at $REVIEWED_SHA")" \
+            "$(note 403 2026-11-25T22:30:00Z grace.phanes "Verdict: PASS at $OLD_SHA")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  "REFUSE verdict_self_author_withheld 402 grace HOLD" \
+  "G2 author PASS at an unrelated head does NOT lift the HOLD at the reviewed head"
+
+# G3: HOLD then PASS, both scoped to the reviewed head -> latest wins, proceeds.
+F=$(fixture "$(note 404 2026-11-25T22:01:00Z grace.phanes "## HOLD at $REVIEWED_SHA")" \
+            "$(note 405 2026-11-25T22:30:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT" == PROCEED* ]]; then
+  pass "G3 author HOLD then PASS at the same head lifts it (latest wins, in scope)"
+else
+  fail "G3 got: $OUT"
+fi
+
+# G4: PASS then HOLD at the same head -> refuses.
+F=$(fixture "$(note 406 2026-11-25T22:01:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+            "$(note 407 2026-11-25T22:30:00Z grace.phanes "## HOLD at $REVIEWED_SHA")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  "REFUSE verdict_self_author_withheld 407 grace HOLD" \
+  "G4 author PASS then HOLD at the same head refuses"
+
+# G5: an unscoped self-verdict still binds every head (reviewer-path rule
+# preserved: no scope clause = binds until superseded or cleared).
+F=$(fixture "$(note 408 2026-11-25T22:01:00Z grace.phanes '## HOLD')")
+gate_refuses "$(gate_author "$OLD_SHA" grace.phanes "$F")" \
+  "REFUSE verdict_self_author_withheld 408 grace HOLD" \
+  "G5 an unscoped author HOLD binds every head (no-scope rule unchanged)"
+
+# G6 (Grace finding 3): mr_readiness.py without the evidence argument must
+# render the disclosure as UNKNOWN, never as absence.
+g_mr="$TMPROOT/gr-mr.json"
+g_appr="$TMPROOT/gr-approvals.json"
+print -r -- '{"iid": 999, "state": "opened", "sha": "'"$REVIEWED_SHA"'", "title": "scope test", "author": {"username": "grace.phanes"}, "head_pipeline": {"status": "success", "sha": "'"$REVIEWED_SHA"'", "created_at": "2026-11-24T12:00:00Z"}, "detailed_merge_status": "mergeable"}' > "$g_mr"
+print -r -- '{"approvals_required": 0, "approved_by": []}' > "$g_appr"
+OUT=$(python3 "$(dirname "$WRAPPER")/mr_readiness.py" status "$g_mr" "$g_appr" 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: self-verdict evidence unavailable'* && "$OUT" == *'notes (self-verdict disclosure)'* ]]; then
+  pass "G6 mr_readiness.py without evidence renders unknown, not absence"
+else
+  fail "G6 got: $OUT"
+fi
+
+# ────────────────────────────────────────────────────────────────────
+# Part B7 — #190c override safety (Maya !245 130376 Objection 1 / 130553)
+# ────────────────────────────────────────────────────────────────────
+print "\nPart B7 — #190c security overrides may only widen"
+
+credential_change='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
+grace_felix='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+
+# M1: a matches-nothing override can no longer remove the requirement. This is
+# Maya's exact reproduction at 30bf0c2 (credential diff merged on grace+felix).
+export OELITE_SECURITY_PATH_PATTERNS='zzz-matches-nothing'
+changes_fixture="$credential_change"
+approvals_fixture="$grace_felix"
+merge_run emma --sha "$REVIEWED_SHA"
+unset OELITE_SECURITY_PATH_PATTERNS
+if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "M1 a matches-nothing OELITE_SECURITY_PATH_PATTERNS cannot remove the requirement"
+else
+  fail "M1 got rc=$RC out=$OUT"
+fi
+
+# M2: the override only ADDS. A Kortex path matches no default; with the extra
+# pattern exported the requirement must now apply.
+kortex_change='{"changes":[{"old_path":"helios/kortex/middleware/RateLimit.cs","new_path":"helios/kortex/middleware/RateLimit.cs"}]}'
+changes_fixture="$kortex_change"
+approvals_fixture="$grace_felix"
+merge_run emma --sha "$REVIEWED_SHA"
+m2_baseline_rc=$RC
+export OELITE_SECURITY_PATH_PATTERNS='*kortex*'
+changes_fixture="$kortex_change"
+approvals_fixture="$grace_felix"
+merge_run emma --sha "$REVIEWED_SHA"
+unset OELITE_SECURITY_PATH_PATTERNS
+if [[ $m2_baseline_rc -eq 0 && $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* ]]; then
+  pass "M2 OELITE_SECURITY_PATH_PATTERNS only adds patterns (Kortex path now covered)"
+else
+  fail "M2 got baseline_rc=$m2_baseline_rc rc=$RC out=$OUT"
+fi
+
+# M3: re-pointing the reviewer at the merge authority refuses outright.
+export OELITE_SECURITY_REVIEWERS='emma'
+changes_fixture="$credential_change"
+approvals_fixture="$grace_felix"
+merge_run emma --sha "$REVIEWED_SHA"
+unset OELITE_SECURITY_REVIEWERS
+if [[ $RC -ne 0 && "$OUT" == *"security reviewer 'emma' refused"* && "$OUT" == *'merge authority'* ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "M3 OELITE_SECURITY_REVIEWERS=emma refuses (merge authority cannot satisfy itself)"
+else
+  fail "M3 got rc=$RC out=$OUT"
+fi
+
+# M4: ambient reviewers are ADDITIVE, never a replacement. Adding olivia leaves
+# maya in the effective set (the refusal names "maya,olivia"), and olivia's own
+# approval then satisfies the requirement.
+grace_felix_olivia='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+export OELITE_SECURITY_REVIEWERS='olivia'
+changes_fixture="$credential_change"
+approvals_fixture="$grace_felix"
+merge_run emma --sha "$REVIEWED_SHA"
+m4a_rc=$RC
+m4a_out="$OUT"
+changes_fixture="$credential_change"
+approvals_fixture="$grace_felix_olivia"
+merge_run emma --sha "$REVIEWED_SHA"
+unset OELITE_SECURITY_REVIEWERS
+if [[ $m4a_rc -ne 0 && "$m4a_out" == *'maya,olivia'* && "$m4a_out" != *'maya,' ]] &&
+   [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]]; then
+  pass "M4 OELITE_SECURITY_REVIEWERS adds reviewers without replacing maya"
+else
+  fail "M4 got m4a_rc=$m4a_rc m4a_out=$m4a_out rc=$RC out=$OUT"
+fi
+
+# M5/S1: the substitution flag needs both arguments.
+changes_fixture="$credential_change"
+approvals_fixture="$grace_felix"
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer marcus
+if [[ $RC -ne 0 && "$OUT" == *'--substitute-reviewer requires two arguments'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "S1 --substitute-reviewer without a reason refuses before any request"
+else
+  fail "S1 got rc=$RC out=$OUT"
+fi
+
+# S2: duplicate flag use refuses.
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer marcus "a b" --substitute-reviewer felix "c d"
+if [[ $RC -ne 0 && "$OUT" == *'may be supplied only once'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "S2 duplicate --substitute-reviewer refuses"
+else
+  fail "S2 got rc=$RC out=$OUT"
+fi
+
+# S3: the merge authority may not be the substitute.
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer emma "operator convenience"
+if [[ $RC -ne 0 && "$OUT" == *"refuses 'emma'"* && "$OUT" == *'merge authority'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "S3 --substitute-reviewer emma refuses (merge-authority set refused)"
+else
+  fail "S3 got rc=$RC out=$OUT"
+fi
+
+# S4: the MR author may not be the substitute.
+mr_author_fixture=grace.phanes
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer grace "author is the only reviewer"
+if [[ $RC -ne 0 && "$OUT" == *'that agent is the MR author'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "S4 --substitute-reviewer naming the MR author refuses"
+else
+  fail "S4 got rc=$RC out=$OUT"
+fi
+mr_author_fixture=""
+
+# S5: a recorded substitution on a security path proceeds, is echoed in the
+# merge output block and lands in the durable merge record.
+maya_author_approvals='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "marcus.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+mr_author_fixture=maya.phanes
+changes_fixture="$credential_change"
+approvals_fixture="$maya_author_approvals"
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer marcus "maya authored this change"
+if [[ $RC -eq 0 && "$OUT" == *'[MERGE-RECORD] SECURITY_SUBSTITUTION required=maya -> required=marcus'* &&
+      "$OUT" == *'recorded in merge note 424242'* ]] &&
+   grep -q 'SECURITY_SUBSTITUTION' "$MERGE_NOTE_LOG"; then
+  pass "S5 substitution proceeds, is echoed, and is recorded in the merge note"
+else
+  fail "S5 got rc=$RC out=$OUT note=$(cat "$MERGE_NOTE_LOG" 2>/dev/null)"
+fi
+
+# S6: naming a substitute does not by itself satisfy the requirement — the
+# named reviewer must still hold an exact-head approval.
+mr_author_fixture=maya.phanes
+changes_fixture="$credential_change"
+approvals_fixture="$grace_felix"
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer marcus "maya authored this change"
+if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* && "$OUT" == *'marcus'* &&
+      "$OUT" != *'[MERGE-RECORD] SECURITY_SUBSTITUTION'* ]]; then
+  pass "S6 a named substitute without its own approval still refuses (no PUT)"
+else
+  fail "S6 got rc=$RC out=$OUT"
+fi
+mr_author_fixture=""
+changes_fixture=""
+approvals_fixture=""
+
 # B38 (#197): mr-undraft clears the draft flag with a draft:false PUT and no
 # head change; the response readback confirms draft=false at the same SHA.
 undraft_mr='{"iid":"888","state":"opened","draft":true,"title":"Draft: wrapper verdict gate bundle","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
@@ -1393,10 +1597,15 @@ else
 fi
 
 # B40 (#197): a merged MR refuses naming the state; no PUT.
+# The "no write was sent" half is a real assertion: `&& ! -s "$log"` outside
+# `[[ ]]` ran a command named `-s` (exit 127) and negated it, so the conjunct was
+# always true (Maya !245 note 130376; Marcus residual gap 4). RC is reset
+# explicitly so B41/B42 do not inherit a stale status.
 UNDRAFT_MR_STATE="$undraft_merged"
+: > "$undraft_undraft_log"
 RC=0
 OUT=$(cmd_mr_undraft oelite/test/project 888 emma 2>&1) || RC=$?
-if [[ $RC -ne 0 && "$OUT" == *'is merged; the draft flag cannot be cleared'* ]] && ! -s "$undraft_undraft_log"; then
+if [[ $RC -ne 0 && "$OUT" == *'is merged; the draft flag cannot be cleared'* ]] && [[ ! -s "$undraft_undraft_log" ]]; then
   pass "B40 #197 merged MR refuses"
 else
   fail "B40 got rc=$RC out=$OUT"
@@ -1404,8 +1613,10 @@ fi
 
 # B41 (#197): head-SHA mismatch refuses fail-closed.
 UNDRAFT_MR_STATE="$undraft_mr"
+: > "$undraft_undraft_log"
+RC=0
 OUT=$(cmd_mr_undraft oelite/test/project 888 emma --expect-sha "$OLD_SHA" 2>&1) || RC=$?
-if [[ $RC -ne 0 && "$OUT" == *'head SHA mismatch'* ]] && ! -s "$undraft_undraft_log"; then
+if [[ $RC -ne 0 && "$OUT" == *'head SHA mismatch'* ]] && [[ ! -s "$undraft_undraft_log" ]]; then
   pass "B41 #197 expect-sha mismatch refuses with no change sent"
 else
   fail "B41 got rc=$RC out=$OUT"
@@ -1413,12 +1624,31 @@ fi
 
 # B42 (#197): a caller that is neither the author nor an authorized role
 # refuses before any write.
+UNDRAFT_MR_STATE="$undraft_mr"
+: > "$undraft_undraft_log"
+RC=0
 OUT=$(cmd_mr_undraft oelite/test/project 888 felix --expect-sha "$REVIEWED_SHA" 2>&1) || RC=$?
-if [[ $RC -ne 0 && "$OUT" == *'neither the MR author'* ]] && ! -s "$undraft_undraft_log"; then
+if [[ $RC -ne 0 && "$OUT" == *'neither the MR author'* ]] && [[ ! -s "$undraft_undraft_log" ]]; then
   pass "B42 #197 unauthorized caller refuses"
 else
   fail "B42 got rc=$RC out=$OUT"
 fi
+
+# B40-PC (#197 positive control, Maya 130376 "prove the fix is real"): the same
+# predicate and the same command, with the write log deliberately poisoned.
+# The refusal clauses must still hold and the `[[ ! -s ]]` guard must now
+# report non-empty — if this case passes, the three assertions above are not
+# vacuous.
+UNDRAFT_MR_STATE="$undraft_merged"
+RC=0
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma 2>&1) || RC=$?
+print -r -- 'PUT:injected-by-positive-control' >> "$undraft_undraft_log"
+if [[ $RC -ne 0 && "$OUT" == *'is merged; the draft flag cannot be cleared'* ]] && [[ ! -s "$undraft_undraft_log" ]]; then
+  fail "B40-PC positive control is vacuous: the no-write assertion passed with a non-empty log"
+else
+  pass "B40-PC positive control: the [[ ! -s ]] guard fails on a non-empty write log"
+fi
+: > "$undraft_undraft_log"
 
 # B43 (#197): the MR author (non-emma) is authorized — role name matches the
 # GitLab username after normalization.

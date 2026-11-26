@@ -105,13 +105,20 @@ def eligibility(mr):
     return not reasons, reasons, merge_raw, pipeline_raw
 
 
+SELF_VERDICT_EVIDENCE_MISSING = "EVIDENCE_UNAVAILABLE"
+
+
 def self_verdict_axis(evidence):
     """#196 Condition C (Emma 130446): pre-merge visibility of author
     self-verdicts. `evidence` is the classifier's SELF_VERDICT lines (one per
     author self-verdict note) or a sentinel when the notes read could not be
     performed. Missing evidence never renders as 'no self-verdict'."""
     if evidence is None:
-        return None
+        # Grace @abd35ee finding 3 (fail-open): None used to mean "no DEFICIT
+        # and no notes endpoint line at all", so any caller that forgot the
+        # evidence argument silently lost the disclosure. Absence of evidence is
+        # now the same fail-closed 'unknown' path as a failed notes read.
+        return SELF_VERDICT_EVIDENCE_MISSING
     lines = [line.strip() for line in evidence.splitlines() if line.strip()]
     if not lines:
         return []
@@ -126,7 +133,7 @@ def self_verdict_axis(evidence):
     return records
 
 
-def status_report(mr, approvals, self_verdict_evidence=None):
+def status_report(mr, approvals, self_verdict_evidence=SELF_VERDICT_EVIDENCE_MISSING):
     merge, merge_raw = merge_axis(mr)
     pipeline, pipeline_raw = pipeline_axis(mr)
     approval, approved_by, approvals_required = approval_axis(approvals, mr)
@@ -134,8 +141,10 @@ def status_report(mr, approvals, self_verdict_evidence=None):
     iid = mr.get("iid", "")
     state = mr.get("state", "unknown")
     print("=== MR Status ===")
+    # The disclosure read is always reported: the caller either supplied
+    # evidence or gets the fail-closed 'unavailable' deficit below.
     print("  Endpoint:        GET /merge_requests/:iid + GET /merge_requests/:iid/approvals"
-          + (" + GET /merge_requests/:iid/notes (self-verdict disclosure)" if self_verdict_evidence is not None else ""))
+          " + GET /merge_requests/:iid/notes (self-verdict disclosure)")
     print(f"  IID:             !{iid}")
     print(f"  Title:           {mr.get('title', '')}")
     print(f"  State:           {state}")
@@ -197,7 +206,7 @@ def main():
         if len(sys.argv) > 3:
             with open(sys.argv[3]) as handle:
                 approvals = json.load(handle)
-        self_verdict_evidence = None
+        self_verdict_evidence = SELF_VERDICT_EVIDENCE_MISSING
         if len(sys.argv) > 4:
             with open(sys.argv[4]) as handle:
                 self_verdict_evidence = handle.read()
