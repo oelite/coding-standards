@@ -1347,7 +1347,7 @@ while (( $# > 0 )); do
     -o) body="$2"; shift 2 ;;
     -D) headers="$2"; shift 2 ;;
     --header|-w|--data-binary) shift 2 ;;
-    -s) shift ;;
+    -s|-q|-sS) shift ;;
     https://*) url="$1"; shift ;;
     *) exit 90 ;;
   esac

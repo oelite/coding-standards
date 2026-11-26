@@ -3376,13 +3376,23 @@ print(json.dumps(payload))
 # draft flag: no commit, no new head, no pipeline re-run, so exact-head
 # dispositions and approvals stay valid.
 #
+# #197 REOPENED (evidence note 132294): draft status on this GitLab instance
+# is TITLE-PREFIX driven, and the MR update endpoint rejects a bare `draft`
+# field with HTTP 400 ("... at least one parameter must be provided"). The
+# clear therefore strips a recognized "Draft:" title prefix and PUTs ONLY the
+# `title` (an accepted parameter) — never a bare draft flag. The remainder of
+# the title is preserved byte-exact. An MR whose draft flag is already clear
+# (or whose title carries no prefix) is an idempotent success with a readback
+# and NO write; draft=true with no recognized prefix refuses fail-closed
+# rather than reporting a false success. --normalize-title retains the broader
+# prefix set (Draft:/[Draft]/(Draft)/WIP:/[WIP]) and also PUTs only the title.
+#
 # Authorization: the caller must be the MR author or an authorized role (emma).
 # The MR state must be open; merged/closed MRs refuse naming the state. An
 # optional --expect-sha guard refuses when the current head differs, failing
-# closed. An MR that is already un-drafted is an idempotent success with a
-# readback and NO write. The title is never rewritten by default (clearing the
-# flag must not disturb the reviewed head's metadata); pass --normalize-title
-# only to strip a GitLab-recognized draft title prefix in the same PUT.
+# closed. If the head moves between the read and the PUT, the draft state is
+# restored by re-prefixing the title (the same title-driven mechanism) and the
+# wrapper refuses — the new head is never presented as reviewed.
 # ---------------------------------------------------------------------------
 cmd_mr_undraft() {
   if [[ $# -lt 2 ]]; then
@@ -3498,18 +3508,45 @@ if isinstance(mr, dict) and isinstance(mr.get("title"), str):
     return 1
   fi
 
-  local data new_title=""
+  local data new_title="" title_prefixed=0
+  # #197 (reopened; evidence note 132294): draft status on this GitLab is
+  # TITLE-PREFIX driven, and the MR update endpoint rejects a bare `draft`
+  # field with HTTP 400 ("... at least one parameter must be provided"). The
+  # clear therefore rewrites the title (an accepted parameter) and PUTs ONLY
+  # the title — never a bare draft flag.
   if [[ "$normalize_title" == 1 ]]; then
+    # --normalize-title retains its broader prefix set (Draft:/[Draft]/(Draft)/
+    # WIP:/[WIP]) for compatibility; this PUT also only carries `title`.
     new_title=$(printf '%s' "$title" | python3 -c '
 import re, sys
 title = sys.stdin.read()
-stripped = re.sub(r"^(?:draft[ \t]*[:\-][ \t]*|\[draft\][ \t]*|\(draft\)[ \t]*|wip[ \t]*:[ \t]*|\[wip\][ \t]*)", "", title, flags=re.I)
+stripped = re.sub(r"^[ \t]*(?:draft[ \t]*[:\-][ \t]*|\[draft\][ \t]*|\(draft\)[ \t]*|wip[ \t]*:[ \t]*|\[wip\][ \t]*)", "", title, flags=re.I)
 sys.stdout.write(stripped if stripped.strip() else title)
 ') || new_title="$title"
-    data=$(python3 -c 'import json, sys; print(json.dumps({"draft": False, "title": sys.argv[1]}))' "$new_title")
   else
-    data='{"draft": false}'
+    # Default: strip exactly a "Draft:" prefix (case-insensitive, optional
+    # surrounding whitespace), preserving the rest of the title byte-exact.
+    title_prefixed=$(printf '%s' "$title" | python3 -c '
+import re, sys
+sys.stdout.write("1" if re.match(r"[ \t]*[Dd][Rr][Aa][Ff][Tt][ \t]*:[ \t]*", sys.stdin.read()) else "0")
+')
+    if [[ "$title_prefixed" == 1 ]]; then
+      new_title=$(printf '%s' "$title" | python3 -c '
+import re, sys
+title = sys.stdin.read()
+m = re.match(r"[ \t]*[Dd][Rr][Aa][Ff][Tt][ \t]*:[ \t]*", title)
+sys.stdout.write(title[m.end():])
+')
+    fi
   fi
+  if [[ "$normalize_title" != 1 && "$title_prefixed" != 1 ]]; then
+    echo "[ERROR] MR !$mr_iid reports draft=true but the title carries no recognized 'Draft:' prefix; cannot clear the draft via title rewrite (fail closed). Pass --normalize-title to strip other recognized prefixes (Draft:/[Draft]/(Draft)/WIP:/[WIP]). No change sent." >&2
+    return 1
+  fi
+  if [[ -z "$new_title" ]]; then
+    new_title="$title"
+  fi
+  data=$(python3 -c 'import json, sys; print(json.dumps({"title": sys.argv[1]}))' "$new_title") || data=""
 
   api_put "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" "$data"
   if [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
@@ -3552,8 +3589,12 @@ if isinstance(mr, dict) and isinstance(mr.get("title"), str):
     # wrapper restores the flag to undo the write. No merge can follow at the
     # wrong head (the merge gate binds --expect-sha), but the draft state must
     # not silently claim "reviewed".
-    local restore_draft=""
-    api_put "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" '{"draft": true}'
+    #
+    # Restore uses the same title-driven mechanism: re-prefix the (now stripped)
+    # title with "Draft: ". A bare `draft` field is rejected by this instance.
+    local restore_draft="" restore_title="Draft: ${rb_title:-$new_title}" restore_data
+    restore_data=$(python3 -c 'import json, sys; print(json.dumps({"title": sys.argv[1]}))' "$restore_title") || restore_data=""
+    api_put "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" "$restore_data"
     if [[ "$_API_STATUS" == 200 || "$_API_STATUS" == 201 ]]; then
       restore_draft=$(printf '%s' "$_API_RESPONSE" | python3 -c '
 import json, sys
@@ -3576,6 +3617,10 @@ print("true" if value is True else "unknown")
   fi
   if [[ "$rb_draft" != false || -z "$rb_sha" || "$rb_sha" != "$head_sha" ]]; then
     echo "[ERROR] MR !$mr_iid draft clear was not confirmed (draft=$rb_draft, head=$rb_sha, expected head=$head_sha); the head must be unchanged. Check mr-status; no retry attempted." >&2
+    return 1
+  fi
+  if [[ -n "$new_title" && "$rb_title" != "$new_title" ]]; then
+    echo "[ERROR] MR !$mr_iid draft clear was not confirmed by title readback (sent '$new_title', observed '$rb_title'); the title-driven clear did not apply. Check mr-status; no retry attempted." >&2
     return 1
   fi
   echo "[OK] MR !$mr_iid draft flag cleared by $agent"
@@ -8597,10 +8642,15 @@ COMMANDS:
     approvals stay valid. The caller must be the MR author or an authorized
     role (emma); merged/closed MRs refuse naming the state. An optional
     --expect-sha guard refuses on head mismatch (fail closed). An already
-    un-drafted MR is an idempotent success with a readback and no write. The
-    title is never rewritten by default; --normalize-title strips only a
-    GitLab-recognized draft prefix (Draft:/[Draft]/(Draft)/WIP:/[WIP]) in the
-    same PUT.
+    un-drafted MR is an idempotent success with a readback and no write.
+    Clearing is TITLE-PREFIX driven on this GitLab (#197 reopened, evidence
+    132294): the verb strips a recognized "Draft:" prefix (case-insensitive,
+    optional surrounding whitespace, rest of the title preserved byte-exact)
+    and PUTs ONLY the title — an accepted parameter — never a bare `draft`
+    field, which this instance rejects with HTTP 400. draft=true with no
+    recognized prefix refuses fail-closed. --normalize-title strips the
+    broader prefix set (Draft:/[Draft]/(Draft)/WIP:/[WIP]) in the same
+    title-only PUT.
     Example: oelite-gitlab.sh mr-undraft oelite/jupiter/apex 648 emma --expect-sha <reviewed-sha>
 
   mr-reviewer <project-path> <mr-iid> <agent> <reviewer>...

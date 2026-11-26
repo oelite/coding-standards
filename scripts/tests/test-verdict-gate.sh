@@ -1619,10 +1619,17 @@ gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "D15 same-sentence pipeline-scoped withhold stays CI commentary"
 
 # ────────────────────────────────────────────────────────────────────
-# B38 (#197): mr-undraft clears the draft flag with a draft:false PUT and no
-# head change; the response readback confirms draft=false at the same SHA.
+# B38 (#197): mr-undraft clears the draft flag by rewriting the TITLE (this
+# GitLab drives draft from the "Draft: " prefix and rejects a bare `draft`
+# field with HTTP 400 — evidence 132294). The PUT body must carry an ACCEPTED
+# parameter (`title`) and NO `draft` key; the response readback confirms
+# draft=false at the same SHA with the prefix stripped.
+# LIVE-PATH MANUAL VERIFICATION (documented; no network in this suite): after
+# merge, run `oelite-gitlab.sh mr-undraft <project> <iid> emma --expect-sha
+# <head>` against a real "Draft: "-prefixed MR and confirm GitLab returns 200
+# with the title prefix removed — the exact shape asserted offline below.
 undraft_mr='{"iid":"888","state":"opened","draft":true,"title":"Draft: wrapper verdict gate bundle","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
-undraft_undrafted='{"iid":"888","state":"opened","draft":false,"title":"Draft: wrapper verdict gate bundle","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
+undraft_undrafted='{"iid":"888","state":"opened","draft":false,"title":"wrapper verdict gate bundle","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
 undraft_merged=${undraft_undrafted/'"state":"opened"'/'"state":"merged"'}
 undraft_undraft_log="$TMPROOT/undraft-put.log"
 api_get() {
@@ -1640,17 +1647,18 @@ api_put() {
   if [[ "$1" == */merge_requests/888 ]]; then
     print -r -- "$3" > "$undraft_undraft_log"
     _API_STATUS=200
-    _API_RESPONSE="$undraft_undrafted"
+    _API_RESPONSE="${UNDRAFT_PUT_RESPONSE:-$undraft_undrafted}"
     return 0
   fi
   _API_STATUS=500; _API_RESPONSE='{}'; return 0
 }
 UNDRAFT_MR_STATE="$undraft_mr"
+UNDRAFT_PUT_RESPONSE="$undraft_undrafted"
 RC=0
 OUT=$(cmd_mr_undraft oelite/test/project 888 emma --expect-sha "$REVIEWED_SHA" 2>&1) || RC=$?
 if [[ $RC -eq 0 && "$OUT" == *'draft flag cleared'* ]] &&
-   [[ "$(cat "$undraft_undraft_log" 2>/dev/null)" == '{"draft": false}' ]]; then
-  pass "B38 #197 mr-undraft sends a draft:false PUT and confirms the readback"
+   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("title") == "wrapper verdict gate bundle" and "draft" not in d else 1)' "$undraft_undraft_log" 2>/dev/null; then
+  pass "B38 #197 mr-undraft sends a title-only accepted-parameter PUT (no bare draft field) and confirms the readback"
 else
   fail "B38 got rc=$RC out=$OUT payload=$(cat "$undraft_undraft_log" 2>/dev/null)"
 fi
@@ -1733,10 +1741,42 @@ UNDRAFT_MR_STATE="$undraft_mr"
 RC=0
 OUT=$(cmd_mr_undraft oelite/test/project 888 emma --normalize-title 2>&1) || RC=$?
 if [[ $RC -eq 0 && "$OUT" == *'draft flag cleared'* ]] &&
-   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("title","").startswith("wrapper verdict") else 1)' "$undraft_undraft_log" 2>/dev/null; then
-  pass "B44 #197 --normalize-title strips the Draft: prefix in the same PUT"
+   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("title","").startswith("wrapper verdict") and "draft" not in d else 1)' "$undraft_undraft_log" 2>/dev/null; then
+  pass "B44 #197 --normalize-title strips the Draft: prefix in the same title-only PUT"
 else
   fail "B44 got rc=$RC out=$OUT payload=$(cat "$undraft_undraft_log" 2>/dev/null)"
+fi
+
+# B45 (#197): draft reported true but the title carries NO recognized prefix —
+# the verb cannot clear the draft via a title rewrite, so it refuses
+# fail-closed rather than reporting a false idempotent success.
+undraft_noprefix='{"iid":"888","state":"opened","draft":true,"title":"wrapper verdict gate bundle","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
+UNDRAFT_MR_STATE="$undraft_noprefix"
+: > "$undraft_undraft_log"
+RC=0
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma 2>&1) || RC=$?
+if [[ $RC -ne 0 && "$OUT" == *"no recognized 'Draft:' prefix"* ]] && [[ ! -s "$undraft_undraft_log" ]]; then
+  pass "B45 #197 draft=true with no title prefix refuses fail-closed with no PUT"
+else
+  fail "B45 got rc=$RC out=$OUT payload=$(cat "$undraft_undraft_log" 2>/dev/null)"
+fi
+
+# B46 (#197): the title remainder is preserved BYTE-EXACT — irregular
+# whitespace after the prefix is stripped with the prefix, and any trailing
+# whitespace in the remainder survives untouched.
+undraft_spaced='{"iid":"888","state":"opened","draft":true,"title":"  Draft:   spaced title  ","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
+undraft_spaced_done='{"iid":"888","state":"opened","draft":false,"title":"spaced title  ","sha":"'"$REVIEWED_SHA"'","author":{"username":"ethan.phanes"},"head_pipeline":{"id":9,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}'
+UNDRAFT_MR_STATE="$undraft_spaced"
+UNDRAFT_PUT_RESPONSE="$undraft_spaced_done"
+: > "$undraft_undraft_log"
+RC=0
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma 2>&1) || RC=$?
+UNDRAFT_PUT_RESPONSE="$undraft_undrafted"
+if [[ $RC -eq 0 && "$OUT" == *'draft flag cleared'* ]] &&
+   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("title") == "spaced title  " and "draft" not in d else 1)' "$undraft_undraft_log" 2>/dev/null; then
+  pass "B46 #197 title remainder preserved byte-exact (prefix-only strip)"
+else
+  fail "B46 got rc=$RC out=$OUT payload=$(cat "$undraft_undraft_log" 2>/dev/null)"
 fi
 
 # D16 (#197 hardening, Maya 130376): a push lands between the GET and the PUT.
@@ -1766,9 +1806,9 @@ RC=0
 OUT=$(cmd_mr_undraft oelite/test/project 888 emma 2>&1) || RC=$?
 if [[ $RC -ne 0 && "$OUT" == *'head moved during the draft clear'* &&
       "$OUT" == *'draft flag was RESTORED'* ]] &&
-   [[ "$(grep -c 'draft' "$undraft_guard_log")" -eq 2 ]] &&
-   grep -q '{"draft": true}' "$undraft_guard_log"; then
-  pass "D16 mr-undraft restores the draft flag when the head moves during the PUT"
+   [[ "$(grep -c '"title"' "$undraft_guard_log")" -eq 2 ]] &&
+   grep -q '"title": "Draft: wrapper verdict gate bundle"' "$undraft_guard_log"; then
+  pass "D16 mr-undraft restores the draft state via a re-prefixed TITLE when the head moves during the PUT"
 else
   fail "D16 got rc=$RC out=$OUT payloads=$(cat "$undraft_guard_log" 2>/dev/null)"
 fi
