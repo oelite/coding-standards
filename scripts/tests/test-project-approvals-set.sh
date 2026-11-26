@@ -1,0 +1,362 @@
+#!/usr/bin/env zsh
+# Offline suite for the #190 AC3 `project-approvals-set` floor command.
+#
+# Covers, with NO network access and NO live project mutation:
+#   * argument/usage validation (rejected before any credential or transport)
+#   * emma-only refusal with ZERO requests (in-process AND full-CLI entry)
+#   * --expect-current-required compare-and-set refusal naming the observed value
+#   * preflight malformed/ambiguity fail-closed
+#   * --required 0 guard and the --i-understand-ungoverned override
+#   * lowering-below-current warning
+#   * idempotent no-op when values already match
+#   * successful write + independent read-back, asserting the request shape
+#     carries BOTH approvals_before_merge and reset_approvals_on_push
+#   * read-back mismatch / failure => nonzero exit and no success claim
+#   * token/response hygiene (no raw response or credential ever echoed)
+#
+# Transport is supplied by in-process api_get/api_post doubles; the full-CLI
+# zero-request case uses shimmed `security`/`curl` marker files.
+#
+# Run from anywhere:
+#   coding-standards/scripts/tests/test-project-approvals-set.sh
+
+set -euo pipefail
+
+SCRIPT_DIR="${0:A:h}"
+WRAPPER="$SCRIPT_DIR/../oelite-gitlab.sh"
+
+PASS=0
+FAIL=0
+pass() { print -P "  %F{green}[PASS]%f $1"; PASS=$((PASS + 1)); }
+fail() { print -P "  %F{red}[FAIL]%f $1"; FAIL=$((FAIL + 1)); }
+
+TMPROOT="$(mktemp -d "${TMPDIR:-/tmp}/oelite-paset-test.XXXXXX")"
+TMPROOT="${TMPROOT:A}"
+trap 'rm -rf "$TMPROOT"' EXIT
+
+# Synthetic credential source for the wrapper's environment loader.
+security() {
+  [[ "$1" == find-generic-password ]] || return 1
+  print -r -- 'offline-paset-fixture'
+}
+export OELITE_VALIDATE_PATS=false
+
+source "$WRAPPER" help >/dev/null
+
+# ── in-process transport doubles ───────────────────────────────────────────
+# Command substitution runs cmd_project_approvals_set in a subshell, so all
+# transport state lives in FILES (shell variables set inside api_* would
+# vanish). Each double records to files under $TMPROOT.
+PA_CALL_LOG="$TMPROOT/calls.log"
+PA_GETPAT_LOG="$TMPROOT/getpat.log"
+PA_GET_COUNT="$TMPROOT/get.count"
+PA_PREFLIGHT="$TMPROOT/preflight.json"
+PA_READBACK="$TMPROOT/readback.json"
+PA_GET_HTTP="$TMPROOT/get.http"
+PA_READBACK_HTTP="$TMPROOT/readback.http"
+PA_WRITE_HTTP="$TMPROOT/write.http"
+PA_WRITE_ENDPOINT="$TMPROOT/write.endpoint"
+PA_WRITE_PAYLOAD="$TMPROOT/write.payload"
+PA_MARKER='synthetic-sensitive-response'
+
+api_post() {
+  print -r -- "POST:$1" >> "$PA_CALL_LOG"
+  print -r -- "$1" > "$PA_WRITE_ENDPOINT"
+  print -r -- "${3:-}" > "$PA_WRITE_PAYLOAD"
+  _API_STATUS="$(<"$PA_WRITE_HTTP")"
+  _API_RESPONSE="$PA_MARKER"
+  return 0
+}
+api_get() {
+  print -r -- "GET:$1" >> "$PA_CALL_LOG"
+  local n=0
+  if [[ -f "$PA_GET_COUNT" ]]; then n=$(<"$PA_GET_COUNT"); fi
+  n=$(( n + 1 ))
+  print -r -- "$n" > "$PA_GET_COUNT"
+  if (( n == 1 )); then
+    _API_STATUS="$(<"$PA_GET_HTTP")"
+    _API_RESPONSE="$(<"$PA_PREFLIGHT")"
+  else
+    _API_STATUS="$(<"$PA_READBACK_HTTP")"
+    _API_RESPONSE="$(<"$PA_READBACK")"
+  fi
+  return 0
+}
+api_put() { print -r -- "PUT:$1" >> "$PA_CALL_LOG"; return 99; }
+get_pat() { print -r -- called >> "$PA_GETPAT_LOG"; print -r -- 'offline-paset-fixture'; }
+
+state_json() { # required reset
+  print -r -- "{\"approvals_required\": $1, \"reset_approvals_on_push\": $2}"
+}
+set_preflight() { state_json "$1" "$2" > "$PA_PREFLIGHT"; }
+set_readback()  { state_json "$1" "$2" > "$PA_READBACK"; }
+raw_preflight() { print -r -- "$1" > "$PA_PREFLIGHT"; }
+raw_readback()  { print -r -- "$1" > "$PA_READBACK"; }
+set_get_http()      { print -r -- "$1" > "$PA_GET_HTTP"; }
+set_readback_http() { print -r -- "$1" > "$PA_READBACK_HTTP"; }
+set_write_http()    { print -r -- "$1" > "$PA_WRITE_HTTP"; }
+
+# Reset transport state to the benign default (live 0 / reset false).
+pa_prepare() {
+  : > "$PA_CALL_LOG"; : > "$PA_GETPAT_LOG"
+  rm -f "$PA_GET_COUNT" "$PA_WRITE_ENDPOINT" "$PA_WRITE_PAYLOAD"
+  set_preflight 0 false
+  set_readback 0 false
+  set_get_http 200
+  set_readback_http 200
+  set_write_http 200
+}
+
+# Run the command against the CURRENT prepared state.
+pa_run() { # args...
+  RC=0
+  OUT=$(cmd_project_approvals_set "$@" 2>&1) || RC=$?
+  CALLS="$(<"$PA_CALL_LOG")"
+  WRITES=$(grep -E '^(POST|PUT):' "$PA_CALL_LOG" || true)
+  PA_WRITE_EP_VAL=''; if [[ -f "$PA_WRITE_ENDPOINT" ]]; then PA_WRITE_EP_VAL=$(<"$PA_WRITE_ENDPOINT"); fi
+  PA_WRITE_PL_VAL=''; if [[ -f "$PA_WRITE_PAYLOAD" ]]; then PA_WRITE_PL_VAL=$(<"$PA_WRITE_PAYLOAD"); fi
+  PA_GETPAT_VAL=''; if [[ -f "$PA_GETPAT_LOG" ]]; then PA_GETPAT_VAL=$(<"$PA_GETPAT_LOG"); fi
+}
+
+# Prepare + run in one step for the common default-state cases.
+pa_case() { pa_prepare; pa_run "$@"; }
+
+# Zero-request rejection helper: refusal before any credential/transport.
+expect_no_request_rejection() { # label expected-substring
+  if [[ $RC -ne 0 && "$OUT" == *"$2"* && -z "$CALLS" && -z "$PA_GETPAT_VAL" ]]; then
+    pass "$1"
+  else
+    fail "$1 (rc=$RC getpat=[$PA_GETPAT_VAL] calls=[$CALLS] out=$OUT)"
+  fi
+}
+call_seq() { awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$PA_CALL_LOG"; }
+
+print "\nPart A — argument and usage validation (zero requests)"
+
+pa_case
+expect_no_request_rejection 'A1 missing project path refused' 'requires a namespaced project path'
+pa_case fixture --required 2
+expect_no_request_rejection 'A2 non-namespaced project refused' 'requires a namespaced project path'
+pa_case fixture/project emma
+expect_no_request_rejection 'A3 missing --required refused' '--required <n> is mandatory'
+for bad in '01' '101' '-1' '2.0' '+2' ' 2' '1e2' '2 ' $'2\n'; do
+  pa_case fixture/project emma --required "$bad"
+  expect_no_request_rejection "A4 --required '${(qq)bad}' refused" 'canonical decimal integer'
+done
+pa_case fixture/project emma --required 2 --bogus
+expect_no_request_rejection 'A5 unknown option refused' 'Unknown project-approvals-set option'
+pa_case fixture/project emma --required 2 --required 3
+expect_no_request_rejection 'A6 duplicate --required refused' 'Duplicate project-approvals-set option: --required'
+pa_case fixture/project emma --required
+expect_no_request_rejection 'A7 --required without value refused' '--required requires a value'
+pa_case fixture/project emma --required 2 --reset-on-push yes
+expect_no_request_rejection 'A8 bad --reset-on-push value refused' "'true' or 'false'"
+pa_case fixture/project emma --required 2 --expect-current-required 2.5
+expect_no_request_rejection 'A9 bad --expect-current-required refused' 'canonical decimal integer'
+pa_case fixture/project nobody --required 2
+expect_no_request_rejection 'A10 unknown agent refused' 'unknown agent'
+pa_case fixture/project emma --required 2 --reset-on-push true --expect-current-required 0 --i-understand-ungoverned --extra
+expect_no_request_rejection 'A11 trailing unknown option refused' 'Unknown project-approvals-set option'
+
+print "\nPart B — Emma-only identity (zero requests)"
+
+pa_case fixture/project ethan --required 2
+if [[ $RC -ne 0 && "$OUT" == *'Emma-only'* && "$OUT" == *'No request was sent.'* && -z "$CALLS" && -z "$PA_GETPAT_VAL" ]]; then
+  pass 'B1 non-emma (ethan) refused before any credential load or transport'
+else
+  fail "B1 (rc=$RC getpat=[$PA_GETPAT_VAL] calls=[$CALLS] out=$OUT)"
+fi
+pa_case fixture/project grace --required 2 --reset-on-push true
+if [[ $RC -ne 0 && "$OUT" == *'Emma-only'* && -z "$CALLS" && -z "$PA_GETPAT_VAL" ]]; then
+  pass 'B2 non-emma (grace) refused'
+else
+  fail "B2 (rc=$RC getpat=[$PA_GETPAT_VAL] calls=[$CALLS] out=$OUT)"
+fi
+
+print "\nPart B2 — Emma-only refusal at full-CLI entry precedes credential loading"
+
+shim_dir="$TMPROOT/shim"; mkdir -p "$shim_dir"
+loader_marker="$TMPROOT/loader.marker"
+transport_marker="$TMPROOT/transport.marker"
+cat > "$shim_dir/security" <<SHIM
+#!/bin/zsh
+print -r -- called >> "$loader_marker"
+print -r -- 'glpat-offline-secret'
+SHIM
+cat > "$shim_dir/curl" <<SHIM
+#!/bin/zsh
+print -r -- called >> "$transport_marker"
+exit 22
+SHIM
+chmod +x "$shim_dir/security" "$shim_dir/curl"
+run_paset_cli() { # args...
+  rm -f "$loader_marker" "$transport_marker"
+  RC=0
+  CLI_OUT=$(env -i PATH="$shim_dir:$PATH" HOME="$TMPROOT" ZDOTDIR="$TMPROOT" TMPDIR="$TMPROOT" \
+    OELITE_VALIDATE_PATS=true zsh "$WRAPPER" project-approvals-set "$@" 2>&1) || RC=$?
+}
+run_paset_cli fixture/project ethan --required 2
+if [[ $RC -ne 0 && "$CLI_OUT" == *'Emma-only'* && ! -e "$loader_marker" && ! -e "$transport_marker" && "$CLI_OUT" != *'glpat-offline-secret'* ]]; then
+  pass 'B3 CLI non-emma refusal: no Keychain access, no network, no token echo'
+else
+  fail "B3 (rc=$RC loader=$([[ -e $loader_marker ]] && echo yes || echo no) transport=$([[ -e $transport_marker ]] && echo yes || echo no))"
+fi
+# Positive control: an emma caller with a valid shape DOES reach the credential
+# loader / transport (proving the B3 markers would have fired otherwise).
+run_paset_cli fixture/project emma --required 2 --reset-on-push true
+if [[ -e "$loader_marker" || -e "$transport_marker" ]]; then
+  pass 'B4 positive control: emma caller reaches credential loading/transport'
+else
+  fail "B4 positive control did not reach the loader/transport (rc=$RC)"
+fi
+
+print "\nPart C — preflight and compare-and-set refusal"
+
+pa_prepare; set_preflight 0 false; pa_run fixture/project emma --required 2 --expect-current-required 2
+if [[ $RC -ne 0 && "$OUT" == *'compare-and-set mismatch'* && "$OUT" == *'observed=0'* && -z "$WRITES" && $(grep -c '^GET:' "$PA_CALL_LOG") == 1 ]]; then
+  pass 'C1 CAS mismatch refused naming the observed value; no write, one preflight read'
+else
+  fail "C1 (rc=$RC writes=[$WRITES] calls=[$CALLS] out=$OUT)"
+fi
+pa_prepare; set_preflight 3 true; pa_run fixture/project emma --required 0 --i-understand-ungoverned --expect-current-required 2
+if [[ $RC -ne 0 && "$OUT" == *'observed=3'* && -z "$WRITES" ]]; then
+  pass 'C2 CAS mismatch reports the live value (3), not the expected (2)'
+else
+  fail "C2 (rc=$RC writes=[$WRITES] out=$OUT)"
+fi
+pa_prepare; set_get_http 403; pa_run fixture/project emma --required 2
+if [[ $RC -ne 0 && "$OUT" == *'preflight'* && "$OUT" == *'HTTP 403'* && -z "$WRITES" ]]; then
+  pass 'C3 preflight entitlement failure refuses before any write'
+else
+  fail "C3 (rc=$RC writes=[$WRITES] out=$OUT)"
+fi
+for bad in 'not-json' '{}' 'null' '[1]' \
+           '{"approvals_required": 2}' \
+           '{"approvals_required": "2", "reset_approvals_on_push": false}' \
+           '{"approvals_required": true, "reset_approvals_on_push": false}' \
+           '{"approvals_required": 2, "reset_approvals_on_push": "false"}' \
+           '{"approvals_required": 2, "reset_approvals_on_push": false, "approvals_required": 3}' \
+           '{"approvals_required": 2, "approvals_before_merge": 3, "reset_approvals_on_push": false}'; do
+  pa_prepare; raw_preflight "$bad"; pa_run fixture/project emma --required 2
+  if [[ $RC -ne 0 && "$OUT" == *'malformed or ambiguous approval evidence'* && -z "$WRITES" ]]; then
+    pass "C4 malformed preflight refused (${(qq)bad})"
+  else
+    fail "C4 (${(qq)bad}) rc=$RC writes=[$WRITES] out=$OUT"
+  fi
+done
+# approvals_before_merge alone is accepted as the required field.
+pa_prepare; raw_preflight '{"approvals_before_merge": 0, "reset_approvals_on_push": false}'; raw_readback '{"approvals_before_merge": 2, "reset_approvals_on_push": true}'
+pa_run fixture/project emma --required 2 --reset-on-push true
+[[ $RC -eq 0 && "$OUT" == *'[READBACK]'* ]] &&
+  pass 'C5 approvals_before_merge alias accepted for preflight/read-back' ||
+  fail "C5 (rc=$RC out=$OUT)"
+
+print "\nPart D — --required 0 guard and override"
+
+pa_prepare; set_preflight 1 false; pa_run fixture/project emma --required 0
+if [[ $RC -ne 0 && "$OUT" == *'ungoverned'* && "$OUT" == *'--i-understand-ungoverned'* && -z "$WRITES" ]]; then
+  pass 'D1 --required 0 refused without the explicit override; no write'
+else
+  fail "D1 (rc=$RC writes=[$WRITES] out=$OUT)"
+fi
+pa_prepare; set_preflight 1 false; set_readback 0 false
+pa_run fixture/project emma --required 0 --i-understand-ungoverned
+if [[ $RC -eq 0 && "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":0,"reset_approvals_on_push":false}' && "$OUT" == *'[WARN]'* && "$OUT" == *'lowers approvals_before_merge from 1 to 0'* ]]; then
+  pass 'D2 --i-understand-ungoverned permits 0 with a lowering warning'
+else
+  fail "D2 (rc=$RC payload=[$PA_WRITE_PL_VAL] out=$OUT)"
+fi
+
+print "\nPart E — successful write, request shape and read-back"
+
+pa_prepare; set_preflight 0 false; set_readback 2 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -eq 0 &&
+      "$PA_WRITE_EP_VAL" == '/projects/fixture%2Fproject/approvals' &&
+      "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":true}' &&
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject/approvals GET:/projects/fixture%2Fproject/approvals" ]]; then
+  pass 'E1 write carries approvals_before_merge + reset_approvals_on_push, then read-back (GET POST GET)'
+else
+  fail "E1 (rc=$RC endpoint=[$PA_WRITE_EP_VAL] payload=[$PA_WRITE_PL_VAL] seq=[$(call_seq)] out=$OUT)"
+fi
+if [[ "$OUT" == *'[READBACK] project=fixture/project'* &&
+      "$OUT" == *'[READBACK] approvals_before_merge=2 (verified)'* &&
+      "$OUT" == *'[READBACK] reset_approvals_on_push=true (verified)'* &&
+      "$OUT" == *'[OK] project-approvals-set'* && "$OUT" != *"$PA_MARKER"* ]]; then
+  pass 'E2 read-back block names the verified values and never echoes the raw response'
+else
+  fail "E2 (out=$OUT)"
+fi
+pa_prepare; set_preflight 2 true; set_readback 2 false
+pa_run fixture/project emma --required 2 --reset-on-push false
+[[ $RC -eq 0 && "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":false}' ]] &&
+  pass 'E3 --reset-on-push false is written and verified' ||
+  fail "E3 (rc=$RC payload=[$PA_WRITE_PL_VAL] out=$OUT)"
+pa_prepare; set_preflight 0 true; set_readback 2 true
+pa_run fixture/project emma --required 2
+[[ $RC -eq 0 && "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":true}' ]] &&
+  pass 'E4 omitted --reset-on-push preserves the current reset value' ||
+  fail "E4 (rc=$RC payload=[$PA_WRITE_PL_VAL] out=$OUT)"
+pa_prepare; set_preflight 0 false; set_readback 2 true
+pa_run oelite/helios/kortex emma --required 2 --reset-on-push true
+[[ $RC -eq 0 && "$PA_WRITE_EP_VAL" == '/projects/oelite%2Fhelios%2Fkortex/approvals' ]] &&
+  pass 'E5 project path is URL-encoded in the request' ||
+  fail "E5 (rc=$RC endpoint=[$PA_WRITE_EP_VAL])"
+
+print "\nPart F — lowering warning and idempotent no-op"
+
+pa_prepare; set_preflight 2 true; set_readback 1 true
+pa_run fixture/project emma --required 1 --reset-on-push true
+if [[ $RC -eq 0 && "$OUT" == *'[WARN]'* && "$OUT" == *'lowers approvals_before_merge from 2 to 1'* ]]; then
+  pass 'F1 lowering below the current value warns but proceeds'
+else
+  fail "F1 (rc=$RC out=$OUT)"
+fi
+pa_prepare; set_preflight 0 false; set_readback 2 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+[[ $RC -eq 0 && "$OUT" != *'lowers approvals_before_merge'* ]] &&
+  pass 'F2 raising the floor does not warn' ||
+  fail "F2 (rc=$RC out=$OUT)"
+pa_prepare; set_preflight 2 true; set_readback 2 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -eq 0 && -z "$WRITES" && "$OUT" == *'no write needed'* && $(grep -c '^GET:' "$PA_CALL_LOG") == 1 ]]; then
+  pass 'F3 matching values are an idempotent no-op (no write)'
+else
+  fail "F3 (rc=$RC writes=[$WRITES] out=$OUT)"
+fi
+
+print "\nPart G — failed or mismatched read-back exits nonzero"
+
+pa_prepare; set_preflight 0 false; set_readback 1 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* && "$OUT" != *'[OK] project-approvals-set'* ]]; then
+  pass 'G1 read-back mismatch exits nonzero with no success claim'
+else
+  fail "G1 (rc=$RC out=$OUT)"
+fi
+pa_prepare; set_preflight 0 false; set_readback_http 500
+pa_run fixture/project emma --required 2 --reset-on-push true
+[[ $RC -ne 0 && "$OUT" == *'read-back: HTTP 500'* && "$OUT" == *'NOT verified'* ]] &&
+  pass 'G2 read-back HTTP failure exits nonzero' ||
+  fail "G2 (rc=$RC out=$OUT)"
+pa_prepare; set_preflight 0 false; raw_readback 'garbage'
+pa_run fixture/project emma --required 2 --reset-on-push true
+[[ $RC -ne 0 && "$OUT" == *'read-back'* && "$OUT" != *'[OK] project-approvals-set'* ]] &&
+  pass 'G3 malformed read-back exits nonzero' ||
+  fail "G3 (rc=$RC out=$OUT)"
+pa_prepare; set_preflight 0 false; set_write_http 403
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -ne 0 && "$OUT" == *'write: HTTP 403'* && "$OUT" == *'NOT verified'* &&
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject/approvals" ]]; then
+  pass 'G4 write failure exits nonzero and skips the read-back'
+else
+  fail "G4 (rc=$RC seq=[$(call_seq)] out=$OUT)"
+fi
+
+unset -f api_get api_post api_put get_pat 2>/dev/null || true
+
+print ""
+print "════════════════════════════════════"
+print "Results: $PASS passed, $FAIL failed"
+if [[ $FAIL -gt 0 ]]; then exit 1; fi
+print "ALL TESTS PASSED"
