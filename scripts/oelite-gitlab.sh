@@ -6,6 +6,21 @@ set -euo pipefail
 SCRIPT_DIR="${0:A:h}"
 ALL_AGENTS=(emma marcus daniel sophia jonathan olivia ethan maya victor grace felix isabella)
 
+# #217 D1: a `--substitute-reviewer` may only name a verdict-capable reviewer.
+# This is deliberately narrower than ALL_AGENTS: emma is the merge authority and
+# cannot consent for itself; victor is not verdict-capable (not in the
+# verdict-gate ROSTER); daniel/sophia/jonathan/ethan/isabella are not reviewing
+# roles. The substitute must be one of these five — enforced at flag parse AND
+# inside the gate against the API-reported MR author.
+VERDICT_SUBSTITUTE_ROSTER=(grace maya olivia marcus felix)
+is_verdict_substitute() {
+  local candidate="$1" member
+  for member in "${VERDICT_SUBSTITUTE_ROSTER[@]}"; do
+    [[ "$candidate" == "$member" ]] && return 0
+  done
+  return 1
+}
+
 typeset -A AGENT_IDS AGENT_USERNAMES AGENT_EMAILS AGENT_DISPLAY_NAMES
 AGENT_IDS=(emma 7 marcus 8 daniel 6 sophia 9 jonathan 10 olivia 11 ethan 12 maya 13 victor 14 grace 15 felix 16 isabella 17)
 AGENT_USERNAMES=(emma emma.phanes marcus marcus.phanes daniel daniel.phanes sophia sophia.phanes jonathan jonathan.phanes olivia olivia.phanes ethan ethan.phanes maya maya.phanes victor victor.phanes grace grace.phanes felix felix.phanes isabella isabella.phanes)
@@ -4005,7 +4020,7 @@ cmd_mr_status() {
   if [[ -n "$full_verdict" ]]; then
     printf '%s\n' "$full_verdict" | awk '$1 == "CLEARING" { print $2 }' > "$clearing_file"
   fi
-  deficit_out=$(mr_merge_gate deficits "$mr_file" "$approvals_file" "$changes_file" "$clearing_file" 2>/dev/null) || deficit_out=""
+  deficit_out=$(mr_merge_gate deficits "$mr_file" "$approvals_file" "$changes_file" "$clearing_file" "" 2>/dev/null) || deficit_out=""
   python3 "$SCRIPT_DIR/mr_readiness.py" status "$mr_file" "$approvals_file" "$selfv_file" || rc=$?
   # #190 AC3 / #196 AC5: the DEFICIT lines, not a raw approval count.
   local dl
@@ -5497,6 +5512,42 @@ def normalize_roster(username):
     return username.strip().lower().split("@")[0].removesuffix(".phanes")
 
 
+# #217 D1: a security-reviewer substitute must resolve to a verdict-roster
+# member (emma excluded as merge authority; victor is not verdict-capable).
+# Non-roster names are refused on sight, at flag parse AND here in the gate.
+VERDICT_SUBSTITUTE_ROSTER = {"grace", "maya", "olivia", "marcus", "felix"}
+
+# #217 D1: the ONLY sanctioned substitute channel is the explicit flag-derived
+# function parameter. This variable name is never read for a value again: any
+# non-empty ambient value that does not equal the explicit parameter is
+# poisoning and refuses with a recorded line (never honoured, never ignored).
+SUBSTITUTE_ENV = "OELITE_SECURITY_REVIEWER_SUBSTITUTE"
+
+
+def parse_explicit_substitute(raw):
+    """Explicit flag-derived substitute parameter -> normalized role or None.
+    The raw value originates from the parsed `--substitute-reviewer` flag and
+    reaches this gate only as an explicit argv parameter (#217 D1)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return normalize_roster(raw.strip()) or None
+
+
+def ambient_substitute_conflict(explicit):
+    """#217 D1 tripwire: return the offending ambient value when
+    OELITE_SECURITY_REVIEWER_SUBSTITUTE is set at gate time and is NOT the
+    sanctioned flag value re-exported by the governed merge path (which always
+    passes the same value explicitly). Any other non-empty ambient value is
+    poisoning: the caller refuses/reports it and never honours it."""
+    ambient = os.environ.get(SUBSTITUTE_ENV, "").strip()
+    if not ambient:
+        return None
+    ambient_role = normalize_roster(ambient)
+    if explicit is not None and ambient_role == explicit:
+        return None
+    return ambient_role or ambient
+
+
 # #190c: security-relevant diff paths. Defaults cover credentials, auth,
 # scanner tooling and the shared-stack scripts.
 # #190c hardening (Maya !245 note 130376, Objection 1): OELITE_SECURITY_PATH_
@@ -5518,8 +5569,13 @@ DEFAULT_SECURITY_PATTERNS = (
     "scripts/opencode-plugin-oelite/*",
     "*/security-patterns.md",
     # Kortex is the edge/auth gateway; the generic *auth* glob does not cover
-    # its middleware paths.
-    "helios/kortex/*",
+    # its middleware paths. Changed paths are repo-relative, so a 'helios/kortex/*'
+    # prefix can never match a kortex repo's own layout (src/...) — match any
+    # path carrying a kortex segment instead (#217 D3).
+    "*kortex*",
+    # #217 D3: the gate's own readiness helper is a security-relevant path
+    # (it produces the DEFICIT/coverage report) and had no matching glob.
+    "scripts/mr_readiness.py",
 )
 
 
@@ -5579,6 +5635,10 @@ def security_reviewers(author=None, substitute=None):
             refuse("substitute_reviewer_refused", substitute, "merge_authority")
         if author is not None and substitute == author:
             refuse("substitute_reviewer_refused", substitute, "mr_author")
+        # #217 D1: the substitute must be a verdict-roster reviewer; a
+        # non-roster identity can never consent for the security requirement.
+        if substitute not in VERDICT_SUBSTITUTE_ROSTER:
+            refuse("substitute_reviewer_refused", substitute, "not_verdict_roster")
         reviewers = [substitute]
     else:
         reviewers = ["maya"]
@@ -5688,8 +5748,13 @@ def report_deficits(mr, head, approvals_path, changes_path, clearing_path):
         print("DEFICIT_COVERAGE", str(len(fresh)), ",".join(sorted(fresh)) or "none")
     # Reviewer configuration (widen-only). Invalid entries are reported, never
     # silently honoured.
-    substitute = normalize_roster(
-        os.environ.get("OELITE_SECURITY_REVIEWER_SUBSTITUTE", "")) or None
+    # #217 D1: the substitute flows ONLY as the explicit flag-derived parameter
+    # (never ambient). The readiness path has no merge flag, so an ambient
+    # value is a recorded configuration refusal — it can never change the
+    # coverage report. `explicit` is the argv-6 parameter (empty for mr-status).
+    explicit = parse_explicit_substitute(sys.argv[6] if len(sys.argv) > 6 else "")
+    substitute = explicit
+    ambient = ambient_substitute_conflict(explicit)
     effective = ["maya"]
     invalid = []
     for part in re.split(r"[,\n]", os.environ.get("OELITE_SECURITY_REVIEWERS", "")):
@@ -5703,9 +5768,16 @@ def report_deficits(mr, head, approvals_path, changes_path, clearing_path):
             effective.append(name)
     if invalid:
         print("DEFICIT_CONFIG security_reviewer_override_refused", ",".join(invalid))
+    if ambient is not None:
+        # Ambient poisoning: report it and keep the built-in requirement. The
+        # substitute is NEVER taken from the environment.
+        print("DEFICIT_CONFIG substitute_reviewer_ambient", ambient)
     if substitute is not None:
         if substitute == "emma" or (author_role is not None and substitute == author_role):
             print("DEFICIT_CONFIG substitute_reviewer_refused", substitute)
+            effective = ["maya"]
+        elif substitute not in VERDICT_SUBSTITUTE_ROSTER:
+            print("DEFICIT_CONFIG substitute_reviewer_refused", substitute, "not_verdict_roster")
             effective = ["maya"]
         else:
             effective = [substitute]
@@ -5859,8 +5931,16 @@ def main():
     # Validate the reviewer configuration up front: an override or substitution
     # that re-points the requirement at the merge authority or the MR author is
     # invalid on sight (refuses, no PUT), independent of which paths matched.
-    substitute = normalize_roster(
-        os.environ.get("OELITE_SECURITY_REVIEWER_SUBSTITUTE", "")) or None
+    # #217 D1: the substitute flows ONLY as the explicit flag-derived argv
+    # parameter (never ambient). If the ambient variable is set at gate time
+    # and is not the sanctioned flag value re-exported by the governed merge
+    # path, refuse with a recorded line — never honour it, never silently
+    # ignore it (ambient poisoning cannot change a gate decision).
+    explicit = parse_explicit_substitute(sys.argv[6] if len(sys.argv) > 6 else "")
+    ambient = ambient_substitute_conflict(explicit)
+    if ambient is not None:
+        refuse("substitute_reviewer_ambient", ambient)
+    substitute = explicit
     security_reviewers(author_role, substitute)
     # #190 AC4 (Emma #190 note 132808): the single named reviewer whose
     # unavailability is waived. The merge authority and the MR author can never
@@ -5986,8 +6066,17 @@ mr_merge_gate_refuse() {
       substitute_name="${verdict#REFUSE substitute_reviewer_refused }"
       substitute_reason="${substitute_name#* }"
       substitute_name="${substitute_name%% *}"
-      echo "[ERROR] MR !$mr_iid substitute_reviewer_refused: the substitute reviewer '$substitute_name' cannot be the merge authority ($substitute_reason == merge_authority) or the MR author. No merge sent." >&2
-      echo "[HINT] Name a reviewer other than emma and the MR author, and record the reason; the substitution is echoed into the merge record (§1.9.8)." >&2 ;;
+      if [[ "$substitute_reason" == not_verdict_roster ]]; then
+        echo "[ERROR] MR !$mr_iid substitute_reviewer_refused: '$substitute_name' is not a verdict-roster reviewer (valid: grace, maya, olivia, marcus, felix); only a verdict-capable reviewer may substitute for the security path (#217 D1). No merge sent." >&2
+      else
+        echo "[ERROR] MR !$mr_iid substitute_reviewer_refused: the substitute reviewer '$substitute_name' cannot be the merge authority ($substitute_reason == merge_authority) or the MR author. No merge sent." >&2
+      fi
+      echo "[HINT] Name a verdict-roster reviewer other than emma and the MR author, and record the reason; the substitution is echoed into the merge record (§1.9.8)." >&2 ;;
+    REFUSE\ substitute_reviewer_ambient\ *)
+      local ambient_name
+      ambient_name="${verdict#REFUSE substitute_reviewer_ambient }"
+      echo "[ERROR] MR !$mr_iid substitute_reviewer_ambient: OELITE_SECURITY_REVIEWER_SUBSTITUTE is set in the environment to '$ambient_name' without (or differing from) the explicit --substitute-reviewer flag. The ambient channel is prohibited (#217 D1); the value is refused, never honoured. No merge sent." >&2
+      echo "[HINT] Unset OELITE_SECURITY_REVIEWER_SUBSTITUTE and use the explicit merge-path flag: --substitute-reviewer <grace|maya|olivia|marcus|felix> <reason>." >&2 ;;
     REFUSE\ security_reviewer_set_invalid\ *)
       local invalid_author
       invalid_author="${verdict#REFUSE security_reviewer_set_invalid }"
@@ -6152,7 +6241,11 @@ reject_merge_deletion() {
 #     `verdict_self_author_withheld` unless a LATER emma-authored override note
 #     clears that specific note at the exact reviewed head with the §1.9.4
 #     AUTHORIZATION grammar. A later clearing self-verdict from the same author
-#     supersedes an earlier withholding one (latest wins, as for any reviewer).
+#     supersedes an earlier withholding one ONLY when it is itself a VALID
+#     clearing verdict under the same strict classifier as a reviewer verdict
+#     (bare, unquoted, unconditional, scope-consistent; #217 D2) — any validity
+#     defect keeps the original refusal and surfaces the defective note on
+#     stderr as SELF_VERDICT_DEFECTIVE.
 #     Clearing self-verdicts (PASS / APPROVED / CLEARED / RELEASED) stay
 #     excluded-and-surfaced, non-blocking. Condition C: `--self-verdicts-only`
 #     prints the SELF_VERDICT records for `mr-status`'s DEFICIT line without
@@ -6827,12 +6920,39 @@ def main():
         # the later clearing self-verdict is scope-consistent with the reviewed
         # head (unscoped or scoped to expected_sha): an off-head clear cannot
         # supersede an in-scope withholding.
-        if any(later_created > created
-               and any(t in CLEARING for t in later_tokens)
-               and (None in later_scopes or expected_sha in later_scopes)
-               for later_created, _n, later_reviewer, later_tokens, later_scopes, _lc, _lw, _lr in self_verdicts
-               if later_reviewer == self_reviewer):
+        # #217 D2: the later note must itself be a VALID clearing verdict —
+        # same strict classifier as the reviewer path. Any validity defect
+        # (qualified `PASS: pending checks`, `PASS because ...`, quoted/
+        # backticked token, multi-token/multi-scope/multi-condition-list) means
+        # NO supersession: the original withholding record stands, the merge
+        # stays refused naming the original note, and the defective note is
+        # surfaced on stderr instead of being silently dropped.
+        superseded = False
+        defective_supersedes = []
+        for later_created, later_note, later_reviewer, later_tokens, later_scopes, _lc, _lw, later_reason in self_verdicts:
+            if later_reviewer != self_reviewer or later_created <= created:
+                continue
+            if not any(t in CLEARING for t in later_tokens):
+                continue
+            if None not in later_scopes and expected_sha not in later_scopes:
+                continue
+            if later_reason is None:
+                superseded = True
+            else:
+                defective_supersedes.append(
+                    (later_note, later_reviewer, later_tokens, later_reason))
+        if superseded:
             continue
+        for defect_note, defect_reviewer, defect_tokens, defect_reason in defective_supersedes:
+            # Surface the defective candidate on stderr alongside the existing
+            # SELF_VERDICT echo contract; stdout stays a single refusal line
+            # (the classifier output contract is exact-line REFUSE).
+            print("SELF_VERDICT_DEFECTIVE",
+                  str(defect_note) if defect_note is not None else "unknown",
+                  defect_reviewer or "unknown",
+                  " ".join(defect_tokens) if defect_tokens else "ambiguous",
+                  defect_reason,
+                  file=sys.stderr)
         # #245 round 3 (Marcus 131264 must-fix 2): an ambiguous self-verdict note
         # (multi-token, multi-scope, or several CONDITIONAL records with
         # different condition lists) cannot be matched by the single-token /
@@ -6962,6 +7082,15 @@ cmd_mr_merge() {
         validate_agent "$sub_named" || return 1
         if [[ "$sub_named" == emma ]]; then
           echo "[ERROR] --substitute-reviewer refuses: the substitute reviewer cannot be the merge authority (emma). No merge attempted." >&2
+          return 1
+        fi
+        # #217 D1: non-roster names are not acceptable. validate_agent only
+        # checks the 12-agent identity list; the substitute requirement must
+        # resolve to a verdict-roster member (grace/maya/olivia/marcus/felix).
+        # Enforced here at parse AND again inside the gate against the
+        # API-reported MR author.
+        if ! is_verdict_substitute "$sub_named"; then
+          echo "[ERROR] --substitute-reviewer refuses: '$sub_named' is not a verdict-roster reviewer (valid: ${(j:, :)VERDICT_SUBSTITUTE_ROSTER}). No merge attempted." >&2
           return 1
         fi
         substitute_reviewer="$sub_named"
@@ -7194,17 +7323,23 @@ cmd_mr_merge() {
   fi
   # #190c/AC2 approvals + triggered-reviewer gate, run AFTER the verdict gate so
   # a clearing exact-head verdict (CLEARING record) can satisfy a triggered
-  # reviewer. The substitution is only ever the explicit merge-path flag; the
-  # ambient review-surface overrides are widen-only inside the gate.
+  # reviewer. The substitution is passed as the explicit flag-derived argv
+  # parameter (#217 D1) — never read from the environment; the gate refuses an
+  # ambient OELITE_SECURITY_REVIEWER_SUBSTITUTE that is not this flag value.
   gate_clearing_file=$(mktemp) || return 1
   printf '%s\n' "$verdict_verdict" | awk '$1 == "CLEARING" { print $2 }' > "$gate_clearing_file"
+  # #217 D1: the sanctioned value is passed explicitly as argv[6]; this export
+  # keeps the documented flag-derived channel in sync with it (the gate treats
+  # an ambient value that differs from the explicit parameter as poisoning and
+  # refuses). The merge path therefore can never honour an externally-injected
+  # substitute, and the unset below leaves no residue for later calls.
   export OELITE_SECURITY_REVIEWER_SUBSTITUTE="${substitute_reviewer:-}"
   # #190 AC4: the exception names at most ONE triggered reviewer whose
   # unavailability is waived for this merge. It is passed to the approvals gate
   # (which refuses any security-path exception and keeps the two-approval floor
   # intact) and never to the verdict gate, so a recorded withhold always wins.
   export OELITE_REVIEWER_EXCEPTION="${reviewer_exception:-}"
-  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file" "$gate_clearing_file")
+  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file" "$gate_clearing_file" "$substitute_reviewer")
   unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
   unset OELITE_REVIEWER_EXCEPTION
   # #190c: the gate may emit audit records alongside the decision; the merge is
