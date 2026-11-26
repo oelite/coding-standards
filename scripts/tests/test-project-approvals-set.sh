@@ -11,10 +11,12 @@
 #   * lowering-below-current warning
 #   * idempotent no-op when values already match
 #   * successful write + independent read-back, asserting the request shape:
-#     POST to the PROJECT EDIT endpoint /projects/<encoded> (NOT
+#     PUT to the PROJECT EDIT endpoint /projects/<encoded> (NOT
 #     /projects/<encoded>/approvals, which creates approval rules on this
-#     GitLab version — incident 133880) carrying BOTH approvals_before_merge
-#     and reset_approvals_on_push, with 200 OR 201 accepted as write-attempted
+#     GitLab version — incident 133880; and NOT POST /projects/<encoded>, which
+#     is not an edit route and returned HTTP 404 on every live repo during the
+#     #228 rollout) carrying BOTH approvals_before_merge and
+#     reset_approvals_on_push, with 200 OR 201 accepted as write-attempted
 #   * read-back mismatch / failure => nonzero exit, no success claim, and no
 #     settings change beyond the single refused write attempt
 #   * project-approval-rules: read-only listing shape (id, name,
@@ -22,7 +24,7 @@
 #     fail-closed on malformed rules evidence
 #   * token/response hygiene (no raw response or credential ever echoed)
 #
-# Transport is supplied by in-process api_get/api_post doubles; the full-CLI
+# Transport is supplied by in-process api_get/api_put doubles; the full-CLI
 # zero-request case uses shimmed `security`/`curl` marker files.
 #
 # Run from anywhere:
@@ -67,14 +69,17 @@ PA_WRITE_ENDPOINT="$TMPROOT/write.endpoint"
 PA_WRITE_PAYLOAD="$TMPROOT/write.payload"
 PA_MARKER='synthetic-sensitive-response'
 
-api_post() {
-  print -r -- "POST:$1" >> "$PA_CALL_LOG"
+# Working write double: the settings write is a PUT to the project edit
+# endpoint. POST is stubbed to fail — the settings write must never POST.
+api_put() {
+  print -r -- "PUT:$1" >> "$PA_CALL_LOG"
   print -r -- "$1" > "$PA_WRITE_ENDPOINT"
   print -r -- "${3:-}" > "$PA_WRITE_PAYLOAD"
   _API_STATUS="$(<"$PA_WRITE_HTTP")"
   _API_RESPONSE="$PA_MARKER"
   return 0
 }
+api_post() { print -r -- "POST:$1" >> "$PA_CALL_LOG"; return 99; }
 api_get() {
   print -r -- "GET:$1" >> "$PA_CALL_LOG"
   local n=0
@@ -90,7 +95,6 @@ api_get() {
   fi
   return 0
 }
-api_put() { print -r -- "PUT:$1" >> "$PA_CALL_LOG"; return 99; }
 get_pat() { print -r -- called >> "$PA_GETPAT_LOG"; print -r -- 'offline-paset-fixture'; }
 
 state_json() { # required reset
@@ -282,8 +286,8 @@ pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -eq 0 &&
       "$PA_WRITE_EP_VAL" == '/projects/fixture%2Fproject' &&
       "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":true}' &&
-      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject GET:/projects/fixture%2Fproject/approvals" ]]; then
-  pass 'E1 write goes to the project-edit endpoint with both fields, then read-back (GET POST GET)'
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject GET:/projects/fixture%2Fproject/approvals" ]]; then
+  pass 'E1 write goes to the project-edit endpoint with both fields, then read-back (GET PUT GET)'
 else
   fail "E1 (rc=$RC endpoint=[$PA_WRITE_EP_VAL] payload=[$PA_WRITE_PL_VAL] seq=[$(call_seq)] out=$OUT)"
 fi
@@ -315,10 +319,20 @@ pa_run oelite/helios/kortex emma --required 2 --reset-on-push true
 pa_prepare; set_preflight 0 false; set_readback 2 true; set_write_http 201
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -eq 0 && "$OUT" == *'[READBACK] approvals_before_merge=2 (verified)'* &&
-      "$(grep -c '^POST:' "$PA_CALL_LOG")" == 1 ]]; then
+      "$(grep -c '^PUT:' "$PA_CALL_LOG")" == 1 ]]; then
   pass 'E6 HTTP 201 is accepted as write-accepted and still verified by read-back'
 else
   fail "E6 (rc=$RC out=$OUT)"
+fi
+# Issue #228 rollout incident mirror: the live settings write used the POST
+# verb against the project edit endpoint (HTTP 404 on every repo). The success
+# path must carry exactly one PUT and zero POST calls.
+pa_prepare; set_preflight 0 false; set_readback 2 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -eq 0 && "$(grep -c '^PUT:' "$PA_CALL_LOG")" == 1 && "$(grep -c '^POST:' "$PA_CALL_LOG")" == 0 ]]; then
+  pass 'E7 #228 incident mirror: settings write is PUT (project edit), never POST'
+else
+  fail "E7 (rc=$RC seq=[$(call_seq)] out=$OUT)"
 fi
 
 print "\nPart F — lowering warning and idempotent no-op"
@@ -348,7 +362,7 @@ print "\nPart G — failed or mismatched read-back exits nonzero"
 pa_prepare; set_preflight 0 false; set_readback 1 true
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* && "$OUT" != *'[OK] project-approvals-set'* ]] && \
-     [[ $(grep -c '^POST:' "$PA_CALL_LOG") -eq 1 ]] && \
+     [[ $(grep -c '^PUT:' "$PA_CALL_LOG") -eq 1 ]] && \
      [[ "$(cat "$PA_PREFLIGHT")" == '{"approvals_required": 0, "reset_approvals_on_push": false}' ]]; then
   pass 'G1 read-back mismatch exits nonzero with no success claim, exactly one write attempt, and fixture settings unchanged (zero settings change)'
 else
@@ -367,7 +381,7 @@ pa_run fixture/project emma --required 2 --reset-on-push true
 pa_prepare; set_preflight 0 false; set_write_http 403
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -ne 0 && "$OUT" == *'write: HTTP 403'* && "$OUT" == *'NOT verified'* &&
-      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject" ]]; then
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject" ]]; then
   pass 'G4 write failure exits nonzero and skips the read-back'
 else
   fail "G4 (rc=$RC seq=[$(call_seq)] out=$OUT)"
@@ -379,7 +393,7 @@ pa_prepare; set_preflight 0 false; set_readback 0 false; set_write_http 201
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* &&
       "$OUT" != *'[OK] project-approvals-set'* && "$(cat "$PA_READBACK")" == '{"approvals_required": 0, "reset_approvals_on_push": false}' &&
-      $(grep -c '^POST:' "$PA_CALL_LOG") -eq 1 ]]; then
+      $(grep -c '^PUT:' "$PA_CALL_LOG") -eq 1 ]]; then
   pass 'G5 incident mirror: 201 accepted, unchanged settings caught by read-back (nonzero, zero settings change)'
 else
   fail "G5 (rc=$RC out=$OUT)"
@@ -389,7 +403,7 @@ for code in 202 204; do
   pa_prepare; set_preflight 0 false; set_readback 2 true; set_write_http "$code"
   pa_run fixture/project emma --required 2 --reset-on-push true
   if [[ $RC -ne 0 && "$OUT" == *"write: HTTP $code"* && "$OUT" == *'NOT verified'* &&
-        "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject" ]]; then
+        "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject" ]]; then
     pass "G6 write HTTP $code is not an accepted status (nonzero, no read-back)"
   else
     fail "G6/$code (rc=$RC seq=[$(call_seq)] out=$OUT)"
