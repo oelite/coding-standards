@@ -6444,13 +6444,24 @@ def main():
             # #196: an author who is also on the reviewer roster cannot be the
             # consenting reviewer for their own MR (#238: grace.phanes authored
             # and cleared the same MR). Their statements neither clear nor
-            # withhold; they are reported so the attempt is visible, and the
-            # reviewer-coverage gate requires independent exact-head approvals.
+            # withhold AS CONSENT; they are reported so the attempt is visible,
+            # and the reviewer-coverage gate requires independent exact-head
+            # approvals.
+            # #196 scope (#245 round 2, Grace 130987): a self-verdict obeys the
+            # same scope rule as a reviewer verdict — a scoped self-verdict
+            # binds only the named head, a scope-less one binds every head. A
+            # self-verdict whose statements are all scoped to other heads does
+            # not bind the reviewed head, so it neither blocks nor clears here
+            # (fixes the fail-open supersede AND the symmetric over-refusal).
+            scopes = {sha for _t, sha, _c, _r in records}
+            if expected_sha not in scopes and None not in scopes:
+                continue
             tokens_seen = sorted({token for token, _s, _c, _r in records if token})
             withholding = any(token in WITHHOLDING for token, _s, _c, _r in records)
             conditions = next((c for t, _s, c, _r in records if t == "CONDITIONAL" and c), None)
             self_verdicts.append((created, note_id, reviewer,
-                                  tuple(tokens_seen), conditions, withholding))
+                                  tuple(tokens_seen), frozenset(scopes),
+                                  conditions, withholding))
             continue
         scopes = {sha for _t, sha, _c, _r in records}
         if len(scopes) == 1 and None not in scopes and expected_sha not in scopes:
@@ -6473,7 +6484,7 @@ def main():
         latest[reviewer] = (created, note_id, token, conditions, reason, text)
 
     def emit_self_verdicts():
-        for _c, self_note, self_reviewer, self_tokens, _cond, _withholding in self_verdicts:
+        for _c, self_note, self_reviewer, self_tokens, _scopes, _cond, _withholding in self_verdicts:
             print("SELF_VERDICT",
                   str(self_note) if self_note is not None else "unknown",
                   self_reviewer or "unknown",
@@ -6523,15 +6534,21 @@ def main():
     # Condition A (#196, Emma 130446): a WITHHOLDING self-verdict blocks the
     # merge unless a LATER emma-authored override note clears that specific
     # note at the exact reviewed head. Clearing self-verdicts never block.
-    for created, self_note, self_reviewer, self_tokens, self_conditions, withholding in self_verdicts:
+    for created, self_note, self_reviewer, self_tokens, self_scopes, self_conditions, withholding in self_verdicts:
         if not withholding:
             continue
-        # Latest wins within the author's own self-verdict notes: a later
-        # clearing self-verdict supersedes an earlier withholding one, exactly
-        # as for any reviewer's notes.
+        # Defensive re-check: an off-head self-verdict does not bind the
+        # reviewed head (already dropped at collection, kept for clarity).
+        if None not in self_scopes and expected_sha not in self_scopes:
+            continue
+        # Latest wins within the author's own self-verdict notes, but ONLY when
+        # the later clearing self-verdict is scope-consistent with the reviewed
+        # head (unscoped or scoped to expected_sha): an off-head clear cannot
+        # supersede an in-scope withholding.
         if any(later_created > created
                and any(t in CLEARING for t in later_tokens)
-               for later_created, _n, later_reviewer, later_tokens, _lc, _lw in self_verdicts
+               and (None in later_scopes or expected_sha in later_scopes)
+               for later_created, _n, later_reviewer, later_tokens, later_scopes, _lc, _lw in self_verdicts
                if later_reviewer == self_reviewer):
             continue
         cleared = False

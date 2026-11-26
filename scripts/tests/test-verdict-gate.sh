@@ -1219,6 +1219,46 @@ else
   fail "C6 got: $OUT"
 fi
 
+# C18 (Grace !245 130987, scope — fail-open direction): a later CLEARING
+# self-verdict scoped to a DIFFERENT SHA cannot supersede a withholding
+# self-verdict that binds the reviewed head (unscoped = binds every head).
+F=$(fixture "$(note 280 2026-11-25T22:41:00Z grace.phanes '## HOLD')" \
+            "$(note 281 2026-11-25T22:50:00Z grace.phanes "## PASS at $OLD_SHA")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict_self_author_withheld 280 grace HOLD' \
+  "C18 off-head clearing self-verdict does NOT clear the reviewed-head withholding"
+
+# C19 (Grace !245 130987, scope — over-refusal direction): a WITHHOLDING
+# self-verdict scoped to a DIFFERENT SHA does not bind the reviewed head, so
+# it must not block a merge at that head.
+F=$(fixture "$(note 282 2026-11-25T22:42:00Z grace.phanes "## HOLD at $OLD_SHA")")
+gate_allows "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  "C19 off-head withholding self-verdict does NOT block the reviewed head"
+
+# C20 (Grace !245 130987, scope — binds every head): a scope-less withholding
+# self-verdict blocks, and is superseded ONLY by a later scope-less clear at
+# the same head. Both disclosure records remain surfaced.
+F=$(fixture "$(note 283 2026-11-25T22:43:00Z grace.phanes '## HOLD')" \
+            "$(note 284 2026-11-25T22:51:00Z grace.phanes '## PASS')")
+OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'SELF_VERDICT 283 grace HOLD'* && "$OUT" == *'SELF_VERDICT 284 grace PASS'* ]]; then
+  pass "C20 scope-less HOLD then scope-less PASS proceeds (scope-less binds every head)"
+else
+  fail "C20 got: $OUT"
+fi
+
+# C21 (Grace !245 130987, scope — same-head clear): a later clearing
+# self-verdict scoped to the REVIEWED head also supersedes the scope-less
+# withholding (scope-consistent supersede).
+F=$(fixture "$(note 285 2026-11-25T22:44:00Z grace.phanes '## HOLD')" \
+            "$(note 286 2026-11-25T22:52:00Z grace.phanes "## PASS at $REVIEWED_SHA")")
+OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT" == PROCEED* ]]; then
+  pass "C21 later same-head clearing self-verdict supersedes the scope-less withholding"
+else
+  fail "C21 got: $OUT"
+fi
+
 # C7 (#188 unchanged): the author's withheld-PHRASE prose is status reporting,
 # not a verdict record — no refusal, no SELF_VERDICT marker.
 F=$(fixture "$(note 274 2026-11-25T22:06:00Z grace.phanes 'Approval withheld on CI: pipeline pending.')")
