@@ -2464,6 +2464,160 @@ print("Total: " + str(len(mrs)) + " open MR(s)")
 '
 }
 
+cmd_mr_upload() {
+  # Uploads evidence artifacts to a GitLab project and prints their markdown
+  # links for embedding in an MR/issue note. GitLab has no note-attachment
+  # primitive: uploads go through the project uploads endpoint (multipart),
+  # which is the only sanctioned way to attach files to a note.
+  #
+  # Security posture (issue #213 — PAT-scoped verb):
+  #   * The credential is used ONLY in the PRIVATE-TOKEN request header and is
+  #     never echoed to stdout/stderr; response bodies are never dumped.
+  #   * The request MUST target the uploads API of the exact project named on
+  #     the command line: the project path is validated as a namespaced path
+  #     without "."/".." segments and every "/" is percent-encoded, so the
+  #     verb cannot reach a different project, namespace, or API surface.
+  #   * The returned markdown is validated to be exactly one image/link
+  #     construct whose target is an http(s) or site-relative URL, and the
+  #     credential/header material must not appear in it; anything else
+  #     fails closed.
+  #   * Non-2xx HTTP and transport failures fail closed: no retry, no
+  #     fallback, no partial markdown emission.
+  # Usage: mr-upload <project-path> <agent> <file>...
+  # Per-file size cap: OELITE_MR_UPLOAD_MAX_MB (default 50 MB).
+  if (( $# < 3 )) || [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    echo "[ERROR] Usage: mr-upload <project-path> <agent> <file>... [--help]" >&2
+    echo "        Uploads evidence artifacts to the named project via the uploads API" >&2
+    echo "        and prints markdown links for embedding in an MR/issue note." >&2
+    echo "        Per-file cap: \$OELITE_MR_UPLOAD_MAX_MB (default 50 MB)." >&2
+    return 1
+  fi
+
+  local project_path="$1" agent="$2"
+  shift 2
+
+  validate_agent "$agent" || return 1
+
+  if [[ ! "$project_path" =~ '^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$' ]]; then
+    echo "[ERROR] mr-upload requires a namespaced project path (e.g. oelite/<family>/<repo>)." >&2
+    return 1
+  fi
+  local seg
+  for seg in ${(s:/:)project_path}; do
+    if [[ "$seg" == "." || "$seg" == ".." ]]; then
+      echo "[ERROR] mr-upload refuses path-traversal segments in the project path (fail closed)." >&2
+      return 1
+    fi
+  done
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path")
+  # EXPLICIT ENDPOINT GUARD (issue #213): after encoding, the project path
+  # must contain no literal "/" — otherwise the request could address a
+  # different path or namespace than the named project.
+  if [[ "$encoded_path" == */* ]]; then
+    echo "[ERROR] mr-upload endpoint guard tripped: project path was not fully encoded; refusing to send credentials (fail closed)." >&2
+    return 1
+  fi
+  pat=$(get_pat "$agent")
+  [[ -n "$pat" ]] || { echo "[ERROR] PAT is empty; refusing to upload (fail closed)." >&2; return 1; }
+
+  local max_mb="${OELITE_MR_UPLOAD_MAX_MB:-50}"
+  if [[ ! "$max_mb" =~ '^[1-9][0-9]*$' ]]; then
+    echo "[ERROR] OELITE_MR_UPLOAD_MAX_MB must be a positive integer (got '$max_mb')." >&2
+    return 1
+  fi
+  local max_bytes=$(( max_mb * 1024 * 1024 ))
+
+  # Validate EVERY file before any network call: a bad input never results in
+  # a partial upload. Reject paths that curl's --form parser would mis-handle
+  # (";" separates form parameters, '"' quoting, CR/LF injection) and the
+  # stdin convention "-" (curl would read the request from stdin instead of
+  # the file).
+  local f size_bytes
+  for f in "$@"; do
+    if [[ -z "$f" || "$f" == *";"* || "$f" == *'"'* || "$f" == *$'\n'* || "$f" == *$'\r'* ]]; then
+      echo "[ERROR] Refusing empty or unsafe upload path: '$f' (paths may not contain ';', '\"', CR or LF)." >&2
+      return 1
+    fi
+    if [[ "${f:t}" == "-" ]]; then
+      echo "[ERROR] Refusing upload path that curl would read from stdin: '$f'." >&2
+      return 1
+    fi
+    if [[ ! -f "$f" || ! -r "$f" ]]; then
+      echo "[ERROR] Not a readable file: $f" >&2
+      return 1
+    fi
+    size_bytes=$(wc -c < "$f" | tr -d '[:space:]')
+    if [[ ! "$size_bytes" =~ '^[0-9]+$' ]] || (( size_bytes > max_bytes )); then
+      echo "[ERROR] Upload of $f refused: ${size_bytes:-unknown} bytes exceeds the ${max_mb} MB cap (raise OELITE_MR_UPLOAD_MAX_MB to override)." >&2
+      return 1
+    fi
+  done
+
+  local endpoint="$OELITE_GITLAB_API/projects/$encoded_path/uploads"
+  # The endpoint guard is the security contract of this verb: the uploads API
+  # of the exact named project, or nothing is sent.
+  if [[ "$endpoint" != "$OELITE_GITLAB_API/projects/"*"/uploads" ]]; then
+    echo "[ERROR] mr-upload endpoint guard tripped: unexpected upload URL shape; refusing to send credentials (fail closed)." >&2
+    return 1
+  fi
+
+  local file body http_status curl_rc markdown sane_url sane_rc links=""
+  for file in "$@"; do
+    body=$(mktemp) || return 1
+    curl_rc=0
+    http_status=$(curl -q -sS -w "%{http_code}" -o "$body" \
+      --header "PRIVATE-TOKEN: $pat" \
+      --form "file=@$file" \
+      "$endpoint") || curl_rc=$?
+    if (( curl_rc != 0 )); then
+      echo "[ERROR] Upload of $file failed at transport level (curl rc=$curl_rc); no upload confirmed (fail closed)." >&2
+      rm -f "$body"
+      return 1
+    fi
+    if [[ "$http_status" != "201" && "$http_status" != "200" ]]; then
+      echo "[ERROR] Upload of $file failed (HTTP $http_status); refusing to emit markdown (fail closed)." >&2
+      api_error_hint "$http_status" "$project_path"
+      rm -f "$body"
+      return 1
+    fi
+    markdown=$(json_get "markdown" "" < "$body")
+    rm -f "$body"
+    if [[ -z "$markdown" ]]; then
+      echo "[ERROR] Upload response had no markdown for $file (fail closed)." >&2
+      return 1
+    fi
+    # Sanitize: exactly one image/link construct whose target is an http(s) or
+    # site-relative URL. No token, no header material, no response-body text.
+    sane_rc=0
+    sane_url=$(printf '%s' "$markdown" | python3 -c '
+import re, sys
+md = sys.stdin.read().strip()
+m = re.fullmatch(r"!?\[[^][]*\]\(([^()<>\s]+)\)", md)
+if not m:
+    sys.exit(3)
+url = m.group(1)
+if not (url.startswith("/") or url.startswith("http://") or url.startswith("https://")):
+    sys.exit(4)
+sys.stdout.write(url)
+') || sane_rc=$?
+    if (( sane_rc != 0 )); then
+      echo "[ERROR] Upload response markdown failed sanitization for $file (code $sane_rc); refusing to emit (fail closed)." >&2
+      return 1
+    fi
+    if [[ "$markdown" == *"$pat"* || "$markdown" == *"PRIVATE-TOKEN"* ]]; then
+      echo "[ERROR] Upload response markdown contained credential/header material for $file; refusing to emit (fail closed)." >&2
+      return 1
+    fi
+    links="$links$markdown"$'\n'
+    echo "[OK] Uploaded $file → $markdown"
+  done
+
+  echo "---MARKDOWN---"
+  printf '%s' "$links"
+}
+
 cmd_mr_comment() {
   local project_path="$1"
   local mr_iid="$2"
@@ -8438,6 +8592,17 @@ COMMANDS:
     Post a comment on a merge request as the specified agent.
     Example: oelite-gitlab.sh mr-comment uranus/origin-auth 15 grace "Use auto-discovery"
 
+  mr-upload <project-path> <agent> <file>...
+    Upload evidence artifacts to the named project's uploads API and print the
+    returned markdown links for embedding in an MR/issue note. The credential
+    is sent only as a request header and is never echoed; response bodies are
+    never dumped. The project path must be namespaced (oelite/<family>/<repo>)
+    and the endpoint is locked to that project's uploads API. Non-2xx HTTP and
+    transport failures fail closed, and the returned markdown is sanitized to a
+    single link/image with an http(s) or site-relative URL. Per-file cap:
+    $OELITE_MR_UPLOAD_MAX_MB (default 50 MB).
+    Example: oelite-gitlab.sh mr-upload uranus/orion ethan /tmp/evidence.png
+
   mr-note-edit <project-path> <mr-iid> <agent> <note-id> <message>
     Author-only replacement of a merge-request note body (extended operation).
     GitLab enforces that only the note's author may edit it; agent PATs bind
@@ -8861,6 +9026,7 @@ case "$command" in
   mr-create)      cmd_mr_create "$@" ;;
   mr-list)        cmd_mr_list "$@" ;;
   mr-comment)     cmd_mr_comment "$@" ;;
+  mr-upload)      cmd_mr_upload "$@" ;;
   mr-note-edit)   cmd_mr_note_edit "$@" ;;
   mr-approve)     cmd_mr_approve "$@" ;;
   mr-unapprove)   cmd_mr_unapprove "$@" ;;
