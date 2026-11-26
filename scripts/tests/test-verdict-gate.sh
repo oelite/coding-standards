@@ -2781,15 +2781,29 @@ PY
 }
 
 # Fixtures:
-#  follow   — page 1 full (100 notes) + page 2 with one NEWEST marker note.
-#  overflow — every page full (100 notes x 10 pages = the 1000-note bound).
-#  single   — page 1 with 3 notes (single-page, must stay byte-identical).
-#  explicit — page 2 holds one marker; used for --page 2.
+#  follow     — page 1 full (100 notes) + page 2 with one NEWEST marker note.
+#  overflow   — every page full (100 notes x 10 pages = the 1000-note bound).
+#  single     — page 1 with 3 notes (single-page, must stay byte-identical).
+#  explicit   — page 2 holds one marker; used for --page 2.
+#  complete10 — 9 FULL pages + a SHORT page 10 (903 notes): a COMPLETE read
+#               whose ordering must be page 1→10 (Grace !261 critical fix).
+#  overflow10 — all 10 pages full: overflow record AND page 1→10 order.
+#  httpfail   — notes GET returns 404; diagnostics must be restored.
 notes_page_fixture "$NOTES_PAGE_DIR/follow-1.json" 100 1 "follow"
 notes_page_fixture "$NOTES_PAGE_DIR/follow-2.json" 1 5000 "NEWEST-MARKER"
 notes_page_fixture "$NOTES_PAGE_DIR/overflow-1.json" 100 1 "overflow"
 notes_page_fixture "$NOTES_PAGE_DIR/single-1.json" 3 1 "single"
 notes_page_fixture "$NOTES_PAGE_DIR/explicit-2.json" 1 9000 "PAGE2-MARKER"
+notes_page_fixture "$NOTES_PAGE_DIR/httpfail.json" 1 1 "unused"
+integer _hp_i=0
+for (( _hp_i = 1; _hp_i <= 9; _hp_i++ )); do
+  notes_page_fixture "$NOTES_PAGE_DIR/complete10-$_hp_i.json" 100 $(( (_hp_i - 1) * 100 )) "PAGE${_hp_i}MARKER"
+done
+notes_page_fixture "$NOTES_PAGE_DIR/complete10-10.json" 3 900 "PAGE10MARKER"
+for (( _hp_i = 1; _hp_i <= 10; _hp_i++ )); do
+  notes_page_fixture "$NOTES_PAGE_DIR/overflow10-$_hp_i.json" 100 $(( (_hp_i - 1) * 100 )) "PAGE${_hp_i}MARKER"
+done
+unset _hp_i
 
 NOTES_SCENARIO=""
 
@@ -2810,12 +2824,41 @@ api_get() {
       if (( page == 1 )); then _API_RESPONSE="$(<"$NOTES_PAGE_DIR/single-1.json")"; else _API_RESPONSE='[]'; fi ;;
     explicit)
       if (( page == 2 )); then _API_RESPONSE="$(<"$NOTES_PAGE_DIR/explicit-2.json")"; else _API_RESPONSE='[]'; fi ;;
+    complete10|overflow10)
+      if [[ -f "$NOTES_PAGE_DIR/${NOTES_SCENARIO}-$page.json" ]]; then
+        _API_RESPONSE="$(<"$NOTES_PAGE_DIR/${NOTES_SCENARIO}-$page.json")"
+      else
+        _API_RESPONSE='[]'
+      fi ;;
+    httpfail)
+      _API_STATUS=404
+      _API_RESPONSE='{"message":"404 notes not found"}'
+      return 0 ;;
     *) _API_RESPONSE='[]' ;;
   esac
   _API_STATUS=200
   return 0
 }
 get_pat() { print -r -- 'stub-token'; }
+
+# Marker-order probe: extracts the character offset of each PAGE<i>MARKER body
+# prefix and prints "ordered", "out-of-order" or "missing-<page>". Page-marker
+# positions increasing strictly = the rendered view is chronological.
+notes_marker_order() {
+  print -r -- "$1" | python3 -c '
+import re, sys
+text = sys.stdin.read()
+positions = []
+for i in range(1, 11):
+    match = re.search(r"PAGE%dMARKER" % i, text)
+    if match is None:
+        print("missing-%d" % i)
+        sys.exit(0)
+    positions.append(match.start())
+ordered = all(positions[k] < positions[k + 1] for k in range(len(positions) - 1))
+print("ordered" if ordered else "out-of-order")
+'
+}
 
 notes_run_mr() { : > "$NOTES_CALL_LOG"; RC=0; OUT=$(cmd_mr_notes "$@" 2>&1) || RC=$?; }
 notes_run_issue() { : > "$NOTES_CALL_LOG"; RC=0; OUT=$(cmd_issue_notes "$@" 2>&1) || RC=$?; }
@@ -2904,6 +2947,59 @@ if [[ $RC -eq 0 && "$OUT" == *'single note-1'* && "$OUT" == *'Notes total: 3 not
   pass "H7 --all on a single page reports totals without an overflow record"
 else
   fail "H7 got rc=$RC out=$OUT"
+fi
+
+# H8 (Grace !261 critical): a COMPLETE 10-page read (9 full pages + a short
+# page 10) must render CHRONOLOGICALLY — page 1→10 marker order — with the
+# "(complete)" footer and NO overflow record. A lexicographic page-*.json glob
+# would sort page-10 between page-1 and page-2.
+NOTES_SCENARIO=complete10
+notes_run_mr oelite/test/project 993 emma
+h8_order=$(notes_marker_order "$OUT")
+if [[ $RC -eq 0 && "$h8_order" == "ordered" ]] &&
+   [[ "$OUT" == *'Notes total: 903 notes across 10 page(s) (complete)'* ]] &&
+   [[ "$OUT" != *'[NOTES-OVERFLOW]'* && "$OUT" != *'TRUNCATED'* ]] &&
+   [[ "$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG")" -eq 10 ]] &&
+   ! grep -qE 'notes\?per_page=100&page=1[1-9]' "$NOTES_CALL_LOG"; then
+  pass "H8 complete 10-page read: page 1→10 chronological order, complete footer, no overflow"
+else
+  fail "H8 got rc=$RC order=$h8_order pages=$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG") out_tail=${OUT[-300,-1]}"
+fi
+
+# H9 (Grace !261 critical): the truncated 10-page read is ALSO ordered — the
+# overflow record is loud AND the rendered sequence is still page 1→10.
+NOTES_SCENARIO=overflow10
+notes_run_mr oelite/test/project 992 emma
+h9_order=$(notes_marker_order "$OUT")
+if [[ $RC -eq 0 && "$h9_order" == "ordered" ]] &&
+   [[ "$OUT" == *'[NOTES-OVERFLOW]'* && "$OUT" == *'TRUNCATED'* ]] &&
+   [[ "$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG")" -eq 10 ]]; then
+  pass "H9 truncated 10-page read: overflow record emitted AND page 1→10 order preserved"
+else
+  fail "H9 got rc=$RC order=$h9_order pages=$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG") out_tail=${OUT[-300,-1]}"
+fi
+
+# H10 (defect 2): --all and --page N together are an explicit refusal with a
+# clear message — never a silent precedence — and no request is made.
+NOTES_SCENARIO=follow
+notes_run_mr oelite/test/project 995 emma --all --page 2
+if [[ $RC -ne 0 && "$OUT" == *'--all and --page are mutually exclusive'* ]] &&
+   [[ ! -s "$NOTES_CALL_LOG" ]]; then
+  pass "H10 --all + --page is an explicit refusal before any request"
+else
+  fail "H10 got rc=$RC calls=$(cat "$NOTES_CALL_LOG" 2>/dev/null) out=$OUT"
+fi
+
+# H11 (defect 3): a notes fetch failure restores the diagnostic context — the
+# error line, the api_error_hint for the status, and the raw response echo.
+NOTES_SCENARIO=httpfail
+notes_run_mr oelite/test/project 994 emma
+if [[ $RC -ne 0 && "$OUT" == *'Failed to fetch notes for MR !994 (HTTP 404)'* ]] &&
+   [[ "$OUT" == *'[HINT] 404 usually means the resource is private/inaccessible'* ]] &&
+   [[ "$OUT" == *'{"message":"404 notes not found"}'* ]]; then
+  pass "H11 fetch failure restores status hint + raw response echo (diagnostics)"
+else
+  fail "H11 got rc=$RC out=$OUT"
 fi
 
 print ""

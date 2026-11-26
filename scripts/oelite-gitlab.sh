@@ -1141,7 +1141,6 @@ print(i.get("description", "(no description)"))
 NOTES_PAGE_SIZE=100
 NOTES_PAGE_CAP=10
 NOTES_PAGE_BOUND=$(( NOTES_PAGE_SIZE * NOTES_PAGE_CAP ))
-NOTES_FETCH_ERROR=""
 
 notes_print_json() {
   printf '%s\n' "$1" | python3 -c '
@@ -1194,12 +1193,13 @@ print(len(data) if isinstance(data, list) else -1)
 # byte-identical single-page transport); later pages request "&page=N" on "$1".
 # Echoes "<pages> <total> <overflow>": pages counts non-empty pages, total the
 # notes read, and overflow=1 when the bound was hit with a full final page
-# (truncated evidence — later notes may exist). Returns non-zero on any
-# transport/HTTP/malformed failure, setting NOTES_FETCH_ERROR.
+# (truncated evidence — later notes may exist). On failure it emits the error
+# line, the api_error_hint and the raw response body to stderr (diagnostics
+# live in THIS scope, where _API_STATUS/_API_RESPONSE are populated) and
+# returns non-zero. $5 subject label, $6 project path (diagnostic context).
 notes_fetch_paginated() {
-  local base_endpoint="$1" pat="$2" out_dir="$3" first_url="$4"
+  local base_endpoint="$1" pat="$2" out_dir="$3" first_url="$4" subject="$5" project_path="${6:-}"
   local page=1 total=0 pages=0 count overflow=0 url page_file
-  NOTES_FETCH_ERROR=""
   while (( page <= NOTES_PAGE_CAP )); do
     if (( page == 1 )); then
       url="$first_url"
@@ -1207,14 +1207,27 @@ notes_fetch_paginated() {
       url="$base_endpoint?per_page=$NOTES_PAGE_SIZE&page=$page&sort=asc&order_by=created_at"
     fi
     if ! api_get "$url" "$pat" || [[ "$_API_STATUS" != "200" ]]; then
-      NOTES_FETCH_ERROR="$_API_STATUS"
+      # Grace !261 finding (minor): restore the diagnostics the old
+      # cmd_mr_notes/cmd_issue_notes printed — status hint + raw response echo.
+      echo "[ERROR] Failed to fetch notes for $subject (HTTP ${_API_STATUS:-unknown})" >&2
+      api_error_hint "${_API_STATUS:-000}" "$project_path"
+      if [[ -n "$_API_RESPONSE" ]]; then
+        echo "$_API_RESPONSE" >&2
+      fi
       return 1
     fi
     page_file="$out_dir/page-$page.json"
     printf '%s' "$_API_RESPONSE" > "$page_file"
+    # Grace !261 finding (critical): the renderer must concatenate pages in
+    # NUMERIC page order (1..N). A lexicographic `page-*.json` glob sorts
+    # page-10 between page-1 and page-2, so a complete 10-page read would
+    # render out of chronological order while the footer claims "(complete)".
+    # The fetch order is therefore recorded explicitly here and consumed as an
+    # ordered list by the renderer — never via glob expansion.
+    print -r -- "$page" >> "$out_dir/pages.txt"
     count=$(notes_page_count "$_API_RESPONSE")
     if [[ ! "$count" =~ ^[0-9]+$ ]]; then
-      NOTES_FETCH_ERROR="malformed"
+      echo "[ERROR] Notes response for $subject was malformed; refusing to render a partial view (fail closed)." >&2
       return 1
     fi
     if (( count > 0 )); then
@@ -1260,13 +1273,19 @@ print(json.dumps(merged))
 #   $4 agent
 #   $5 explicit-page value ("" = paginate to the bound; N = page N only)
 #   $6 want_all (1 = explicit full-history request; forces the totals footer)
+#   $7 project path (diagnostic context for api_error_hint)
 # Prints the notes in today's shape, then (only when pagination exceeded one
 # page, the bound was hit, or --all was given) a totals footer and a loud
 # overflow record.
 notes_read_and_print() {
-  local subject="$1" first_url="$2" base_endpoint="$3" agent="$4" want_page="$5" want_all="${6:-0}"
+  local subject="$1" first_url="$2" base_endpoint="$3" agent="$4" want_page="$5" want_all="${6:-0}" project_path="${7:-}"
   local pat
   pat=$(get_pat "$agent")
+
+  if [[ -n "$want_page" && "$want_all" == 1 ]]; then
+    echo "[ERROR] --all and --page are mutually exclusive: use --all for the full bounded history or --page N (1..$NOTES_PAGE_CAP) for a single explicit page." >&2
+    return 1
+  fi
 
   if [[ -n "$want_page" ]]; then
     if [[ ! "$want_page" =~ ^[1-9][0-9]*$ ]] || (( want_page > NOTES_PAGE_CAP )); then
@@ -1276,6 +1295,10 @@ notes_read_and_print() {
     api_get "$base_endpoint?per_page=$NOTES_PAGE_SIZE&page=$want_page&sort=asc&order_by=created_at" "$pat"
     if [[ "$_API_STATUS" != "200" ]]; then
       echo "[ERROR] Failed to fetch notes for $subject (HTTP $_API_STATUS)" >&2
+      api_error_hint "$_API_STATUS" "$project_path"
+      if [[ -n "$_API_RESPONSE" ]]; then
+        echo "$_API_RESPONSE" >&2
+      fi
       return 1
     fi
     notes_print_json "$_API_RESPONSE"
@@ -1286,17 +1309,29 @@ notes_read_and_print() {
 
   local out_dir result
   out_dir=$(mktemp -d)
-  if ! result=$(notes_fetch_paginated "$base_endpoint" "$pat" "$out_dir" "$first_url"); then
+  if ! result=$(notes_fetch_paginated "$base_endpoint" "$pat" "$out_dir" "$first_url" "$subject" "$project_path"); then
+    # The helper already emitted the error line, api_error_hint and raw echo
+    # to stderr (diagnostics restored for Grace !261 finding, minor).
     rm -rf "$out_dir"
-    echo "[ERROR] Failed to fetch notes for $subject (HTTP ${NOTES_FETCH_ERROR:-unknown})" >&2
     return 1
   fi
   local pages total overflow
   pages="${result[(ws: :)1]}"
   total="${result[(ws: :)2]}"
   overflow="${result[(ws: :)3]}"
+  # Build the ordered file list from the explicit fetch-order index (1..N),
+  # never from lexicographic glob expansion (Grace !261 critical fix).
+  local -a page_args page_numbers
+  page_args=()
+  page_numbers=("${(f)$(<"$out_dir/pages.txt")}")
+  if (( ${#page_numbers[@]} > 0 )); then
+    local p
+    for p in "${page_numbers[@]}"; do
+      page_args+=("$out_dir/page-$p.json")
+    done
+  fi
   local combined
-  if ! combined=$(notes_concat_pages "$out_dir"/page-*.json); then
+  if ! combined=$(notes_concat_pages "${page_args[@]}"); then
     rm -rf "$out_dir"
     echo "[ERROR] Notes response for $subject was malformed; refusing to render a partial view (fail closed)." >&2
     return 1
@@ -1347,7 +1382,7 @@ cmd_mr_notes() {
   # --all is an explicit full-history request of the same bounded pagination
   # (it only adds the totals footer, so a single page stays complete either way).
   local first_url="$base?per_page=$NOTES_PAGE_SIZE&sort=asc&order_by=created_at"
-  notes_read_and_print "MR !$mr_iid" "$first_url" "$base" "$agent" "$want_page" "$want_all"
+  notes_read_and_print "MR !$mr_iid" "$first_url" "$base" "$agent" "$want_page" "$want_all" "$project_path"
 }
 
 cmd_issue_notes() {
@@ -1385,7 +1420,7 @@ cmd_issue_notes() {
   # --all is an explicit full-history request of the same bounded pagination
   # (it only adds the totals footer, so a single page stays complete either way).
   local first_url="$base?per_page=$NOTES_PAGE_SIZE&sort=asc&order_by=created_at&page=1"
-  notes_read_and_print "issue #$iid" "$first_url" "$base" "$agent" "$want_page" "$want_all"
+  notes_read_and_print "issue #$iid" "$first_url" "$base" "$agent" "$want_page" "$want_all" "$project_path"
 }
 
 cmd_issue_create() {
