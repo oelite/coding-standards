@@ -1,5 +1,6 @@
 #!/usr/bin/env zsh
-# Offline suite for the #190 AC3 `project-approvals-set` floor command.
+# Offline suite for the #190 AC3 `project-approvals-set` floor command and the
+# read-only `project-approval-rules` listing (incident #190 note 133880).
 #
 # Covers, with NO network access and NO live project mutation:
 #   * argument/usage validation (rejected before any credential or transport)
@@ -9,9 +10,16 @@
 #   * --required 0 guard and the --i-understand-ungoverned override
 #   * lowering-below-current warning
 #   * idempotent no-op when values already match
-#   * successful write + independent read-back, asserting the request shape
-#     carries BOTH approvals_before_merge and reset_approvals_on_push
-#   * read-back mismatch / failure => nonzero exit and no success claim
+#   * successful write + independent read-back, asserting the request shape:
+#     POST to the PROJECT EDIT endpoint /projects/<encoded> (NOT
+#     /projects/<encoded>/approvals, which creates approval rules on this
+#     GitLab version — incident 133880) carrying BOTH approvals_before_merge
+#     and reset_approvals_on_push, with 200 OR 201 accepted as write-attempted
+#   * read-back mismatch / failure => nonzero exit, no success claim, and no
+#     settings change beyond the single refused write attempt
+#   * project-approval-rules: read-only listing shape (id, name,
+#     approvals_required, eligible approver count) with no token echo and
+#     fail-closed on malformed rules evidence
 #   * token/response hygiene (no raw response or credential ever echoed)
 #
 # Transport is supplied by in-process api_get/api_post doubles; the full-CLI
@@ -272,10 +280,10 @@ print "\nPart E — successful write, request shape and read-back"
 pa_prepare; set_preflight 0 false; set_readback 2 true
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -eq 0 &&
-      "$PA_WRITE_EP_VAL" == '/projects/fixture%2Fproject/approvals' &&
+      "$PA_WRITE_EP_VAL" == '/projects/fixture%2Fproject' &&
       "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":true}' &&
-      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject/approvals GET:/projects/fixture%2Fproject/approvals" ]]; then
-  pass 'E1 write carries approvals_before_merge + reset_approvals_on_push, then read-back (GET POST GET)'
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject GET:/projects/fixture%2Fproject/approvals" ]]; then
+  pass 'E1 write goes to the project-edit endpoint with both fields, then read-back (GET POST GET)'
 else
   fail "E1 (rc=$RC endpoint=[$PA_WRITE_EP_VAL] payload=[$PA_WRITE_PL_VAL] seq=[$(call_seq)] out=$OUT)"
 fi
@@ -299,9 +307,19 @@ pa_run fixture/project emma --required 2
   fail "E4 (rc=$RC payload=[$PA_WRITE_PL_VAL] out=$OUT)"
 pa_prepare; set_preflight 0 false; set_readback 2 true
 pa_run oelite/helios/kortex emma --required 2 --reset-on-push true
-[[ $RC -eq 0 && "$PA_WRITE_EP_VAL" == '/projects/oelite%2Fhelios%2Fkortex/approvals' ]] &&
-  pass 'E5 project path is URL-encoded in the request' ||
+[[ $RC -eq 0 && "$PA_WRITE_EP_VAL" == '/projects/oelite%2Fhelios%2Fkortex' ]] &&
+  pass 'E5 project path is URL-encoded in the write endpoint' ||
   fail "E5 (rc=$RC endpoint=[$PA_WRITE_EP_VAL])"
+# Project edit returns 200 typically, but 201 is accepted as write-attempted.
+# Acceptance is only about the write response: the read-back still decides.
+pa_prepare; set_preflight 0 false; set_readback 2 true; set_write_http 201
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -eq 0 && "$OUT" == *'[READBACK] approvals_before_merge=2 (verified)'* &&
+      "$(grep -c '^POST:' "$PA_CALL_LOG")" == 1 ]]; then
+  pass 'E6 HTTP 201 is accepted as write-accepted and still verified by read-back'
+else
+  fail "E6 (rc=$RC out=$OUT)"
+fi
 
 print "\nPart F — lowering warning and idempotent no-op"
 
@@ -329,8 +347,10 @@ print "\nPart G — failed or mismatched read-back exits nonzero"
 
 pa_prepare; set_preflight 0 false; set_readback 1 true
 pa_run fixture/project emma --required 2 --reset-on-push true
-if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* && "$OUT" != *'[OK] project-approvals-set'* ]]; then
-  pass 'G1 read-back mismatch exits nonzero with no success claim'
+if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* && "$OUT" != *'[OK] project-approvals-set'* ]] && \
+     [[ $(grep -c '^POST:' "$PA_CALL_LOG") -eq 1 ]] && \
+     [[ "$(cat "$PA_PREFLIGHT")" == '{"approvals_required": 0, "reset_approvals_on_push": false}' ]]; then
+  pass 'G1 read-back mismatch exits nonzero with no success claim, exactly one write attempt, and fixture settings unchanged (zero settings change)'
 else
   fail "G1 (rc=$RC out=$OUT)"
 fi
@@ -347,11 +367,134 @@ pa_run fixture/project emma --required 2 --reset-on-push true
 pa_prepare; set_preflight 0 false; set_write_http 403
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -ne 0 && "$OUT" == *'write: HTTP 403'* && "$OUT" == *'NOT verified'* &&
-      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject/approvals" ]]; then
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject" ]]; then
   pass 'G4 write failure exits nonzero and skips the read-back'
 else
   fail "G4 (rc=$RC seq=[$(call_seq)] out=$OUT)"
 fi
+# Incident #190 note 133880 mirror: the write returns 201 but the settings do
+# NOT change (the rules-endpoint behaviour). 201 acceptance must never relax
+# the read-back: this exits nonzero with no success claim and one attempt.
+pa_prepare; set_preflight 0 false; set_readback 0 false; set_write_http 201
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* &&
+      "$OUT" != *'[OK] project-approvals-set'* && "$(cat "$PA_READBACK")" == '{"approvals_required": 0, "reset_approvals_on_push": false}' &&
+      $(grep -c '^POST:' "$PA_CALL_LOG") -eq 1 ]]; then
+  pass 'G5 incident mirror: 201 accepted, unchanged settings caught by read-back (nonzero, zero settings change)'
+else
+  fail "G5 (rc=$RC out=$OUT)"
+fi
+# Only 200/201 count as write-attempted; any other success-class code refuses.
+for code in 202 204; do
+  pa_prepare; set_preflight 0 false; set_readback 2 true; set_write_http "$code"
+  pa_run fixture/project emma --required 2 --reset-on-push true
+  if [[ $RC -ne 0 && "$OUT" == *"write: HTTP $code"* && "$OUT" == *'NOT verified'* &&
+        "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals POST:/projects/fixture%2Fproject" ]]; then
+    pass "G6 write HTTP $code is not an accepted status (nonzero, no read-back)"
+  else
+    fail "G6/$code (rc=$RC seq=[$(call_seq)] out=$OUT)"
+  fi
+done
+
+print "\nPart H — project-approval-rules (read-only rules listing)"
+
+HR_URL="$TMPROOT/hr.url"
+HR_HTTP="$TMPROOT/hr.http"
+HR_JSON="$TMPROOT/hr.json"
+HR_MARKER='synthetic-sensitive-response'
+print -r -- 200 > "$HR_HTTP"
+
+# Rules-specific read-only transport double: records the URL and returns the
+# fixture body. The command performs exactly one GET and never writes.
+api_get() {
+  print -r -- "GET:$1" >> "$PA_CALL_LOG"
+  print -r -- "$1" > "$HR_URL"
+  _API_STATUS="$(<"$HR_HTTP")"
+  _API_RESPONSE="$(<"$HR_JSON")"
+  return 0
+}
+hr_prepare() {
+  : > "$PA_CALL_LOG"; : > "$PA_GETPAT_LOG"
+  rm -f "$HR_URL"
+  print -r -- 200 > "$HR_HTTP"
+  print -r -- '[]' > "$HR_JSON"
+}
+hr_run() { # args...
+  RC=0
+  HR_OUT=$(cmd_project_approval_rules "$@" 2>&1) || RC=$?
+  HR_URL_VAL=''; if [[ -f "$HR_URL" ]]; then HR_URL_VAL=$(<"$HR_URL"); fi
+  HR_GETPAT_VAL=''; if [[ -f "$PA_GETPAT_LOG" ]]; then HR_GETPAT_VAL=$(<"$PA_GETPAT_LOG"); fi
+}
+
+hr_prepare; hr_run
+if [[ $RC -ne 0 && "$HR_OUT" == *'requires a namespaced project path'* && -z "$HR_URL_VAL" && -z "$HR_GETPAT_VAL" ]]; then
+  pass 'H1 missing project path refused before any credential load or transport'
+else
+  fail "H1 (rc=$RC getpat=[$HR_GETPAT_VAL] url=[$HR_URL_VAL] out=$HR_OUT)"
+fi
+hr_prepare; hr_run fixture/project nobody
+if [[ $RC -ne 0 && "$HR_OUT" == *'Unknown agent'* && -z "$HR_URL_VAL" && -z "$HR_GETPAT_VAL" ]]; then
+  pass 'H2 unknown agent refused before any credential load or transport'
+else
+  fail "H2 (rc=$RC getpat=[$HR_GETPAT_VAL] url=[$HR_URL_VAL] out=$HR_OUT)"
+fi
+hr_prepare; hr_run fixture/project emma
+if [[ $RC -eq 0 && "$HR_URL_VAL" == '/projects/fixture%2Fproject/approval_rules' &&
+      "$HR_OUT" == *'Approval rules:             0'* &&
+      "$HR_OUT" == *'No approval rules defined'* && "$HR_OUT" != *"$HR_MARKER"* ]]; then
+  pass 'H3 empty rule set reported read-only from the encoded approval_rules endpoint'
+else
+  fail "H3 (rc=$RC url=[$HR_URL_VAL] out=$HR_OUT)"
+fi
+print -r -- '[{"id":42,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1,"eligible_approvers":[{"id":7,"username":"synthetic-sensitive-response"},{"id":12,"username":"synthetic-sensitive-response-2"}],"groups":[],"protected_branches":[]}]' > "$HR_JSON"
+hr_run fixture/project emma
+if [[ $RC -eq 0 &&
+      "$HR_OUT" == *'ID        NAME                                  REQUIRED  ELIGIBLE APPROVERS'* &&
+      "$HR_OUT" == *'Approval rules:             1'* ]] &&
+   print -r -- "$HR_OUT" | grep -qE '^42 +OElite required approvals +1 +2$'; then
+  pass 'H4 documented eligible_approvers shape yields the real approver count (2)'
+else
+  fail "H4 (rc=$RC out=$HR_OUT)"
+fi
+if [[ "$HR_OUT" != *"$HR_MARKER"* && "$HR_OUT" != *'offline-paset-fixture'* ]]; then
+  pass 'H5 listing is value-free: no approver usernames and no credential echo'
+else
+  fail "H5 (out=$HR_OUT)"
+fi
+print -r -- '[{"id":42,"name":"ids rule","rule_type":"any_approver","approvals_required":1,"eligible_approvers_ids":[7,12]}]' > "$HR_JSON"
+hr_run fixture/project emma
+[[ $RC -eq 0 ]] && print -r -- "$HR_OUT" | grep -qE '^42 +ids rule +1 +2$' &&
+  pass 'H8 ids-only eligible_approvers_ids fallback yields the count when the documented array is absent' ||
+  fail "H8 (rc=$RC out=$HR_OUT)"
+print -r -- '[{"id":42,"name":"no approvers","rule_type":"any_approver","approvals_required":1}]' > "$HR_JSON"
+hr_run fixture/project emma
+[[ $RC -eq 0 ]] && print -r -- "$HR_OUT" | grep -qE '^42 +no approvers +1 +0$' &&
+  pass 'H9 absent approver fields report 0 with no error' ||
+  fail "H9 (rc=$RC out=$HR_OUT)"
+hr_prepare; print -r -- 403 > "$HR_HTTP"
+hr_run fixture/project emma
+if [[ $RC -ne 0 && "$HR_OUT" == *'HTTP 403'* && "$HR_OUT" != *'Approval rules:'* ]]; then
+  pass 'H6 non-2xx rules read fails closed with no partial table'
+else
+  fail "H6 (rc=$RC out=$HR_OUT)"
+fi
+for bad in 'garbage' '{}' 'null' '[1]' '[{"id":"42","name":"x","approvals_required":1}]' \
+           '[{"id":42,"name":"x","approvals_required":"1"}]' \
+           '[{"id":42,"approvals_required":1}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers":"7"}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers":[7,12]}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers":[{"id":7}],"eligible_approvers_ids":[7,12]}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers":[{"id":7}],"eligible_approvers_ids":"7"}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers_ids":"7"}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"id":43}]'; do
+  hr_prepare; print -r -- "$bad" > "$HR_JSON"
+  hr_run fixture/project emma
+  if [[ $RC -ne 0 && "$HR_OUT" != *'Approval rules:'* && "$HR_OUT" != *"$HR_MARKER"* ]]; then
+    pass "H7 malformed rules evidence refused (${(qq)bad})"
+  else
+    fail "H7 (${(qq)bad}) rc=$RC out=$HR_OUT"
+  fi
+done
 
 unset -f api_get api_post api_put get_pat 2>/dev/null || true
 

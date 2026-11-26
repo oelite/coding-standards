@@ -8864,6 +8864,9 @@ cmd_approvals_set() {
 #   - Never echoes tokens; PAT header-only; URL-encodes the project path.
 #   - The write body always includes both approvals_before_merge and
 #     reset_approvals_on_push (preserving the ratified floor).
+#   - The settings write targets POST /projects/:id (project edit endpoint):
+#     POST /projects/:id/approvals creates approval RULES on this GitLab
+#     version and must not be used for settings (#190 incident note 133880).
 cmd_project_approvals_set() {
   emulate -L zsh
   unsetopt xtrace
@@ -8934,9 +8937,16 @@ cmd_project_approvals_set() {
     return 0
   fi
 
-  # Write: POST /projects/:id/approvals with body that carries both governing fields.
+  # Write: POST /projects/:id (project edit endpoint) with a body that carries
+  # both governing fields. Incident #190 note 133880: on this GitLab version
+  # POST /projects/:id/approvals creates approval RULES (201) and does NOT
+  # change project approval settings, while GET /projects/:id/approvals reads
+  # settings. Settings writes therefore go to the project edit endpoint; the
+  # GET read side is kept unchanged for preflight and read-back. Project edit
+  # returns 200 (typically) or 201; both count as write-accepted, and neither
+  # is ever verification.
   local payload="{\"approvals_before_merge\":$required,\"reset_approvals_on_push\":$desired_reset}"
-  if ! api_post "$endpoint" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+  if ! api_post "$base" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
     echo "[ERROR] project-approvals-set write: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
     return 1
   fi
@@ -9008,6 +9018,119 @@ if not isinstance(reset, bool):
 
 print(str(required) + " " + ("true" if reset else "false"))
 '
+}
+
+# ── #190 incident follow-up: read-only approval-rules listing ──
+# Syntax:
+#   project-approval-rules <project> [agent]
+#
+# Lists the project's merge-request approval RULES (GET
+# /projects/:id/approval_rules) with a value-free tabular output: rule id,
+# name, approvals_required, and the count of eligible approvers derived from
+# the documented `eligible_approvers` array (`eligible_approvers_ids` is a
+# fallback only; absent means 0). Strictly read-only — it never creates,
+# updates, or deletes rules; removal of any stray rule is a separate,
+# separately-authorized action (incident #190 note 133880: a misdirected
+# settings POST to the rules endpoint may have created a side artifact).
+# Never echoes tokens or the raw response body.
+cmd_project_approval_rules() {
+  emulate -L zsh
+  unsetopt xtrace
+  local project_path="${1:-}"
+  local agent="${2:-emma}"
+  [[ -z "$project_path" ]] && { echo "[ERROR] project-approval-rules requires a namespaced project path." >&2; return 1; }
+  validate_agent "$agent" || return 1
+
+  local pat
+  pat=$(get_pat "$agent")
+
+  local encoded_path
+  encoded_path=$(url_encode_path "$project_path")
+
+  local _API_STATUS="" _API_RESPONSE="" _API_HEADERS=""
+  if ! api_get "/projects/$encoded_path/approval_rules" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+    echo "[ERROR] project-approval-rules: unable to read approval rules for $project_path (HTTP ${_API_STATUS:-none})." >&2
+    return 1
+  fi
+
+  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+import json, sys
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError()
+        result[key] = value
+    return result
+
+
+try:
+    rules = json.loads(sys.stdin.read(), object_pairs_hook=unique_object)
+except ValueError:
+    sys.exit(1)
+
+if not isinstance(rules, list):
+    sys.exit(1)
+
+# Validate EVERY rule before printing anything: a malformed row must fail
+# closed with no partial table on stdout.
+lines = []
+lines.append("Project:                    {}".format(sys.argv[1]))
+lines.append("Approval rules:             {}".format(len(rules)))
+if not rules:
+    lines.append("No approval rules defined (any eligible member may approve).")
+else:
+    lines.append("ID        NAME                                  REQUIRED  ELIGIBLE APPROVERS")
+    for rule in rules:
+        if not isinstance(rule, dict):
+            sys.exit(1)
+        rule_id = rule.get("id")
+        name = rule.get("name")
+        required = rule.get("approvals_required")
+        # The documented GET /projects/:id/approval_rules shape carries
+        # `eligible_approvers` (an array of user objects). Some responses
+        # carry only `eligible_approvers_ids`; that ids field is accepted as
+        # a FALLBACK only when the documented array is absent, and absence of
+        # both means zero eligible approvers. Disagreeing duplicate evidence
+        # is ambiguous and fails closed.
+        eligible = rule.get("eligible_approvers")
+        eligible_ids = rule.get("eligible_approvers_ids")
+        if eligible is not None:
+            if not isinstance(eligible, list) or any(
+                    not isinstance(entry, dict) for entry in eligible):
+                sys.exit(1)
+            eligible_count = len(eligible)
+            if eligible_ids is not None:
+                if not isinstance(eligible_ids, list) or any(
+                        isinstance(value, bool) or not isinstance(value, int)
+                        for value in eligible_ids):
+                    sys.exit(1)
+                if len(eligible_ids) != eligible_count:
+                    sys.exit(1)
+        elif eligible_ids is not None:
+            if not isinstance(eligible_ids, list) or any(
+                    isinstance(value, bool) or not isinstance(value, int)
+                    for value in eligible_ids):
+                sys.exit(1)
+            eligible_count = len(eligible_ids)
+        else:
+            eligible_count = 0
+        if not isinstance(rule_id, int) or isinstance(rule_id, bool):
+            sys.exit(1)
+        if not isinstance(name, str) or not name:
+            sys.exit(1)
+        if not isinstance(required, int) or isinstance(required, bool):
+            sys.exit(1)
+        if rule_id < 0 or required < 0 or len(name) > 255:
+            sys.exit(1)
+        lines.append("{:<9} {:<37} {:<9} {}".format(
+            rule_id, name[:35], required, eligible_count))
+
+for line in lines:
+    print(line)
+' "$project_path"
 }
 
 cmd_checkpoint() {
@@ -9758,10 +9881,21 @@ COMMANDS:
         --expect-current-required <n>     read-then-write compare-and-set guard; refuses naming the observed value on mismatch
         --i-understand-ungoverned         required to set --required 0
       Behavior: reads current state, refuses-to-weaken only warns (lowering below
-      the current value prints a warning), writes via POST /projects/:id/approvals,
-      then reads back and verifies. Exits nonzero if read-back does not match.
+      the current value prints a warning), writes via POST /projects/:id
+      (project edit endpoint; POST /projects/:id/approvals creates approval rules,
+      not settings, on this GitLab version), then reads back and verifies. Exits
+      nonzero if read-back does not match.
       Never echoes tokens; the project path is URL-encoded.
       Example: oelite-gitlab.sh project-approvals-set oelite/uranus/orion emma --required 2 --reset-on-push true --expect-current-required 0
+
+  project-approval-rules <project-path> [agent]
+      Read-only listing of the project's GitLab approval RULES (GET
+      /projects/:id/approval_rules). Outputs a value-free tabular format: rule
+      id, name, approvals_required, and the count of eligible approvers. NEVER
+      creates, updates, or deletes any rule; it is a read-only diagnostic. Use
+      to verify that no stray rule artifact was left from the misdirected
+      settings-write incident (issue #190, note 133880). Defaults to the emma
+      PAT. Example: oelite-gitlab.sh project-approval-rules oelite/uranus/origin-auth emma
 
   ci-vars <project-path> [<agent>]
       List CI/CD variable KEYS with protected/masked/environment_scope flags for a
@@ -9976,6 +10110,7 @@ case "$command" in
   project-permissions) cmd_project_permissions "$@" ;;
   project-approvals)   cmd_project_approvals "$@" ;;
   project-approvals-set) cmd_project_approvals_set "$@" ;;
+  project-approval-rules) cmd_project_approval_rules "$@" ;;
   ci-vars)        cmd_ci_vars "$@" ;;
   ci-variable-set) cmd_ci_variable_set "$@" ;;
   ci-variable-delete) cmd_ci_variable_delete "$@" ;;
