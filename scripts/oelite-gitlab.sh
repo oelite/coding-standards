@@ -6756,7 +6756,6 @@ def main():
             clearing_records.append((reviewer, note_id, token))
             consent.add(reviewer)
             continue
-            continue
         untrusted = None
         cleared = False
         for auth_created, auth_id, lines, author in ordered:
