@@ -427,6 +427,11 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      # Keep the JVM heap strictly below the 1024m container limit. The image
+      # startup script defaults to -Xms1G -Xmx1G when this is unset, which
+      # equals the container limit and gets the broker OOMKilled (exit 137).
+      # See coding-standards#208.
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
     ports:
       - "9092:9092"
