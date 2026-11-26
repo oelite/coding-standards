@@ -2773,6 +2773,16 @@ F=$(fixture "$(note 2225 2026-11-26T09:00:00Z ethan.phanes 'Status update: no ap
 gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
   "E222-4 non-roster prose note refuses (unknown evidence / verdict_absent)"
 
+# E222-5 (Grace 133482 precision): a note with NO verdict content at all (no token,
+# no Verdict: label, no bare Verdict label, no withheld phrase) creates no record and
+# does NOT displace a prior verdict (`if not records: continue`). The reviewer's
+# earlier scoped PASS keeps governing after an inert documentation note.
+F=$(fixture \
+  "$(note 2226 2026-11-26T09:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 2227 2026-11-26T10:00:00Z grace.phanes 'Fixed a typo in the runbook table.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "E222-5 inert no-verdict-content note does not displace the prior scoped PASS"
+
 print ""
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then

@@ -366,6 +366,8 @@ Your MR note is a **consent record**: the mandatory verdict gate (see `GIT-WORKF
 
 A refusal in this shape is reported with the classification cause named (e.g. `verdict_prose_only_withhold`, or `REFUSE verdict ... HOLD` on runs built before that diagnostic landed) and the exact remedy: post a bare scoped verdict as the reviewer's latest note (#222). The decision is unchanged and still fail-closed; only the diagnostic is more specific.
 
+**Precision:** "not a bare scoped verdict statement" means a note that **contains verdict tokens** but is not in bare-scoped form. A note with **no verdict tokens at all** — no `HOLD`/`BLOCKED`/`CHANGES REQUESTED`/`CONDITIONAL`, no `Verdict:` label, no bare `Verdict` label, and no withheld-phrase prose — creates no record and does **not** displace a prior verdict (`if not records: continue`, `scripts/oelite-gitlab.sh:6692`). Such a note is inert: it neither binds nor clears, and the reviewer's earlier verdict keeps governing.
+
 ### Agent Session Protocol (MR-Centric Model)
 
 ```bash
