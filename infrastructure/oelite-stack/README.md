@@ -658,7 +658,7 @@ Compose does not set per-service CPU limits.
 | redis | 512 MiB |
 | clickhouse | 4 GiB by default (`CLICKHOUSE_MEM_LIMIT`) |
 | kafka | 1,024 MiB |
-| rabbitmq | 512 MiB |
+| rabbitmq | 2 GiB |
 | minio | 512 MiB |
 | opensearch | 1,024 MiB |
 | mailpit | 128 MiB |
@@ -667,11 +667,19 @@ Compose does not set per-service CPU limits.
 | kafka-ui | 512 MiB |
 | mongostudio | 512 MiB |
 | opensearch-dashboards | 512 MiB |
-| **Total (default, with UIs)** | **~14.9 GiB** |
-| **Total (`--no-ui`)** | **~13.1 GiB** |
+| **Total (default, with UIs)** | **~16.4 GiB** |
+| **Total (`--no-ui`)** | **~14.6 GiB** |
 
-Totals verified by rendering the compose file (`docker compose config --format json`):
-core profile 13,440 MiB, `--profile ui` 15,232 MiB (`init` one-shot containers carry no memory limit).
+Totals are the sum of the `mem_limit` values in [docker-compose.shared.yml](docker-compose.shared.yml)
+as checked in — reproducible by reading the file, no Docker render required. ClickHouse is summed
+at its `${CLICKHOUSE_MEM_LIMIT:-4096m}` default, and the `init` one-shot jobs set no memory limit.
+Arithmetic for the RabbitMQ 2 GiB limit merged by MR !227:
+
+- Core (`--no-ui`): 3×512 + 2,048 + 1,536 + 512 + 512 + 4,096 + 1,024 + 2,048 + 512 + 1,024 + 128 = **14,976 MiB (14.625 GiB)**
+- UI overlay (`--profile ui`): 256 + 512 + 512 + 512 = **1,792 MiB (1.75 GiB)**
+- With UIs: 14,976 + 1,792 = **16,768 MiB (16.375 GiB)**
+
+(With the pre-!227 RabbitMQ limit of 512 MiB the same sums were 13,440 MiB core / 15,232 MiB with UIs.)
 
 > **ClickHouse sizing** (issues/28): ClickHouse runs with a 4 GiB container limit,
 > a 3 GiB `max_server_memory_usage` cap, explicitly bounded caches, and jemalloc decay
