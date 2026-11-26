@@ -6459,7 +6459,15 @@ def main():
             tokens_seen = sorted({token for token, _s, _c, _r in records if token})
             withholding = any(token in WITHHOLDING for token, _s, _c, _r in records)
             reasons_seen = {reason for _t, _s, _c, reason in records}
-            cond_lists = [c for t, _s, c, _r in records if t == "CONDITIONAL" and c]
+            # #214 (Grace 131827 residual): do NOT drop the bare (unconditional)
+            # CONDITIONAL record before the ambiguity comparison. Filtering with
+            # `and c` made a note mixing a bare `## CONDITIONAL` with a
+            # conditioned `## CONDITIONAL: list A` reduce to ["list A"], so an
+            # emma override discharging list A cleared it — while the identical
+            # non-author shape refuses verdict_ambiguous (the reviewer path
+            # compares EVERY record's condition value, None included). Compare
+            # over all CONDITIONAL records, bare ones included.
+            cond_records = [c for t, _s, c, _r in records if t == "CONDITIONAL"]
             # #245 round 3 (Marcus 131264 must-fix 2): the self-verdict path must
             # fail closed on the SAME ambiguity shapes as the non-author path.
             # Reducing several CONDITIONAL records to the FIRST condition list
@@ -6473,9 +6481,9 @@ def main():
                 self_reason = "verdict_ambiguous"
             elif len(scopes) > 1 or "verdict_scope_ambiguous" in reasons_seen:
                 self_reason = "verdict_scope_ambiguous"
-            elif cond_lists and any(other != cond_lists[0] for other in cond_lists):
+            elif cond_records and any(other != cond_records[0] for other in cond_records):
                 self_reason = "verdict_ambiguous"
-            conditions = cond_lists[0] if cond_lists else None
+            conditions = cond_records[0] if cond_records else None
             self_verdicts.append((created, note_id, reviewer,
                                   tuple(tokens_seen), frozenset(scopes),
                                   conditions, withholding, self_reason))
