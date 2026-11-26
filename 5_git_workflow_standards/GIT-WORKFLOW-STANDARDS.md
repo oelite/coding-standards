@@ -361,6 +361,14 @@ These limitations do not weaken the fail-closed direction: unknown evidence refu
 
 - **Cross-references.** CLI row `project-approvals-set` in `AGENTS.md`; implementation in `scripts/oelite-gitlab.sh` (`cmd_project_approvals_set`, `project_approvals_set_parse_args`, `project_approvals_set_parse_state`); offline suite in `scripts/tests/test-project-approvals-set.sh`, wired into the `scripts-regression` CI job.
 
+### 1.9.12 The approval-to-merge freeze window (#221)
+
+- **Freeze window.** From the moment the **first exact-head approval or clearing verdict** is recorded on an MR until the merge completes (or the merge is abandoned and re-review requested), the **author makes no commits, pushes, rebases or force-pushes to the MR branch**. Every consent artifact is bound to the exact reviewed head (§1.9.2), so a head move voids approvals and verdicts mid-merge: the merge chain aborts fail-closed, but the review effort is spent and must be redone. Motivating incidents: orion `!325` (author pushed `23ea7f8` ≈2 minutes after maya's `PASS at faa500f`, voiding both approvals and the verdict mid-merge) and orion `!303` (develop merges repeatedly invalidated evidence and approvals across three cycles).
+- **Justified head moves.** If more work is genuinely required, the author posts a note stating the delta and **requests re-review explicitly at the new head**; prior consent does not carry (the exact-head rule of §1.9.2 — already normative and gate-enforced). This clause is procedural: it exists so authors stop spending reviewer effort, not to add a wrapper check — no wrapper behaviour change is implied.
+- **Voided-consent note.** An author who moves the head while a merge verification is in flight records a note on the MR listing the **voided approvals and verdicts** (note IDs and the heads they were bound to), so the record is not silently stale and reviewers re-reviewing can see what their prior consent covered.
+- **No silent state flips.** Closure of the linked issue is an **explicit evidence-backed step by the merge authority**, never a commit-trailer side effect: a `Closes #…` keyword on the merge commit auto-closes the issue before any evidence lands. The wrapper-side fix for that class is tracked separately on **#224** and is intentionally not duplicated here.
+- **Cross-references.** `AGENTS.md` § HARD GATES carries the author-facing one-line rule; incident record on #221.
+
 ---
 
 ## 2. Team Identity Registry
