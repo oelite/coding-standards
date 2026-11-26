@@ -446,13 +446,13 @@ if [[ $RC -eq 0 && "$HR_URL_VAL" == '/projects/fixture%2Fproject/approval_rules'
 else
   fail "H3 (rc=$RC url=[$HR_URL_VAL] out=$HR_OUT)"
 fi
-print -r -- '[{"id":42,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1,"eligible_approvers_ids":[7,12],"users":[{"username":"synthetic-sensitive-response","id":7}],"groups":[],"protected_branches":[]}]' > "$HR_JSON"
+print -r -- '[{"id":42,"name":"OElite required approvals","rule_type":"any_approver","approvals_required":1,"eligible_approvers":[{"id":7,"username":"synthetic-sensitive-response"},{"id":12,"username":"synthetic-sensitive-response-2"}],"groups":[],"protected_branches":[]}]' > "$HR_JSON"
 hr_run fixture/project emma
 if [[ $RC -eq 0 &&
       "$HR_OUT" == *'ID        NAME                                  REQUIRED  ELIGIBLE APPROVERS'* &&
       "$HR_OUT" == *'Approval rules:             1'* ]] &&
    print -r -- "$HR_OUT" | grep -qE '^42 +OElite required approvals +1 +2$'; then
-  pass 'H4 rule row shows id, name, approvals_required and eligible approver count'
+  pass 'H4 documented eligible_approvers shape yields the real approver count (2)'
 else
   fail "H4 (rc=$RC out=$HR_OUT)"
 fi
@@ -461,6 +461,16 @@ if [[ "$HR_OUT" != *"$HR_MARKER"* && "$HR_OUT" != *'offline-paset-fixture'* ]]; 
 else
   fail "H5 (out=$HR_OUT)"
 fi
+print -r -- '[{"id":42,"name":"ids rule","rule_type":"any_approver","approvals_required":1,"eligible_approvers_ids":[7,12]}]' > "$HR_JSON"
+hr_run fixture/project emma
+[[ $RC -eq 0 ]] && print -r -- "$HR_OUT" | grep -qE '^42 +ids rule +1 +2$' &&
+  pass 'H8 ids-only eligible_approvers_ids fallback yields the count when the documented array is absent' ||
+  fail "H8 (rc=$RC out=$HR_OUT)"
+print -r -- '[{"id":42,"name":"no approvers","rule_type":"any_approver","approvals_required":1}]' > "$HR_JSON"
+hr_run fixture/project emma
+[[ $RC -eq 0 ]] && print -r -- "$HR_OUT" | grep -qE '^42 +no approvers +1 +0$' &&
+  pass 'H9 absent approver fields report 0 with no error' ||
+  fail "H9 (rc=$RC out=$HR_OUT)"
 hr_prepare; print -r -- 403 > "$HR_HTTP"
 hr_run fixture/project emma
 if [[ $RC -ne 0 && "$HR_OUT" == *'HTTP 403'* && "$HR_OUT" != *'Approval rules:'* ]]; then
@@ -471,6 +481,10 @@ fi
 for bad in 'garbage' '{}' 'null' '[1]' '[{"id":"42","name":"x","approvals_required":1}]' \
            '[{"id":42,"name":"x","approvals_required":"1"}]' \
            '[{"id":42,"approvals_required":1}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers":"7"}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers":[7,12]}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers":[{"id":7}],"eligible_approvers_ids":[7,12]}]' \
+           '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers":[{"id":7}],"eligible_approvers_ids":"7"}]' \
            '[{"id":42,"name":"x","approvals_required":1,"eligible_approvers_ids":"7"}]' \
            '[{"id":42,"name":"x","approvals_required":1,"id":43}]'; do
   hr_prepare; print -r -- "$bad" > "$HR_JSON"

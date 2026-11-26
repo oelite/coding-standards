@@ -8842,11 +8842,13 @@ print(str(required) + " " + ("true" if reset else "false"))
 #
 # Lists the project's merge-request approval RULES (GET
 # /projects/:id/approval_rules) with a value-free tabular output: rule id,
-# name, approvals_required, and the count of eligible approvers. Strictly
-# read-only — it never creates, updates, or deletes rules; removal of any
-# stray rule is a separate, separately-authorized action (incident #190 note
-# 133880: a misdirected settings POST to the rules endpoint may have created
-# a side artifact). Never echoes tokens or the raw response body.
+# name, approvals_required, and the count of eligible approvers derived from
+# the documented `eligible_approvers` array (`eligible_approvers_ids` is a
+# fallback only; absent means 0). Strictly read-only — it never creates,
+# updates, or deletes rules; removal of any stray rule is a separate,
+# separately-authorized action (incident #190 note 133880: a misdirected
+# settings POST to the rules endpoint may have created a side artifact).
+# Never echoes tokens or the raw response body.
 cmd_project_approval_rules() {
   emulate -L zsh
   unsetopt xtrace
@@ -8903,13 +8905,34 @@ else:
         rule_id = rule.get("id")
         name = rule.get("name")
         required = rule.get("approvals_required")
-        eligible = rule.get("eligible_approvers_ids")
-        if isinstance(eligible, list):
+        # The documented GET /projects/:id/approval_rules shape carries
+        # `eligible_approvers` (an array of user objects). Some responses
+        # carry only `eligible_approvers_ids`; that ids field is accepted as
+        # a FALLBACK only when the documented array is absent, and absence of
+        # both means zero eligible approvers. Disagreeing duplicate evidence
+        # is ambiguous and fails closed.
+        eligible = rule.get("eligible_approvers")
+        eligible_ids = rule.get("eligible_approvers_ids")
+        if eligible is not None:
+            if not isinstance(eligible, list) or any(
+                    not isinstance(entry, dict) for entry in eligible):
+                sys.exit(1)
             eligible_count = len(eligible)
-        elif eligible is None:
-            eligible_count = 0
+            if eligible_ids is not None:
+                if not isinstance(eligible_ids, list) or any(
+                        isinstance(value, bool) or not isinstance(value, int)
+                        for value in eligible_ids):
+                    sys.exit(1)
+                if len(eligible_ids) != eligible_count:
+                    sys.exit(1)
+        elif eligible_ids is not None:
+            if not isinstance(eligible_ids, list) or any(
+                    isinstance(value, bool) or not isinstance(value, int)
+                    for value in eligible_ids):
+                sys.exit(1)
+            eligible_count = len(eligible_ids)
         else:
-            sys.exit(1)
+            eligible_count = 0
         if not isinstance(rule_id, int) or isinstance(rule_id, bool):
             sys.exit(1)
         if not isinstance(name, str) or not name:
