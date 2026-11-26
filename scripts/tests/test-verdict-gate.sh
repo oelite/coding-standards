@@ -88,8 +88,16 @@ gate_blocks() { # fixture-output label  (any REFUSE, i.e. not PROCEED)
   fi
 }
 
+# #209 fix round (Marcus 132594): every fixture() call gets a UNIQUE path.
+# The previous implementation wrote all fixtures to one shared
+# `$TMPROOT/notes-$$.json`, so the LAST-written fixture silently won for every
+# holder of the path (e.g. `notes_clear` captured early resolved to a later
+# maya clear, making security-path cases wrongly merge). fixture() is invoked
+# inside command substitution (a subshell), so a shell counter would not
+# persist; mktemp gives each call its own file with no shared state.
 fixture() { # write args to a notes JSON page file, print path
-  local out_path="$TMPROOT/notes-$$.json"
+  local out_path
+  out_path=$(mktemp "$TMPROOT/notes.XXXXXXXX") || return 1
   python3 - "$@" > "$out_path" <<'PY'
 import json, sys
 print(json.dumps(json.loads("[" + ",".join(sys.argv[1:]) + "]")))
@@ -690,6 +698,19 @@ gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA
 F=$(fixture "$(note 510 2026-11-24T10:00:00Z marcus.phanes '## APPROVED')")
 gate_allows "$(gate "$OLD_SHA" "$F")" \
   "A44 unscoped clear is consent at the reviewed head (no-scope contract preserved)"
+
+# A46 (#209 fix round, Marcus 132594): the rebase artifact emitted TWO
+# `PROCEED` decision lines. The gate's decision stdout must carry EXACTLY ONE
+# `PROCEED` line (CLEARING/SELF_VERDICT records may follow). Mutation-check:
+# re-adding the duplicate print makes this count 2 and flips A46 to FAIL.
+F=$(fixture "$(note 511 2026-11-24T10:00:00Z grace.phanes '## PASS')")
+OUT46=$(gate "$REVIEWED_SHA" "$F")
+proceed_lines=$(printf '%s\n' "$OUT46" | grep -c '^PROCEED$')
+if [[ "$proceed_lines" -eq 1 && "$(printf '%s\n' "$OUT46" | sed -n '1p')" == 'PROCEED' ]]; then
+  pass "A46 gate decision stdout is exactly one PROCEED line (no rebase duplicate)"
+else
+  fail "A46 expected exactly 1 PROCEED line, got $proceed_lines: [$OUT46]"
+fi
 
 # A45: a WITHDRAWN clearing verdict is not consent either — a retired PASS leaves
 # the head without evidence (absence), it does not silently authorize.
@@ -1780,8 +1801,10 @@ else
 fi
 
 # D11/D12 (AC2 trigger map): validation -> olivia, query/projection -> victor.
+# #209: these must carry verdict consent (a grace clear) so the absence check
+# passes and the COVERAGE gate — not verdict_absent — produces the refusal.
 changes_fixture='{"changes":[{"old_path":"src/Api/RequestValidator.cs","new_path":"src/Api/RequestValidator.cs"}]}'
-notes_fixture="$TMPROOT/none.json"
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'olivia'* && "$OUT" == *'validation-endpoint'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "D11 validation endpoint triggers olivia (rule named)"
@@ -1789,6 +1812,7 @@ else
   fail "D11 got rc=$RC out=$OUT"
 fi
 changes_fixture='{"changes":[{"old_path":"src/Query/OrderProjection.cs","new_path":"src/Query/OrderProjection.cs"}]}'
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'victor'* && "$OUT" == *'query-projection-cache'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "D12 query/projection path triggers victor (rule named)"
@@ -1813,7 +1837,9 @@ fi
 # wrapper-only change with grace+felix (no sec reviewer) refuses.
 mr_author_fixture=""
 changes_fixture='{"changes":[{"old_path":"scripts/oelite-gitlab.sh","new_path":"scripts/oelite-gitlab.sh"}]}'
-notes_fixture="$TMPROOT/none.json"
+# #209: verdict consent present (grace clear) so the SECURITY axis, not
+# verdict_absent, produces the refusal (grace is not the required maya).
+notes_fixture="$notes_clear"
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* && "$OUT" == *'scripts/oelite-gitlab.sh'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
@@ -1824,6 +1850,7 @@ fi
 
 # D17 (item 3): the offline test harness is also a security path by default.
 changes_fixture='{"changes":[{"old_path":"scripts/tests/test-verdict-gate.sh","new_path":"scripts/tests/test-verdict-gate.sh"}]}'
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* && "$OUT" == *'scripts/tests/test-verdict-gate.sh'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "D17 the test harness path is a security path under the built-in defaults"
@@ -1836,6 +1863,8 @@ fi
 # reviewer from the defaults, so the set is invalid on sight — named refusal.
 mr_author_fixture=maya.phanes
 changes_fixture='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
+# #209: consent present (grace clear) → the security-SET validity gate fires.
+notes_fixture="$notes_clear"
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'security_reviewer_set_invalid'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
