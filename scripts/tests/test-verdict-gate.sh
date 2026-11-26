@@ -1009,6 +1009,22 @@ else
   fail "B9 got rc=$RC out=$OUT"
 fi
 
+# B9b (#194 decision 8): the bound hit is UNKNOWN evidence, never a partial
+# decision — exactly 10 pages are read (the cap), the gate refuses fail-closed
+# naming the bound, and the merge PUT is never sent.
+notes_fixture="$TMPROOT/none.json"; notes_page2=""
+notes_full=1
+merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
+notes_full=0
+if [[ $RC -ne 0 && "$OUT" == *'cannot be evaluated (fail closed)'* ]] &&
+   [[ "$(grep -c 'notes?per_page=100&page=' "$MERGE_CALL_LOG")" -eq 10 ]] &&
+   ! grep -qE 'notes\?per_page=100&page=11' "$MERGE_CALL_LOG" &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B9b (#194 d8) overflow at the gate = unknown evidence: 10-page cap honoured, fail-closed, no PUT"
+else
+  fail "B9b got rc=$RC pages=$(grep -c 'notes?per_page=100&page=' "$MERGE_CALL_LOG") out=$OUT"
+fi
+
 print "\nPart B2 — post-126119 regression pins (classifier + probe diagnostic)"
 
 # B10: the published title-style clearing shape (note 125813) must parse as
@@ -2740,6 +2756,154 @@ if grep -q '`\*kortex\*`' "$doc" &&
   pass "F20 §1.9.5/#217 D2 + §1.9.8 glob rows + ruling-(A) ambient sentence updated in the normative doc"
 else
   fail "F20 doc correction missing or stale"
+fi
+
+# ────────────────────────────────────────────────────────────────────────────
+print "\nPart H — #194 decision 8: notes-read pagination (display paths, stubbed transport)"
+
+NOTES_CALL_LOG="$TMPROOT/notes-calls.log"
+NOTES_PAGE_DIR="$TMPROOT/notes-pages"
+mkdir -p "$NOTES_PAGE_DIR"
+
+# notes_page_fixture <path> <count> <id_base> <body_prefix>
+notes_page_fixture() {
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json, sys
+path, count, base, prefix = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+notes = [{"id": base + i, "system": False,
+          "created_at": "2026-11-24T10:00:00Z",
+          "author": {"username": "grace.phanes"},
+          "body": "%s note-%d" % (prefix, base + i)}
+         for i in range(count)]
+with open(path, "w") as handle:
+    json.dump(notes, handle)
+PY
+}
+
+# Fixtures:
+#  follow   — page 1 full (100 notes) + page 2 with one NEWEST marker note.
+#  overflow — every page full (100 notes x 10 pages = the 1000-note bound).
+#  single   — page 1 with 3 notes (single-page, must stay byte-identical).
+#  explicit — page 2 holds one marker; used for --page 2.
+notes_page_fixture "$NOTES_PAGE_DIR/follow-1.json" 100 1 "follow"
+notes_page_fixture "$NOTES_PAGE_DIR/follow-2.json" 1 5000 "NEWEST-MARKER"
+notes_page_fixture "$NOTES_PAGE_DIR/overflow-1.json" 100 1 "overflow"
+notes_page_fixture "$NOTES_PAGE_DIR/single-1.json" 3 1 "single"
+notes_page_fixture "$NOTES_PAGE_DIR/explicit-2.json" 1 9000 "PAGE2-MARKER"
+
+NOTES_SCENARIO=""
+
+api_get() {
+  print -r -- "GET:$1" >> "$NOTES_CALL_LOG"
+  local page=1
+  if [[ "$1" == *"&page="* ]]; then
+    page="${${1##*&page=}%%&*}"
+  fi
+  case "$NOTES_SCENARIO" in
+    follow)
+      if (( page == 1 )); then _API_RESPONSE="$(<"$NOTES_PAGE_DIR/follow-1.json")"
+      elif (( page == 2 )); then _API_RESPONSE="$(<"$NOTES_PAGE_DIR/follow-2.json")"
+      else _API_RESPONSE='[]'; fi ;;
+    overflow)
+      _API_RESPONSE="$(<"$NOTES_PAGE_DIR/overflow-1.json")" ;;
+    single)
+      if (( page == 1 )); then _API_RESPONSE="$(<"$NOTES_PAGE_DIR/single-1.json")"; else _API_RESPONSE='[]'; fi ;;
+    explicit)
+      if (( page == 2 )); then _API_RESPONSE="$(<"$NOTES_PAGE_DIR/explicit-2.json")"; else _API_RESPONSE='[]'; fi ;;
+    *) _API_RESPONSE='[]' ;;
+  esac
+  _API_STATUS=200
+  return 0
+}
+get_pat() { print -r -- 'stub-token'; }
+
+notes_run_mr() { : > "$NOTES_CALL_LOG"; RC=0; OUT=$(cmd_mr_notes "$@" 2>&1) || RC=$?; }
+notes_run_issue() { : > "$NOTES_CALL_LOG"; RC=0; OUT=$(cmd_issue_notes "$@" 2>&1) || RC=$?; }
+
+# H1 (a): a full first page is followed to page 2 — the exact transport
+# sequence is page 1 (legacy URL, no &page) then page 2 — and the NEWEST note
+# is present in the output with a totals footer.
+NOTES_SCENARIO=follow
+notes_run_mr oelite/test/project 999 emma
+h1_seq="$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$NOTES_CALL_LOG")"
+h1_expected="GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&sort=asc&order_by=created_at GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=2&sort=asc&order_by=created_at"
+if [[ $RC -eq 0 && "$OUT" == *'NEWEST-MARKER note-5000'* && "$OUT" == *'Notes total: 101 notes across 2 page(s) (complete)'* ]] &&
+   [[ "$h1_seq" == "$h1_expected" ]]; then
+  pass "H1 (a) multi-page follow: page 1→2 exact transport, newest note present, totals reported"
+else
+  fail "H1 got rc=$RC seq=$h1_seq out_tail=${OUT[-200,-1]}"
+fi
+
+# H2 (b): a full page at the 10-page bound emits the loud overflow record
+# naming the bound, marks the view TRUNCATED, and reads exactly 10 pages.
+NOTES_SCENARIO=overflow
+notes_run_mr oelite/test/project 998 emma
+h2_pages="$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG")"
+if [[ $RC -eq 0 && "$OUT" == *'[NOTES-OVERFLOW]'* && "$OUT" == *'1000 notes / 10 pages'* && "$OUT" == *'TRUNCATED'* && "$OUT" == *'Notes TRUNCATED: read hit the 1000-note / 10-page safety bound (1000 read)'* ]] &&
+   [[ "$h2_pages" -eq 10 ]]; then
+  pass "H2 (b) bound hit at 1000/10 pages: overflow record emitted, view marked truncated"
+else
+  fail "H2 got rc=$RC pages=$h2_pages out_tail=${OUT[-300,-1]}"
+fi
+
+# H5 (e): no unbounded read — the default paginated read never requests page 11
+# and an explicit --page beyond the bound is refused before any request.
+if ! grep -qE 'notes\?per_page=100&page=1[1-9]|notes\?per_page=100&page=[2-9][0-9]' "$NOTES_CALL_LOG"; then
+  pass "H5 (e) no unbounded read: no page above the 10-page cap was requested"
+else
+  fail "H5 a page above the cap was requested: $(grep -oE 'page=[0-9]+' "$NOTES_CALL_LOG" | sort -u | tr '\n' ' ')"
+fi
+NOTES_SCENARIO=single
+notes_run_issue oelite/test/project 194 emma --page 11
+if [[ $RC -ne 0 && "$OUT" == *'--page must be an integer in 1..10'* && "$OUT" == *'the cap is never raised, no unbounded read'* ]] &&
+   [[ ! -s "$NOTES_CALL_LOG" ]]; then
+  pass "H5 (e) explicit --page 11 is refused before any request (bound is the ceiling)"
+else
+  fail "H5 --page 11 got rc=$RC calls=$(cat "$NOTES_CALL_LOG" 2>/dev/null) out=$OUT"
+fi
+
+# H4 (d): a single-page (3-note) read is byte-identical to today — no footer,
+# no overflow record, exactly one request.
+NOTES_SCENARIO=single
+notes_run_mr oelite/test/project 997 emma
+h4_expected=$'=== Note id=1 | grace.phanes | 2026-11-24T10:00:00Z ===\nsingle note-1\n\n=== Note id=2 | grace.phanes | 2026-11-24T10:00:00Z ===\nsingle note-2\n\n=== Note id=3 | grace.phanes | 2026-11-24T10:00:00Z ===\nsingle note-3'
+if [[ $RC -eq 0 && "$OUT" == "$h4_expected" ]] &&
+   [[ "$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG")" -eq 1 ]] &&
+   [[ "$OUT" != *'Notes total:'* && "$OUT" != *'[NOTES-OVERFLOW]'* ]]; then
+  pass "H4 (d) single-page display read is byte-identical (no footer/overflow, 1 request)"
+else
+  fail "H4 got rc=$RC calls=$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG") out=$OUT"
+fi
+
+# H6: --page N fetches exactly page N (deterministic single-page request) and
+# --all paginates the full (bounded) history.
+NOTES_SCENARIO=explicit
+notes_run_mr oelite/test/project 999 emma --page 2
+h6_seq="$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$NOTES_CALL_LOG")"
+if [[ $RC -eq 0 && "$OUT" == *'PAGE2-MARKER note-9000'* && "$OUT" == *'Notes page 2 (per_page=100; explicit single page)'* ]] &&
+   [[ "$h6_seq" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=2&sort=asc&order_by=created_at" ]]; then
+  pass "H6 --page 2 fetches exactly page 2 (deterministic transport)"
+else
+  fail "H6 --page 2 got rc=$RC seq=$h6_seq out_tail=${OUT[-200,-1]}"
+fi
+
+NOTES_SCENARIO=follow
+notes_run_issue oelite/test/project 194 emma --all
+if [[ $RC -eq 0 && "$OUT" == *'NEWEST-MARKER note-5000'* && "$OUT" == *'Notes total: 101 notes across 2 page(s) (complete)'* ]]; then
+  pass "H6 --all paginates the full bounded history (issue-notes)"
+else
+  fail "H6 --all got rc=$RC out_tail=${OUT[-200,-1]}"
+fi
+
+# H7: --all on a single-page set keeps the same notes and adds ONLY the totals
+# footer (an explicit full-history request is allowed to report totals).
+NOTES_SCENARIO=single
+notes_run_mr oelite/test/project 996 emma --all
+if [[ $RC -eq 0 && "$OUT" == *'single note-1'* && "$OUT" == *'Notes total: 3 notes across 1 page(s) (complete)'* ]] &&
+   [[ "$OUT" != *'[NOTES-OVERFLOW]'* ]]; then
+  pass "H7 --all on a single page reports totals without an overflow record"
+else
+  fail "H7 got rc=$RC out=$OUT"
 fi
 
 print ""
