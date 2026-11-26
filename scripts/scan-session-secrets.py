@@ -181,6 +181,32 @@ def _environment_assignment_value(token: bytes) -> bytes | None:
     return value
 
 
+def _is_high_entropy_candidate(candidate: bytes) -> bool:
+    """Judge ONE candidate run: token length, structural path shape, entropy.
+
+    Extracted so the whole assignment run and its value half can be judged by
+    exactly the same rule (#201). Structural path test (Maya !211 125972): the
+    earlier blanket skip of any token containing a slash let a slash-bearing
+    base64 secret evade the entropy pass entirely (~half of raw base64 contains
+    a slash), and composed with the variable-reference RHS exemption into a full
+    evasion (Finding B/C). A slash-bearing run is treated as a path/symbol
+    reference only when it is structurally a path: at least two identifier-shaped
+    segments, no base64 marker, and at least one in-segment word separator.
+    Anything else — including random slash-bearing literals — still reaches the
+    entropy check below. Below token length a run cannot be a token-like literal
+    (TOKEN_RE's own threshold), so it is never a candidate.
+    """
+    if len(candidate) < 32:
+        return False
+    if _is_path_like_token(candidate):
+        return False
+    if len(set(candidate)) < 12:
+        return False
+    counts = [candidate.count(char) / len(candidate) for char in set(candidate)]
+    entropy = -sum(p * math.log2(p) for p in counts)
+    return entropy >= 4.2
+
+
 def has_high_entropy_token(data: bytes) -> bool:
     # Config/env KEYS are names, not values: drop a SCREAMING_SNAKE key that is
     # immediately followed by '=' before tokenising, so declarations such as
@@ -190,28 +216,29 @@ def has_high_entropy_token(data: bytes) -> bool:
     for token in TOKEN_RE.findall(data):
         assignment_value = _environment_assignment_value(token)
         if assignment_value is not None:
-            token = assignment_value
-            # The value half is now judged on its own; below token length it
-            # cannot be a token-like literal (TOKEN_RE's own threshold).
-            if len(token) < 32:
-                continue
-        # Structural path test (Maya !211 125972). The earlier blanket skip of
-        # any token containing a slash let a slash-bearing base64 secret evade
-        # the entropy pass entirely (~half of raw base64 contains a slash), and
-        # composed with the variable-reference RHS exemption into a full
-        # evasion (Finding B/C). A slash-bearing run is treated as a
-        # path/symbol reference only when it is structurally a path: at least
-        # two identifier-shaped segments, no base64 marker, and at least one
-        # in-segment word separator. Anything else — including random
-        # slash-bearing literals — still reaches the entropy check below.
-        if _is_path_like_token(token):
+            # SCREAMING_SNAKE assignment: the name side is already stripped by
+            # `_ENV_KEY_RE` above, so the value half is the correct unit of
+            # analysis here (#186 precision split).
+            if _is_high_entropy_candidate(assignment_value):
+                return True
             continue
-        if len(set(token)) < 12:
-            continue
-        counts = [token.count(char) / len(token) for char in set(token)]
-        entropy = -sum(p * math.log2(p) for p in counts)
-        if entropy >= 4.2:
+        # Whole-run judgement added by #199/!243: a bare ALL-CAPS name is never
+        # split, so the combined run is judged.
+        if _is_high_entropy_candidate(token):
             return True
+        # Value-half judgement IN ADDITION TO — not instead of — the whole run
+        # (#201, Maya 130075 on !243). A name dominated by ~15+ repetitions of a
+        # single character dilutes whole-run Shannon entropy below the 4.2
+        # threshold, masking a genuine 32-char high-entropy value that the
+        # pre-!243 value-only scanner caught. Re-applying the judgement to the
+        # post-'=' half closes that false negative; an assignment-shaped run is
+        # exempted only when BOTH the whole run and its value half are below
+        # threshold. '=' is not a base64 interior byte (only trailing padding),
+        # so no base64 blob is split here.
+        if b"=" in token:
+            value_half = token.partition(b"=")[2]
+            if _is_high_entropy_candidate(value_half):
+                return True
     return False
 
 
