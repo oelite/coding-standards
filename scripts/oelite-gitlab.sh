@@ -6285,6 +6285,10 @@ reject_merge_deletion() {
 # <note-id>` / `REFUSE verdict_conditional_undischarged <note-id> <reviewer>` /
 # `REFUSE verdict_unknown_reviewer <note-id> <reviewer>` /
 # `REFUSE verdict_authorization_untrusted <note-id> <author>` /
+# `REFUSE verdict_prose_only_withhold <note-id> <reviewer>` (#222: a roster
+# reviewer's WITHHOLDING verdict whose cause is the withheld-phrase prose
+# branch — no leading token, `Verdict:` label or bare `Verdict` label present;
+# the classification name is diagnostic only, the decision is unchanged) /
 # `REFUSE verdict_notes_*`. Evaluation is UNCONDITIONAL on the governed merge
 # path (Marcus !211 125836): omission of --verdict-gate can never bypass it;
 # the flag is accepted as a compatibility no-op. No network access beyond the
@@ -6846,7 +6850,21 @@ def main():
         if reviewer not in ROSTER:
             refuse("verdict_unknown_reviewer", note_id or "unknown", reviewer or "unknown")
         text = "\n".join(raw for raw, fenced in lines if not fenced)
-        latest[reviewer] = (created, note_id, token, conditions, reason, text)
+        # Determine cause: prose-only-withhold when no explicit verdict form
+        # (leading token, `Verdict:` label, or bare `Verdict` label) is present
+        # and the HOLD arises solely from the withheld-phrase prose branch.
+        # Cross-references §1.9.5's MR-author prose exemption: that exemption
+        # is status-reporting-only, never consent; here the classification
+        # cause is recorded so the refusal names it (issue #222).
+        def _explicit_form(raw):
+            visible = decorate(raw)
+            return bool(LEADING.match(visible) or LABEL.search(visible)
+                        or BARE_LABEL.fullmatch(visible))
+        prose_only_withhold = (token == "HOLD" and reason is None
+                               and not any(_explicit_form(raw)
+                                           for raw, fenced in lines if not fenced))
+        cause = "prose-only-withhold" if prose_only_withhold else "explicit-token"
+        latest[reviewer] = (created, note_id, token, conditions, reason, text, cause)
 
     def emit_self_verdicts():
         for _c, self_note, self_reviewer, self_tokens, _scopes, _cond, _withholding, _reason in self_verdicts:
@@ -6872,7 +6890,7 @@ def main():
     # absence check after Condition A refuses `verdict_absent`.
     clearing_records = []
     consent = set()
-    for reviewer, (created, note_id, token, conditions, reason, text) in sorted(latest.items()):
+    for reviewer, (created, note_id, token, conditions, reason, text, cause) in sorted(latest.items()):
         if reason:
             refuse(reason, note_id or "unknown")
         if withdrawn(text) and not durable(text):
@@ -6904,6 +6922,8 @@ def main():
             refuse("verdict_authorization_untrusted", *untrusted)
         if token == "CONDITIONAL":
             refuse("verdict_conditional_undischarged", note_id or "unknown", reviewer)
+        if cause == "prose-only-withhold":
+            refuse("verdict_prose_only_withhold", note_id or "unknown", reviewer)
         refuse("verdict", note_id or "unknown", reviewer, token)
 
     # Condition A (#196, Emma 130446): a WITHHOLDING self-verdict blocks the
@@ -7288,6 +7308,9 @@ cmd_mr_merge() {
         echo "[ERROR] MR !$mr_iid carries a verdict statement from an author outside the reviewer roster (note $blocking_id, author $blocking_reviewer); verdict provenance is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
       REFUSE\ verdict_ambiguous\ *)
         echo "[ERROR] MR !$mr_iid note $blocking_id carries a qualified, quoted, mixed or otherwise non-unambiguous verdict statement; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
+      REFUSE\ verdict_prose_only_withhold\ *)
+        echo "[ERROR] MR !$mr_iid has an active HOLD from $blocking_reviewer (note $blocking_id) at the reviewed SHA $expected_sha, classified as prose-only-withhold (verdict_prose_only_withhold): the note is not a verdict statement, but a roster reviewer's prose note binds as withholding at the current head. No merge sent." >&2
+        echo "[HINT] Remedy: $blocking_reviewer posts ONE bare scoped verdict as their latest note ('Verdict: PASS at $expected_sha' to clear, or '## HOLD: <reason> at $expected_sha' to keep the hold explicit), or Emma records a §1.9.4 AUTHORIZATION note. A prose update never clears a verdict; avoid verdict vocabulary in reviewer status notes (#222)." >&2 ;;
       REFUSE\ verdict_self_author_withheld\ *)
         echo "[ERROR] MR !$mr_iid carries a WITHHOLDING self-verdict (verdict_self_author_withheld): the MR author ($blocking_reviewer) records $blocking_verdict on their own MR (note $blocking_id) at the reviewed SHA $expected_sha; the author's own objection must be PO-overridden before merge. No merge sent." >&2
         echo "[HINT] A roster-member author's HOLD/BLOCKED/CHANGES REQUESTED/CONDITIONAL on their own MR blocks (#196 Condition A, Emma note 130446). The ONLY remedy is a later emma-authored override note that names the self-verdict note, the reviewer, the verdict token and the exact reviewed SHA: AUTHORIZATION: clears $blocking_reviewer $blocking_verdict note $blocking_id at $expected_sha (or the author posts a later clearing verdict at this head)." >&2 ;;

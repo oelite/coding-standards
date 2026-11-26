@@ -1232,8 +1232,8 @@ gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
 # withholds exactly as before — the scoping fix only applies after an
 # explicit verdict statement.
 F=$(fixture "$(note 222 2026-11-25T21:52:00Z grace.phanes "Approval withheld on CI: pipeline pending.")")
-gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 222 grace HOLD' \
-  "B26 #190b lead withhold phrase unchanged"
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 222 grace' \
+  "B26 #190b lead withhold phrase unchanged (withholds; #222 names prose-only cause)"
 
 # B27 (#196 + #209): a roster-member MR author's own verdict statement is
 # excluded from the consent set and surfaced as a SELF_VERDICT record; it
@@ -2741,6 +2741,37 @@ if grep -q '`\*kortex\*`' "$doc" &&
 else
   fail "F20 doc correction missing or stale"
 fi
+
+print ""
+print "Part E — #222: roster reviewer prose binds as withholding; cause named"
+
+# E222-1: the !303 shape — a reviewer's documentation-only refresh note that merely
+# MENTIONS a clearing token in prose. It is not a verdict statement, so it
+# binds as withholding at the current head, and the refusal names the
+# classification cause (#222) instead of a bare `verdict ... HOLD`.
+F=$(fixture "$(note 2221 2026-11-26T09:00:00Z grace.phanes 'Description refreshed (documentation-only): no code change, no push, no merge, no approval change. Maya security PASS (note 130576) recorded.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2221 grace' \
+  "E222-1 reviewer prose note naming a clear binds as withhold; cause is prose-only"
+
+# E222-2: contrast — an EXPLICIT withholding token keeps the original refusal shape
+# (the cause refinement must not relabel a real token-led hold).
+F=$(fixture "$(note 2222 2026-11-26T09:00:00Z grace.phanes '## HOLD: awaiting the security addendum')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 2222 grace HOLD' \
+  "E222-2 explicit HOLD keeps REFUSE verdict ... HOLD (cause refinement is diagnostic-only)"
+
+# E222-3: the documented remedy — a later bare scoped clearing verdict from the same
+# reviewer clears the prose-only withhold (latest wins).
+F=$(fixture \
+  "$(note 2223 2026-11-26T09:00:00Z grace.phanes 'Description refreshed (documentation-only). no approval change.')" \
+  "$(note 2224 2026-11-26T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "E222-3 later bare scoped PASS from the same reviewer clears the prose-only withhold"
+
+# E222-4: a prose-only note from a NON-roster author is still unknown evidence, not
+# a binding verdict (roster-only binding; fail-closed either way).
+F=$(fixture "$(note 2225 2026-11-26T09:00:00Z ethan.phanes 'Status update: no approval change.')")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "E222-4 non-roster prose note refuses (unknown evidence / verdict_absent)"
 
 print ""
 print "Results: $PASS passed, $FAIL failed"

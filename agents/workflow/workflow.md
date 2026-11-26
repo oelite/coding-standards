@@ -359,6 +359,13 @@ Your MR note is a **consent record**: the mandatory verdict gate (see `GIT-WORKF
 
 **MR authors (not reviewers):** status notes are not verdicts. A note written by the MR's own author that classifies only through withheld-phrase prose — a sentence like "No approval or merge action taken." — creates no verdict record (#188): the author cannot approve their own MR, so there is no consent to withhold. This is not a vote and not a bypass: the author's bare `HOLD`/`BLOCKED`/`CHANGES REQUESTED`/`CONDITIONAL` line, any `Verdict: <token>` statement, or any scoped verdict still fails closed as unknown evidence, and every non-author note is classified exactly as before.
 
+**Reviewers: a prose note binds as a withhold at the current head.** The #188 exemption is **author-only**. For a roster reviewer, a note that is not a bare scoped verdict (a documentation refresh, a status update, or a sentence containing "no approval" / "approval withheld") becomes that reviewer's LATEST verdict and therefore withholds consent at the current head until the reviewer posts a fresh bare scoped verdict. Two practical consequences:
+
+- Do not post status/refresh notes as a reviewer without ending with (or separately posting) exactly one bare scoped verdict line: `Verdict: PASS at <40-hex SHA>` or `## HOLD: <reason> at <40-hex SHA>`.
+- Avoid verdict vocabulary in reviewer prose. "No approval change", "not approved yet", "approval withheld pending X" are all caught and bind as HOLD.
+
+A refusal in this shape is reported with the classification cause named (e.g. `verdict_prose_only_withhold`, or `REFUSE verdict ... HOLD` on runs built before that diagnostic landed) and the exact remedy: post a bare scoped verdict as the reviewer's latest note (#222). The decision is unchanged and still fail-closed; only the diagnostic is more specific.
+
 ### Agent Session Protocol (MR-Centric Model)
 
 ```bash
