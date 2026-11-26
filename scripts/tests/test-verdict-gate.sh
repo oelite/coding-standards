@@ -1738,14 +1738,32 @@ if [[ $RC -ne 0 && "$OUT" == *'substitute reviewer cannot be the merge authority
 else
   fail "D4 got rc=$RC out=$OUT"
 fi
-mr_author_fixture=daniel.phanes
+mr_author_fixture=grace.phanes
 changes_fixture='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
-approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
-merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer daniel "testing"
-if [[ $RC -ne 0 && "$OUT" == *"'daniel' is the MR author"* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer grace "testing"
+mr_author_fixture=daniel.phanes
+if [[ $RC -ne 0 && "$OUT" == *"'grace' is the MR author"* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "D5 --substitute-reviewer <mr-author> refuses with no PUT"
 else
   fail "D5 got rc=$RC out=$OUT"
+fi
+
+# D5b (#217 D1): a NON-roster name is refused at flag parse — validate_agent
+# only knows the 12-agent identity list, but the substitute must resolve to a
+# verdict-roster member (grace/maya/olivia/marcus/felix). Refused before any
+# request is sent.
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer daniel "testing"
+if [[ $RC -ne 0 && "$OUT" == *"'daniel' is not a verdict-roster reviewer"* ]] && ! grep -q 'GET:/projects' "$MERGE_CALL_LOG"; then
+  pass "D5b --substitute-reviewer non-roster name refuses at parse (#217 D1)"
+else
+  fail "D5b got rc=$RC out=$OUT"
+fi
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer victor "testing"
+if [[ $RC -ne 0 && "$OUT" == *"'victor' is not a verdict-roster reviewer"* ]] && ! grep -q 'GET:/projects' "$MERGE_CALL_LOG"; then
+  pass "D5c --substitute-reviewer victor (not verdict-capable) refuses at parse (#217 D1)"
+else
+  fail "D5c got rc=$RC out=$OUT"
 fi
 
 # D6 (substitution): a named, reasoned substitute satisfies the security-path
@@ -2327,6 +2345,401 @@ if [[ $RC -ne 0 && "$OUT" == *'head moved during the draft clear'* &&
   pass "D16 mr-undraft restores the draft state via a re-prefixed TITLE when the head moves during the PUT"
 else
   fail "D16 got rc=$RC out=$OUT payloads=$(cat "$undraft_guard_log" 2>/dev/null)"
+fi
+
+# ────────────────────────────────────────────────────────────────────
+# Part F — #217: verdict-gate consent gaps (D1 ambient substitution ban,
+# D2 self-verdict supersession validity, D3 security-glob corrections)
+# ────────────────────────────────────────────────────────────────────
+print "\nPart F — #217 D1/D2/D3: ambient substitution, self-verdict validity, globs"
+
+# Direct `mr_merge_gate approvals` fixtures (the governed gate, not the
+# verdict classifier). A security-path diff makes the security-reviewer rule
+# fire, so an ambient substitute would visibly re-point the requirement.
+d1_mr="$TMPROOT/d1-mr.json"
+print -r -- '{"sha":"'"$REVIEWED_SHA"'","head_pipeline":{"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"2026-11-24T12:00:00Z"},"author":{"username":"daniel.phanes"},"diff_refs":{"head_sha":"'"$REVIEWED_SHA"'"}}' > "$d1_mr"
+d1_appr="$TMPROOT/d1-appr.json"
+print -r -- '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"felix.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"olivia.phanes"},"approved_at":"2026-11-24T12:00:00Z"}]}' > "$d1_appr"
+d1_appr_marcus="$TMPROOT/d1-appr-marcus.json"
+print -r -- '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"felix.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"marcus.phanes"},"approved_at":"2026-11-24T12:00:00Z"}]}' > "$d1_appr_marcus"
+d1_changes_sec="$TMPROOT/d1-changes-sec.json"
+print -r -- '{"changes":[{"old_path":"scripts/oelite-gitlab.sh","new_path":"scripts/oelite-gitlab.sh"}]}' > "$d1_changes_sec"
+d1_clearing="$TMPROOT/d1-clearing.txt"
+: > "$d1_clearing"
+
+# F1 (#217 D1, approvals site): the ambient variable set WITHOUT the flag
+# refuses with a recorded line — it never re-points the reviewer.
+export OELITE_SECURITY_REVIEWER_SUBSTITUTE=olivia
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr" "$d1_changes_sec" "$d1_clearing" "" 2>/dev/null)
+unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
+if [[ "$OUT" == 'REFUSE substitute_reviewer_ambient olivia' ]]; then
+  pass "F1 ambient substitute without flag refuses with a recorded line (approvals gate, #217 D1)"
+else
+  fail "F1 got: $OUT"
+fi
+
+# F2 (#217 D1): an ambient value equal to the explicit flag value IS the
+# sanctioned flag-derived channel — the merge proceeds and records it.
+export OELITE_SECURITY_REVIEWER_SUBSTITUTE=marcus
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr_marcus" "$d1_changes_sec" "$d1_clearing" "marcus" 2>/dev/null)
+unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
+if grep -qx 'PROCEED' <<< "$OUT" && [[ "$OUT" == *'SECURITY_SUBSTITUTION marcus'* ]]; then
+  pass "F2 ambient==explicit flag value proceeds and records the substitution (sanctioned channel)"
+else
+  fail "F2 got: $OUT"
+fi
+
+# F3 (#217 D1): the explicit flag alone (no ambient) still substitutes.
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr_marcus" "$d1_changes_sec" "$d1_clearing" "marcus" 2>/dev/null)
+if grep -qx 'PROCEED' <<< "$OUT" && [[ "$OUT" == *'SECURITY_SUBSTITUTION marcus'* ]]; then
+  pass "F3 explicit flag only substitutes and records (valid roster substitute works)"
+else
+  fail "F3 got: $OUT"
+fi
+
+# F4 (#217 D1): an ambient NON-ROSTER name without the flag refuses as ambient
+# (never honoured, never re-points the requirement).
+export OELITE_SECURITY_REVIEWER_SUBSTITUTE=random.contractor
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr" "$d1_changes_sec" "$d1_clearing" "" 2>/dev/null)
+unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
+if [[ "$OUT" == 'REFUSE substitute_reviewer_ambient random.contractor' ]]; then
+  pass "F4 ambient non-roster substitute refuses (approvals gate, #217 D1)"
+else
+  fail "F4 got: $OUT"
+fi
+
+# F5 (#217 D1): a NON-ROSTER explicit substitute is refused by the gate itself
+# (defence-in-depth behind the parse-time check).
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr_marcus" "$d1_changes_sec" "$d1_clearing" "victor" 2>/dev/null)
+if [[ "$OUT" == 'REFUSE substitute_reviewer_refused victor not_verdict_roster' ]]; then
+  pass "F5 gate-side non-roster substitute refuses (not_verdict_roster, #217 D1)"
+else
+  fail "F5 got: $OUT"
+fi
+
+# F6 (#217 D1, deficits site): ambient poisoning cannot change the coverage
+# report — the ambient value is reported and the built-in maya requirement
+# stands (the requirement is NOT re-pointed at olivia).
+export OELITE_SECURITY_REVIEWER_SUBSTITUTE=olivia
+OUT=$(mr_merge_gate deficits "$d1_mr" "$d1_appr" "$d1_changes_sec" "$d1_clearing" "" 2>/dev/null)
+unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
+if [[ "$OUT" == *'DEFICIT_CONFIG substitute_reviewer_ambient olivia'* &&
+      "$OUT" == *'DEFICIT_TRIGGER maya security-path'* &&
+      "$OUT" != *'DEFICIT_TRIGGER olivia'* ]]; then
+  pass "F6 ambient substitute cannot change the DEFICIT report; maya still required (#217 D1)"
+else
+  fail "F6 got: $OUT"
+fi
+
+# F7 family (#217 D1 / Emma PO ruling (A), !258): the governed merge path
+# captures an inherited ambient OELITE_SECURITY_REVIEWER_SUBSTITUTE BEFORE its
+# flag-derived export and REFUSES when it is non-empty and differs from the
+# explicit --substitute-reviewer value (including when no flag is passed). The
+# old "silently neutralised" behaviour is REPLACED by an explicit, recorded
+# refusal (inertness is not the property D1 protects, evidence is). The
+# export/unset pair stays, and ambient == flag remains the sanctioned channel.
+# Part F restores the merge-PUT stub here: the undraft-guard stubs above leave
+# a stale api_put definition (state=opened, wrong SHA) that would fail the
+# post-merge verification of the F7c/F7d success pins.
+api_put() { print -r -- "PUT:$1" >> "$MERGE_CALL_LOG"; print -r -- "$3" > "$MERGE_PAYLOAD_LOG"; _API_STATUS=200; _API_RESPONSE="{\"state\": \"merged\", \"sha\": \"$REVIEWED_SHA\", \"diff_refs\": {\"head_sha\": \"$REVIEWED_SHA\"}}"; return 0; }
+# The #197 undraft stub above replaced api_get without a /user branch; define
+# the merge-path transport again for this part (MR 999, author daniel).
+api_get() {
+  if [[ "$1" == "/user" ]]; then
+    _API_STATUS=200; _API_RESPONSE='{"username":"emma.phanes","id":7}'; return 0
+  fi
+  _API_STATUS=200
+  case "$1" in
+    */merge_requests/999/approvals) _API_RESPONSE="$approvals_fixture" ;;
+    */merge_requests/999/changes) _API_RESPONSE="$changes_fixture" ;;
+    */merge_requests/999/notes*) _API_RESPONSE="$(<"$notes_fixture")" ;;
+    */merge_requests/999) _API_RESPONSE="{\"sha\": \"$REVIEWED_SHA\", \"head_pipeline\": {\"status\": \"success\", \"sha\": \"$REVIEWED_SHA\", \"created_at\": \"2026-11-24T12:00:00Z\"}, \"author\": {\"username\": \"${mr_author_fixture:-daniel.phanes}\"}, \"diff_refs\": {\"head_sha\": \"$REVIEWED_SHA\"}}" ;;
+    *) _API_RESPONSE='{}' ;;
+  esac
+  return 0
+}
+notes_fixture=$(fixture "$(note 496 2026-11-24T10:00:00Z grace.phanes '## PASS')")
+notes_page2=""; notes_full=0
+changes_fixture='{"changes":[{"old_path":"scripts/oelite-gitlab.sh","new_path":"scripts/oelite-gitlab.sh"}]}'
+approvals_fixture='{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"felix.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"olivia.phanes"},"approved_at":"2026-11-24T12:00:00Z"}]}'
+approvals_fixture_marcus='{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"felix.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"marcus.phanes"},"approved_at":"2026-11-24T12:00:00Z"}]}'
+
+# F7 (flip): ambient set, NO flag → refuse with the recorded line and no PUT;
+# the built-in maya requirement is never re-pointed (no substitution record).
+OELITE_SECURITY_REVIEWER_SUBSTITUTE=olivia merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 &&
+      "$OUT" == *"substitute_reviewer_ambient: OELITE_SECURITY_REVIEWER_SUBSTITUTE is set in the environment to 'olivia'"* &&
+      "$OUT" == *'No merge sent.'* &&
+      "$OUT" != *'security_reviewer_substitution'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "F7 governed merge: ambient substitute + no flag REFUSES (recorded line, no PUT; maya requirement unchanged)"
+else
+  fail "F7 got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# F7b: ambient set AND a DIFFERING non-empty flag value → refuse naming the
+# ambient value (the flag cannot legitimise a different inherited name).
+approvals_fixture="$approvals_fixture_marcus"
+OELITE_SECURITY_REVIEWER_SUBSTITUTE=olivia merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer marcus "maya OOTO for this window"
+if [[ $RC -ne 0 &&
+      "$OUT" == *"substitute_reviewer_ambient: OELITE_SECURITY_REVIEWER_SUBSTITUTE is set in the environment to 'olivia'"* &&
+      "$OUT" == *'No merge sent.'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "F7b governed merge: ambient != flag value REFUSES naming the ambient value (no PUT)"
+else
+  fail "F7b got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# F7c: ambient == flag value is the sanctioned overlap → proceeds, and the
+# substitution lands in the merge record (F2 parity on the governed path).
+OELITE_SECURITY_REVIEWER_SUBSTITUTE=marcus merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer marcus "maya OOTO for this window"
+if [[ $RC -eq 0 && "$OUT" == *'[MERGE-RECORD] security_reviewer_substitution: required=maya -> required=marcus'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "F7c governed merge: ambient == flag value proceeds and records the substitution (F2 parity)"
+else
+  fail "F7c got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# F7d: empty ambient + explicit flag → proceeds normally (no false refusal).
+merge_run emma --sha "$REVIEWED_SHA" --substitute-reviewer marcus "maya OOTO for this window"
+if [[ $RC -eq 0 && "$OUT" == *'[MERGE-RECORD] security_reviewer_substitution: required=maya -> required=marcus'* &&
+      "$OUT" != *'substitute_reviewer_ambient'* ]] && grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "F7d governed merge: empty ambient + explicit flag proceeds without a refusal (no false positive)"
+else
+  fail "F7d got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# F7e: a non-roster ambient name, no flag → refuse echoing the RAW name (not
+# roster-mapped, not dropped).
+approvals_fixture=""
+OELITE_SECURITY_REVIEWER_SUBSTITUTE=random.contractor merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 &&
+      "$OUT" == *"substitute_reviewer_ambient: OELITE_SECURITY_REVIEWER_SUBSTITUTE is set in the environment to 'random.contractor'"* &&
+      "$OUT" == *'No merge sent.'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "F7e governed merge: non-roster ambient name REFUSES echoing the raw name (no roster mapping, no PUT)"
+else
+  fail "F7e got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+changes_fixture=""
+approvals_fixture=""
+notes_fixture="$TMPROOT/none.json"
+
+# ── Olivia's !258 review pins: AC4×D1 composition on the DIRECT gate ──
+# The direct `mr_merge_gate approvals` invocation is the site where AC4's
+# exception channel and D1's ambient tripwire both live; these pins prove they
+# compose without widening either (F8/F9 intentionally skipped — do not reuse).
+
+# F21 (Olivia): AC4's exception channel can never trip D1's tripwire. Direct
+# approvals gate with OELITE_REVIEWER_EXCEPTION set to a roster member on a
+# NON-security trigger (validation-endpoint → olivia, waived by the exception),
+# NO substitute argv, NO ambient substitute → the run proceeds down its normal
+# path and NO substitute_reviewer_ambient record appears anywhere.
+d1_changes_val="$TMPROOT/d1-changes-validator.json"
+print -r -- '{"changes":[{"old_path":"src/FooValidator.cs","new_path":"src/FooValidator.cs"}]}' > "$d1_changes_val"
+d1_appr_gf="$TMPROOT/d1-appr-grace-felix.json"
+print -r -- '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"felix.phanes"},"approved_at":"2026-11-24T12:00:00Z"}]}' > "$d1_appr_gf"
+f21_err="$TMPROOT/f21-stderr.txt"
+export OELITE_REVIEWER_EXCEPTION=olivia
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr_gf" "$d1_changes_val" "$d1_clearing" "" 2>"$f21_err")
+unset OELITE_REVIEWER_EXCEPTION
+if [[ "$OUT" == PROCEED* && "$OUT" != *'substitute_reviewer_ambient'* &&
+      "$(cat "$f21_err")" != *'substitute_reviewer_ambient'* ]]; then
+  pass "F21 AC4 exception on a non-security trigger proceeds; no substitute_reviewer_ambient record anywhere (AC4×D1 non-collision)"
+else
+  fail "F21 got: $OUT err: $(cat "$f21_err")"
+fi
+
+# F22 (Olivia): the AC4 security-path refusal survives the D1 merge intact.
+# Direct approvals gate: exception naming maya on a security-triggered path
+# refuses with the exact E6 shape — no exception is ever a security waiver.
+export OELITE_REVIEWER_EXCEPTION=maya
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr" "$d1_changes_sec" "$d1_clearing" "" 2>/dev/null)
+unset OELITE_REVIEWER_EXCEPTION
+if [[ "$OUT" == 'REFUSE reviewer_exception_security maya scripts/oelite-gitlab.sh' ]]; then
+  pass "F22 AC4 security-path refusal intact under D1 (exact reviewer_exception_security shape)"
+else
+  fail "F22 got: $OUT"
+fi
+
+# F23 (Olivia, finding #2): the gate-level author refusal is now pinned. Direct
+# approvals gate with the substitute naming the MR author refuses with the
+# exact recorded line (the code existed; nothing pinned it).
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr" "$d1_changes_sec" "$d1_clearing" "daniel.phanes" 2>/dev/null)
+if [[ "$OUT" == 'REFUSE substitute_reviewer_refused daniel mr_author' ]]; then
+  pass "F23 gate-level author refusal: substitute == MR author refuses (mr_author)"
+else
+  fail "F23 got: $OUT"
+fi
+
+# F24 (Olivia): differing ambient and flag values refuse on the DIRECT gate
+# path too — the poisoned ambient name is reported, never honoured.
+export OELITE_SECURITY_REVIEWER_SUBSTITUTE=olivia
+OUT=$(mr_merge_gate approvals "$d1_mr" "$d1_appr" "$d1_changes_sec" "$d1_clearing" "marcus" 2>/dev/null)
+unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
+if [[ "$OUT" == 'REFUSE substitute_reviewer_ambient olivia' ]]; then
+  pass "F24 direct gate: ambient differs from the explicit flag → refuses naming the ambient value"
+else
+  fail "F24 got: $OUT"
+fi
+
+# ── D2: self-verdict supersession uses the strict classifier ─────────
+# A roster author's later self-note supersedes their own withholding ONLY if
+# that note would itself be a valid clearing verdict (bare, unquoted,
+# unconditional, scope-consistent). Every validity defect keeps the original
+# refusal and surfaces the defective note on stderr.
+d2_err="$TMPROOT/d2-stderr.txt"
+
+# F10: qualified `Verdict: PASS: pending checks` does NOT supersede.
+F=$(fixture "$(note 410 2026-11-25T23:20:00Z grace.phanes '## HOLD')" \
+            "$(note 411 2026-11-25T23:25:00Z grace.phanes 'Verdict: PASS: pending checks')")
+OUT=$(mr_merge_verdict_gate "$REVIEWED_SHA" --mr-author grace.phanes "$F" 2>"$d2_err")
+if [[ "$OUT" == 'REFUSE verdict_self_author_withheld 410 grace HOLD' &&
+      "$(cat "$d2_err")" == *'SELF_VERDICT_DEFECTIVE 411 grace PASS verdict_ambiguous'* ]]; then
+  pass "F10 qualified author clear does NOT supersede; original refusal stands + defect surfaced (#217 D2)"
+else
+  fail "F10 got: $OUT err: $(cat "$d2_err")"
+fi
+
+# F11: `## PASS because CI passed` does NOT supersede.
+F=$(fixture "$(note 412 2026-11-25T23:20:00Z grace.phanes '## HOLD')" \
+            "$(note 413 2026-11-25T23:25:00Z grace.phanes '## PASS because CI passed')")
+OUT=$(mr_merge_verdict_gate "$REVIEWED_SHA" --mr-author grace.phanes "$F" 2>"$d2_err")
+if [[ "$OUT" == 'REFUSE verdict_self_author_withheld 412 grace HOLD' &&
+      "$(cat "$d2_err")" == *'SELF_VERDICT_DEFECTIVE 413 grace PASS verdict_ambiguous'* ]]; then
+  pass "F11 'PASS because ...' author clear does NOT supersede; original refusal stands + defect surfaced"
+else
+  fail "F11 got: $OUT err: $(cat "$d2_err")"
+fi
+
+# F12: quoted `> PASS` does NOT supersede (two-layer: original refusal named,
+# defective note surfaced).
+F=$(fixture "$(note 414 2026-11-25T23:20:00Z grace.phanes '## HOLD')" \
+            "$(note 415 2026-11-25T23:25:00Z grace.phanes '> PASS')")
+OUT=$(mr_merge_verdict_gate "$REVIEWED_SHA" --mr-author grace.phanes "$F" 2>"$d2_err")
+if [[ "$OUT" == 'REFUSE verdict_self_author_withheld 414 grace HOLD' &&
+      "$(cat "$d2_err")" == *'SELF_VERDICT_DEFECTIVE 415 grace PASS verdict_ambiguous'* ]]; then
+  pass "F12 quoted '> PASS' author clear does NOT supersede; original refusal stands + defect surfaced"
+else
+  fail "F12 got: $OUT err: $(cat "$d2_err")"
+fi
+
+# F13 (Marcus control + Grace !258 note 133467 defect-1): a backticked `PASS`
+# yields no clearing token and does NOT supersede; the token-less defective
+# note is now surfaced (SELF_VERDICT_DEFECTIVE) exactly like quoted ones —
+# never silently dropped. The classifier yields no token, so the print contract
+# renders the token column as `ambiguous`.
+F=$(fixture "$(note 416 2026-11-25T23:20:00Z grace.phanes '## HOLD')" \
+            "$(note 417 2026-11-25T23:25:00Z grace.phanes '`PASS`')")
+OUT=$(mr_merge_verdict_gate "$REVIEWED_SHA" --mr-author grace.phanes "$F" 2>"$d2_err")
+if [[ "$OUT" == 'REFUSE verdict_self_author_withheld 416 grace HOLD' &&
+      "$(cat "$d2_err")" == *'SELF_VERDICT_DEFECTIVE 417 grace ambiguous verdict_ambiguous'* ]]; then
+  pass "F13 backticked 'PASS' does NOT supersede + defect-1 surfaces the token-less note (#217 D2, Grace 133467)"
+else
+  fail "F13 got: $OUT err: $(cat "$d2_err")"
+fi
+
+# F14: a multi-token author note (PASS + HOLD in one note) is ambiguous and
+# does NOT supersede (fail-open shape: the old path accepted any CLEARING token).
+# Two-layer: the defective note is surfaced with both tokens and the reason.
+F=$(fixture "$(note 418 2026-11-25T23:20:00Z grace.phanes '## HOLD')" \
+            "$(note 419 2026-11-25T23:25:00Z grace.phanes $'## PASS\n\n## HOLD')")
+OUT=$(mr_merge_verdict_gate "$REVIEWED_SHA" --mr-author grace.phanes "$F" 2>"$d2_err")
+if [[ "$OUT" == 'REFUSE verdict_self_author_withheld 418 grace HOLD' &&
+      "$(cat "$d2_err")" == *'SELF_VERDICT_DEFECTIVE 419 grace HOLD PASS verdict_ambiguous'* ]]; then
+  pass "F14 multi-token author note does NOT supersede; original refusal stands + defect surfaced (#217 D2)"
+else
+  fail "F14 got: $OUT err: $(cat "$d2_err")"
+fi
+
+# F15 (positive control): a bare, unquoted, unconditional author clear DOES
+# supersede — both disclosure records remain surfaced. #209 also requires an
+# INDEPENDENT clearing verdict at the head (author self-verdicts never count as
+# consent), so maya supplies that consent while the author's HOLD→PASS pair
+# exercises the #217 D2 supersession path.
+F=$(fixture "$(note 420 2026-11-25T23:20:00Z grace.phanes '## HOLD')" \
+            "$(note 421 2026-11-25T23:25:00Z grace.phanes '## PASS')" \
+            "$(note 499 2026-11-25T23:30:00Z maya.phanes '## PASS')")
+OUT=$(mr_merge_verdict_gate "$REVIEWED_SHA" --mr-author grace.phanes "$F" 2>/dev/null)
+if [[ "$OUT" == PROCEED* && "$OUT" == *'SELF_VERDICT 420 grace HOLD'* &&
+      "$OUT" == *'SELF_VERDICT 421 grace PASS'* ]]; then
+  pass "F15 bare author clear supersedes the withholding (valid clear, latest wins)"
+else
+  fail "F15 got: $OUT"
+fi
+
+# F16 (parity): the SAME qualified body from a NON-author reviewer refuses
+# verdict_ambiguous — no divergence between the author and reviewer paths.
+F=$(fixture "$(note 422 2026-11-25T23:20:00Z maya.phanes 'Verdict: PASS: pending checks')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 422' \
+  "F16 non-author qualified clear refuses verdict_ambiguous (strict-classifier parity)"
+
+# F17 (parity, multi-token): a reviewer note mixing PASS and HOLD refuses
+# verdict_ambiguous, matching the author path above.
+F=$(fixture "$(note 423 2026-11-25T23:20:00Z maya.phanes $'## PASS\n\n## HOLD')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 423' \
+  "F17 non-author multi-token clear refuses verdict_ambiguous (strict-classifier parity)"
+
+# ── D3: security-glob corrections ────────────────────────────────────
+# The changed paths are repo-relative; 'helios/kortex/*' can never match a
+# kortex repo's own layout (src/...). '*kortex*' matches, and the gate's own
+# readiness helper scripts/mr_readiness.py is now covered.
+glob_out=$(python3 - "$WRAPPER" <<'PY'
+import fnmatch, re, sys
+src = open(sys.argv[1]).read()
+m = re.search(r"DEFAULT_SECURITY_PATTERNS = (\(.*?\n\))", src, re.S)
+pats = eval(m.group(1))
+def match(path):
+    low = path.lower()
+    return any(fnmatch.fnmatch(low, p.lower()) for p in pats)
+checks = {
+    "kortex_repo_relative": match("src/Kortex/Middleware/AuthMiddleware.cs"),
+    "kortex_path": match("helios/kortex/src/x.cs"),
+    "mr_readiness": match("scripts/mr_readiness.py"),
+    "sec_patterns_doc": match("1_dotNet_coding_standards/SECURITY-PATTERNS.md"),
+    "old_prefix_only": fnmatch.fnmatch("src/x.cs", "helios/kortex/*"),
+    "has_star_kortex": "*kortex*" in pats,
+    "has_mr_readiness": "scripts/mr_readiness.py" in pats,
+    "no_old_prefix": "helios/kortex/*" not in pats,
+}
+for k in ("kortex_repo_relative","kortex_path","mr_readiness","sec_patterns_doc","has_star_kortex","has_mr_readiness","no_old_prefix"):
+    print(k, "true" if checks[k] else "false")
+print("old_prefix_only", "true" if checks["old_prefix_only"] else "false")
+PY
+)
+for _gc in kortex_repo_relative kortex_path mr_readiness sec_patterns_doc has_star_kortex has_mr_readiness no_old_prefix; do
+  if [[ "$glob_out" == *"$_gc true"* ]]; then
+    pass "F18 glob proof: $_gc"
+  else
+    fail "F18 glob proof: $_gc (glob_out: ${glob_out//$'\n'/ | })"
+  fi
+done
+if [[ "$glob_out" == *'old_prefix_only false'* ]]; then
+  pass "F18 glob proof: helios/kortex/* cannot match a repo-relative src/... layout"
+else
+  fail "F18 glob proof: old_prefix_only (glob_out: ${glob_out//$'\n'/ | })"
+fi
+
+# F19: the default pattern set is still a strict superset of the documented
+# (#190c) hardening globs — the D3 correction removes nothing else.
+if grep -q '"scripts/oelite-gitlab.sh"' "$WRAPPER" &&
+   grep -q '"scripts/tests/\*"' "$WRAPPER" &&
+   grep -q '"\*/security-patterns.md"' "$WRAPPER"; then
+  pass "F19 D3 correction preserves the existing wrapper/tests/security-patterns globs"
+else
+  fail "F19 a documented default glob was dropped"
+fi
+
+# F20: the normative doc matches the corrected globs, no longer over-claims
+# "latest wins, as for any reviewer" for author self-verdict supersession, and
+# §1.9.8 states Emma's binding ruling (A) for the ambient substitute verbatim.
+doc="$SCRIPT_DIR/../5_git_workflow_standards/GIT-WORKFLOW-STANDARDS.md"
+f20_sentence='An `OELITE_SECURITY_REVIEWER_SUBSTITUTE` inherited from the environment is never honoured: the gate captures it before the governed merge path applies its flag-derived export and, when it is non-empty and differs from the explicit `--substitute-reviewer` value (including when no flag is passed), **refuses** the merge as `substitute_reviewer_ambient <name>` with the named refusal line and no PUT, reports `DEFICIT_CONFIG substitute_reviewer_ambient <name>` on the readiness path with the built-in `maya` requirement unchanged, and refuses identically on a direct gate invocation; the only sanctioned overlap is an ambient value exactly equal to the explicit flag value, which proceeds as an ordinary recorded flag substitution — so no ambient value is ever silently overwritten, ever honours a substitute, or ever re-points a requirement.'
+if grep -q '`\*kortex\*`' "$doc" &&
+   grep -q '`scripts/mr_readiness.py`' "$doc" &&
+   ! grep -q 'A later CLEARING self-verdict from the same author supersedes an earlier withholding one (latest wins, as for any reviewer)' "$doc" &&
+   grep -q 'or a multi-token note) does \*\*not\*\* supersede' "$doc" &&
+   grep -Fq "$f20_sentence" "$doc"; then
+  pass "F20 §1.9.5/#217 D2 + §1.9.8 glob rows + ruling-(A) ambient sentence updated in the normative doc"
+else
+  fail "F20 doc correction missing or stale"
 fi
 
 print ""
