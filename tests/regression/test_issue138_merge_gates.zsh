@@ -61,6 +61,7 @@ GET_APPROVALS_STATUS=200 GET_APPROVALS_BODY=''
 # so the default probe response must authenticate as emma.phanes. Gap-3 cases
 # override this stub explicitly for their own /user probes.
 GET_USER_STATUS=200 GET_USER_BODY='{"username":"emma.phanes"}' GET_USER_RC=0
+GET_NOTES_BODY='[]'
 PUT_STATUS=200 PUT_BODY='' PUT_RC=0
 POST_STATUS=201 POST_BODY='' POST_RC=0
 
@@ -81,7 +82,7 @@ curl() {
         */approvals) resp="$GET_APPROVALS_BODY" code="$GET_APPROVALS_STATUS" ;;
         */changes)   resp='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}' code=200 ;;  # #190c non-security diff
         */user)      resp="$GET_USER_BODY" code="$GET_USER_STATUS" trc="$GET_USER_RC" ;;
-        */notes*)    resp='[]' code=200 ;;  # #173 mandatory verdict gate: clear slate fixture
+        */notes*)    resp="$GET_NOTES_BODY" code=200 ;;  # #173/#209: roster clearing verdict at the head
         *)           resp="$GET_MR_BODY" code="$GET_MR_STATUS" ;;
       esac ;;
     PUT) resp="$PUT_BODY" code="$PUT_STATUS" trc="$PUT_RC" ;;
@@ -120,6 +121,10 @@ OTHER_SHA=$(printf 'b%.0s' {1..40})
 FAILED_OTHER_SHA_MR_JSON=$(printf '{"iid":99,"state":"opened","sha":"%s","author":{"username":"daniel.phanes"},"head_pipeline":{"id":7,"sha":"%s","status":"failed","created_at":"%s"},"diff_refs":{"head_sha":"%s"}}' "$SHA" "$OTHER_SHA" "$PIPELINE_CREATED" "$SHA")
 APPROVALS_JSON=$(printf '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"%s"},{"user":{"username":"felix.phanes"},"approved_at":"%s"}]}' "$APPROVED_AT" "$APPROVED_AT")
 APPROVALS_EMPTY='{"approvals_required":0,"approved_by":[]}'
+# #209: consent is positive evidence. This fixture is one bare roster clearing
+# verdict (grace) at the reviewed head, so the merge path has real verdict
+# evidence; a zero-verdict history now refuses (see the #209 case below).
+NOTES_CLEAR_JSON='[{"id":900001,"system":false,"created_at":"2026-11-24T00:30:00Z","author":{"username":"grace.phanes"},"body":"## PASS"}]'
 MERGED_JSON=$(printf '{"state":"merged","sha":"%s","diff_refs":{"head_sha":"%s"}}' "$SHA" "$SHA")
 
 reset_merge_fixture() {
@@ -127,6 +132,7 @@ reset_merge_fixture() {
   GET_MR_STATUS=200 GET_MR_BODY="$MR_JSON"
   GET_APPROVALS_STATUS=200 GET_APPROVALS_BODY="$APPROVALS_JSON"
   GET_USER_STATUS=200 GET_USER_BODY='{"username":"emma.phanes"}' GET_USER_RC=0
+  GET_NOTES_BODY="$NOTES_CLEAR_JSON"
   PUT_STATUS=200 PUT_BODY="$MERGED_JSON" PUT_RC=0
   POST_STATUS=201 POST_BODY='' POST_RC=0
 }
@@ -240,6 +246,21 @@ if [[ $rc -ne 0 && "$out" == *'zero recorded approvals'* && $(merge_puts) -eq 0 
   pass 'gap 2: override keeps the independent-approval axis enforced'
 else
   fail "gap 2: approval axis weakened under override (rc=$rc, out=$out)"
+fi
+
+# #209: verdict absence is fail-closed on the same path. With approvals_required=0,
+# a green/overridden pipeline and ZERO verdict notes there is no reviewer consent:
+# refuse verdict_absent naming the head and send no PUT.
+reset_merge_fixture
+GET_NOTES_BODY='[]'
+GET_MR_BODY="$FAILED_MR_JSON"
+rc=0
+out=$(cmd_mr_merge oelite/example 99 emma --expect-sha "$SHA" --i-understand-failed-pipeline 2>&1) || rc=$?
+if [[ $rc -ne 0 && "$out" == *"NO recognised clearing verdict at the reviewed SHA $SHA"* &&
+      "$out" == *'verdict_absent'* && $(merge_puts) -eq 0 ]]; then
+  pass 'gap 2: zero verdicts refuse verdict_absent even under the failed-pipeline override (#209)'
+else
+  fail "#209 zero-verdict override path leaked (rc=$rc, out=$out)"
 fi
 
 # Override is status-axis-only: a FAILED verdict bound to a DIFFERENT SHA

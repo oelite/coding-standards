@@ -88,8 +88,16 @@ gate_blocks() { # fixture-output label  (any REFUSE, i.e. not PROCEED)
   fi
 }
 
+# #209 fix round (Marcus 132594): every fixture() call gets a UNIQUE path.
+# The previous implementation wrote all fixtures to one shared
+# `$TMPROOT/notes-$$.json`, so the LAST-written fixture silently won for every
+# holder of the path (e.g. `notes_clear` captured early resolved to a later
+# maya clear, making security-path cases wrongly merge). fixture() is invoked
+# inside command substitution (a subshell), so a shell counter would not
+# persist; mktemp gives each call its own file with no shared state.
 fixture() { # write args to a notes JSON page file, print path
-  local out_path="$TMPROOT/notes-$$.json"
+  local out_path
+  out_path=$(mktemp "$TMPROOT/notes.XXXXXXXX") || return 1
   python3 - "$@" > "$out_path" <<'PY'
 import json, sys
 print(json.dumps(json.loads("[" + ",".join(sys.argv[1:]) + "]")))
@@ -119,10 +127,18 @@ F=$(fixture \
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 12 maya HOLD' \
   "A3 PASS then later HOLD by same reviewer blocks (latest wins)"
 
-# A4: HOLD scoped to an older SHA does not bind a new head.
-F=$(fixture "$(note 11 2026-11-24T10:00:00Z maya.phanes "## HOLD at $OLD_SHA")")
+# A4: HOLD scoped to an older SHA does not bind a new head. Consent at the
+# reviewed head is supplied separately (#209: absence alone fails closed).
+F=$(fixture \
+  "$(note 11 2026-11-24T10:00:00Z maya.phanes "## HOLD at $OLD_SHA")" \
+  "$(note 12 2026-11-24T11:00:00Z grace.phanes '## PASS')")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
-  "A4 HOLD citing an older SHA does not block the new head"
+  "A4 HOLD citing an older SHA does not block the new head (head has a clear)"
+
+# A4b (#209): the older-SHA HOLD alone leaves the reviewed head unreviewed.
+F=$(fixture "$(note 11 2026-11-24T10:00:00Z maya.phanes "## HOLD at $OLD_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A4b older-SHA HOLD alone is no consent at the new head (verdict_absent)"
 
 # A5: CONDITIONAL without evidenced condition blocks.
 F=$(fixture "$(note 21 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL: merge only after E2E evidence')")
@@ -169,10 +185,17 @@ F=$(fixture "$(note 32 2026-11-24T10:00:00Z grace.phanes '## HOLD
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 32' \
   "A11 ambiguous verdict text fails closed"
 
-# A12: no verdict statements (empty notes) proceed — no contradicting verdict.
+# A12: no verdict statements (empty notes) → verdict_absent: no consent recorded.
 F=$(fixture "$(note 41 2026-11-24T10:00:00Z grace.phanes 'Looks good to me, thanks.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A12 notes without verdict statements proceed → no verdict record = verdict_absent (fail closed)"
+
+# A12b (#209, companion): prose note + an explicit roster clearing verdict at head.
+F=$(fixture \
+  "$(note 41 2026-11-24T10:00:00Z grace.phanes 'Looks good to me, thanks.')" \
+  "$(note 42 2026-11-24T11:00:00Z grace.phanes '## PASS')")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
-  "A12 notes without verdict statements proceed"
+  "A12b prose note + roster PASS at head proceeds (consent recorded)"
 
 # A13: malformed notes evidence fails closed.
 printf 'not json at all' > "$TMPROOT/bad.json"
@@ -198,18 +221,30 @@ gate_allows "$(gate "$REVIEWED_SHA" "$F")" "A15b APPROVED clears"
 F=$(fixture "$(note 53 2026-11-24T10:00:00Z marcus.phanes '## CLEARED')")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" "A15c CLEARED clears"
 
-# A16: an explicit superseded marker makes the verdict non-binding.
+# A16: an explicit superseded marker makes the verdict non-binding; withdrawal
+# removes the active hold record but does not supply consent, so verdict_absent
+# still applies (#209). The hold was withdrawn; the head has no consent.
 F=$(fixture "$(note 61 2026-11-24T10:00:00Z maya.phanes '## HOLD
 Superseded: HOLD')")
-gate_allows "$(gate "$REVIEWED_SHA" "$F")" "A16 explicit superseded marker honoured"
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A16 superseded HOLD withdrawal removes the block; absence still fails closed"
+# A16b (#209, companion): superseded + explicit roster clearing at head.
+F=$(fixture \
+  "$(note 61 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Superseded: HOLD')" \
+  "$(note 62 2026-11-24T11:00:00Z grace.phanes '## PASS')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A16b superseded + PASS at head proceeds (hold withdrawn, new consent added)"
 
-# A17: system notes are ignored even when they contain verdict-like text.
+# A17: system notes are ignored even when they contain verdict-like text — their
+# HOLD is not a verdict AND their content is not consent: verdict_absent (#209).
 python3 - > "$TMPROOT/sys.json" <<PY
 import json
 print(json.dumps([{"id": 71, "system": True, "created_at": "2026-11-24T10:00:00Z",
                    "author": {"username": "maya.phanes"}, "body": "## HOLD"}]))
 PY
-gate_allows "$(gate "$REVIEWED_SHA" "$TMPROOT/sys.json")" "A17 system notes ignored"
+gate_refuses "$(gate "$REVIEWED_SHA" "$TMPROOT/sys.json")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A17 system notes ignored (no HOLD, no consent → verdict_absent)"
 
 # A18: a durable HOLD cannot be withdrawn by a superseded marker (W6 implemented).
 F=$(fixture "$(note 81 2026-11-24T10:00:00Z maya.phanes '## HOLD
@@ -361,12 +396,19 @@ gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 1 maya HOLD' \
   "B4 prose 'Superseded:' mention does not withdraw"
 F=$(fixture "$(note 1 2026-11-24T10:00:00Z maya.phanes '## HOLD
 Superseded: HOLD')")
-gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
-  "B4 line-anchored 'Superseded: HOLD' withdraws"
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "B4 line-anchored 'Superseded: HOLD' withdraws the hold (absence fails closed)"
 F=$(fixture "$(note 1 2026-11-24T10:00:00Z maya.phanes '## HOLD
 [superseded]')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "B4 whole-line '[superseded]' marker withdraws (absence fails closed)"
+# B4c: withdrawn hold + a fresh explicit clear at the head proceeds.
+F=$(fixture \
+  "$(note 1 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Superseded: HOLD')" \
+  "$(note 2 2026-11-24T11:00:00Z maya.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
-  "B4 whole-line '[superseded]' marker withdraws"
+  "B4c withdrawn hold + fresh scoped APPROVED proceeds"
 
 # ────────────────────────────────────────────────────────────────────
 print "\nPart A8 — finding 1: one strict classifier (qualified clears withhold)"
@@ -486,14 +528,15 @@ gate_refuses "$(gate "$REVIEWED_SHA" "$REPRO188")" \
   "A21 exemption is inert without --mr-author (strict classification preserved)"
 
 # A22: the status note alone yields NO verdict record (it is not a HOLD that
-# merely happens to be skipped at the roster check).
+# merely happens to be skipped at the roster check), so consent is absent.
 python3 - "$REPRO188" <<'PY' > "$TMPROOT/author-only.json"
 import json, sys
 notes = json.load(open(sys.argv[1]))
 json.dump([n for n in notes if n["id"] == 125232], sys.stdout)
 PY
-gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$TMPROOT/author-only.json")" \
-  "A22 author status note alone produces no verdict record"
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$TMPROOT/author-only.json")" \
+  "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A22 author status note alone produces no verdict record → verdict_absent"
 
 # A23: a NON-author outside the roster still fails closed (bare HOLD).
 F=$(fixture "$(note 150 2026-11-24T10:00:00Z victor.phanes '## HOLD')")
@@ -538,8 +581,9 @@ gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
 # A29: the `Verdict:`-label path shares the withheld-prose exemption ONLY for
 # the MR author; the same note from a non-author stays fail-closed.
 F=$(fixture "$(note 157 2026-11-24T10:00:00Z daniel.phanes 'Verdict: no approval given')")
-gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
-  "A29 MR author 'Verdict: no approval given' is withheld-prose status (exempt)"
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A29 MR author 'Verdict: no approval given' is exempted prose → no record → verdict_absent"
 F=$(fixture "$(note 158 2026-11-24T10:00:00Z victor.phanes 'Verdict: no approval given')")
 gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
   'REFUSE verdict_unknown_reviewer 158 victor' \
@@ -592,6 +636,88 @@ gate_refuses "$(gate_author "$ORION302_SHA" sophia.phanes "$F")" \
 F=$(fixture "$(note 128586 2026-11-25T17:34:52Z felix.phanes "## PASS at exact head $ORION302_SHA")")
 gate_allows "$(gate_author "$ORION302_SHA" sophia.phanes "$F")" \
   "A35 felix bare scoped PASS proceeds at the Orion !302 head"
+
+print "\nPart A13 — #209: verdict ABSENCE is a fail-closed condition"
+
+# The reviewed head must carry a recognised clearing verdict from the roster.
+# An empty/withdrawn/author-only/foreign-SHA history is missing evidence, not
+# consent: refuse as verdict_absent naming the head, never PROCEED.
+
+# A36: an EMPTY notes page (the !325 live shape: 0 approvals, 0 verdicts).
+print -r -- '[]' > "$TMPROOT/empty-notes.json"
+gate_refuses "$(gate "$REVIEWED_SHA" "$TMPROOT/empty-notes.json")" \
+  "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A36 zero verdict notes refuse verdict_absent naming the head"
+
+# A37: an only-author status history (the #188 exemption) creates no record.
+F=$(fixture "$(note 500 2026-11-24T10:00:00Z daniel.phanes "Verification at exact head $REVIEWED_SHA: pipeline success. No approval or merge action taken.")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A37 only-author status prose leaves no verdict record → verdict_absent"
+
+# A38: a clearing verdict scoped to a DIFFERENT SHA does not consent here.
+F=$(fixture "$(note 501 2026-11-24T10:00:00Z grace.phanes "Verdict: APPROVED at $OLD_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A38 clear scoped to another head is not consent at this head (verdict_absent)"
+
+# A39: ONE clearing verdict at the exact head proceeds (happy path, no regression).
+F=$(fixture "$(note 502 2026-11-24T10:00:00Z grace.phanes "Verdict: PASS at exact head $REVIEWED_SHA")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A39 a single clearing verdict at the exact head proceeds"
+
+# A40: TWO independent clearing verdicts proceed.
+F=$(fixture \
+  "$(note 503 2026-11-24T10:00:00Z grace.phanes "Verdict: APPROVED at $REVIEWED_SHA")" \
+  "$(note 504 2026-11-24T10:10:00Z felix.phanes "## PASS at $REVIEWED_SHA")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A40 two independent clearing verdicts at the head proceed"
+
+# A41: a CONTRADICTION refuses as the verdict itself, never as absence.
+F=$(fixture \
+  "$(note 505 2026-11-24T10:00:00Z grace.phanes '## PASS')" \
+  "$(note 506 2026-11-24T10:10:00Z maya.phanes '## HOLD')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 506 maya HOLD' \
+  "A41 contradictory HOLD alongside a clear still refuses as the verdict (unchanged)"
+
+# A42: an AUTHORIZED conditional discharge is consent-bearing evidence (#174) and
+# is NOT treated as absence.
+F=$(fixture \
+  "$(note 507 2026-11-24T10:00:00Z olivia.phanes '## CONDITIONAL: merge only after E2E evidence')" \
+  "$(note 508 2026-11-24T11:00:00Z emma.phanes "AUTHORIZATION: clears olivia CONDITIONAL note 507 at $REVIEWED_SHA; discharge merge only after E2E evidence => E2E job 51 passed")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A42 authorized CONDITIONAL discharge counts as consent (not verdict_absent)"
+
+# A43: prose from a NON-roster author with no verdict token is still absence, not
+# an unknown-reviewer refusal (no verdict statement was made).
+F=$(fixture "$(note 509 2026-11-24T10:00:00Z victor.phanes 'Reviewed the diff; looks reasonable.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A43 non-roster prose (no token) is absence, not unknown-reviewer"
+
+# A44: an unscoped clear is consent at the reviewed head (no-scope = binds every
+# head, the original #173 contract, unchanged by #209).
+F=$(fixture "$(note 510 2026-11-24T10:00:00Z marcus.phanes '## APPROVED')")
+gate_allows "$(gate "$OLD_SHA" "$F")" \
+  "A44 unscoped clear is consent at the reviewed head (no-scope contract preserved)"
+
+# A46 (#209 fix round, Marcus 132594): the rebase artifact emitted TWO
+# `PROCEED` decision lines. The gate's decision stdout must carry EXACTLY ONE
+# `PROCEED` line (CLEARING/SELF_VERDICT records may follow). Mutation-check:
+# re-adding the duplicate print makes this count 2 and flips A46 to FAIL.
+F=$(fixture "$(note 511 2026-11-24T10:00:00Z grace.phanes '## PASS')")
+OUT46=$(gate "$REVIEWED_SHA" "$F")
+proceed_lines=$(printf '%s\n' "$OUT46" | grep -c '^PROCEED$')
+if [[ "$proceed_lines" -eq 1 && "$(printf '%s\n' "$OUT46" | sed -n '1p')" == 'PROCEED' ]]; then
+  pass "A46 gate decision stdout is exactly one PROCEED line (no rebase duplicate)"
+else
+  fail "A46 expected exactly 1 PROCEED line, got $proceed_lines: [$OUT46]"
+fi
+
+# A45: a WITHDRAWN clearing verdict is not consent either — a retired PASS leaves
+# the head without evidence (absence), it does not silently authorize.
+F=$(fixture "$(note 511 2026-11-24T10:00:00Z grace.phanes '## PASS
+Superseded: PASS retired, re-scoped after a new push')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A45 withdrawn clearing verdict is not consent (verdict_absent)"
 
 print "\nPart B — command integration (cmd_mr_merge, stubbed transport, no network)"
 
@@ -728,12 +854,27 @@ else
   fail "B2 unflagged BLOCKED got rc=$RC out=$OUT"
 fi
 
+# B2 (#209): an EMPTY verdict slate refuses before the PUT — consent is absent.
 notes_fixture="$TMPROOT/none.json"
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+merge_calls="$(awk '{printf "%s%s", (NR>1?" ":""), $0} END{print ""}' "$MERGE_CALL_LOG")"
+if [[ $RC -ne 0 && "$OUT" == *'NO recognised clearing verdict at the reviewed SHA '"$REVIEWED_SHA"* && "$OUT" == *'verdict_absent'* ]] &&
+   [[ "$merge_calls" == "GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999 GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approvals GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/changes GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes?per_page=100&page=1&sort=asc&order_by=created_at" ]] &&
+   [[ "$merge_calls" != *'PUT:'* ]]; then
+  pass "B2 empty verdict slate refuses verdict_absent before the merge PUT (#209)"
+else
+  fail "B2 empty slate got rc=$RC calls=$merge_calls out=$OUT"
+fi
+
+# B2a (#209): a clear verdict slate is still evaluated and proceeds.
+notes_fixture=$(fixture "$(note 96 2026-11-24T10:00:00Z grace.phanes '## PASS')")
+notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] && grep -q 'PUT:' "$MERGE_CALL_LOG" && grep -q 'notes?per_page=100&page=1' "$MERGE_CALL_LOG"; then
-  pass "B2 unflagged clear verdict slate is evaluated and proceeds"
+  pass "B2a unflagged clear verdict slate is evaluated and proceeds"
 else
-  fail "B2 unflagged clear slate got rc=$RC out=$OUT"
+  fail "B2a unflagged clear slate got rc=$RC out=$OUT"
 fi
 
 # B2b (Marcus !211 125836 regression): a withholding verdict scoped to the
@@ -754,9 +895,12 @@ fi
 
 # B2c: the SAME omission is NOT a blanket refusal — a withholding verdict
 # scoped to a DIFFERENT head does not bind the reviewed head, so the unflagged
-# invocation evaluates the notes and proceeds to the merge PUT. This proves the
-# block is bound to the exact head, not merely to flag omission.
-notes_fixture=$(fixture "$(note 94 2026-11-24T10:00:00Z marcus.phanes "## HOLD at $OLD_SHA")")
+# invocation evaluates the notes and proceeds to the merge PUT (consent supplied
+# by a roster clear at the exact head, per #209). This proves the block is bound
+# to the exact head, not merely to flag omission.
+notes_fixture=$(fixture \
+  "$(note 94 2026-11-24T10:00:00Z marcus.phanes "## HOLD at $OLD_SHA")" \
+  "$(note 95 2026-11-24T11:00:00Z grace.phanes '## PASS')")
 notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
@@ -765,6 +909,17 @@ if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
   pass "B2c unflagged older-head HOLD does not bind: evaluation ran, merge proceeds"
 else
   fail "B2c got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# B2d (#209): the older-head HOLD alone leaves the head without consent — the
+# unflagged invocation still refuses verdict_absent (evaluation ran, no PUT).
+notes_fixture=$(fixture "$(note 94 2026-11-24T10:00:00Z marcus.phanes "## HOLD at $OLD_SHA")")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'NO recognised clearing verdict'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B2d unflagged older-head HOLD alone refuses verdict_absent (no PUT)"
+else
+  fail "B2d got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
 fi
 
 # B3: HOLD then explicit authorization (emma) proceeds through the full command.
@@ -799,7 +954,8 @@ else
 fi
 
 # B6: failed pipeline still requires the explicit override flag (unchanged).
-notes_fixture="$TMPROOT/none.json"; notes_page2=""; notes_full=0
+notes_fixture=$(fixture "$(note 99 2026-11-24T10:00:00Z grace.phanes '## PASS')")
+notes_page2=""; notes_full=0
 pipeline_status=failed
 merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
 if [[ $RC -ne 0 && "$OUT" == *"head pipeline is 'failed' (not success)"* && "$OUT" == *'--i-understand-failed-pipeline'* ]]; then
@@ -966,6 +1122,52 @@ for cp in 200b 200c 200d 2060 feff; do
     "B20 U+$cp leading codepoint does not defeat a scoped PASS"
 done
 
+print "\nPart B3b — #209: verdict-absence at the command level (stubbed transport)"
+
+# B21: two independent roster clears at the exact head → merge PUT sent.
+notes_fixture=$(fixture \
+  "$(note 220 2026-11-24T10:00:00Z grace.phanes "Verdict: APPROVED at $REVIEWED_SHA")" \
+  "$(note 221 2026-11-24T10:10:00Z maya.phanes "## PASS at $REVIEWED_SHA")")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
+   grep -q 'PUT:/projects/oelite%2Ftest%2Fproject/merge_requests/999/merge' "$MERGE_CALL_LOG"; then
+  pass "B21 two roster clears at the exact head merge end-to-end"
+else
+  fail "B21 got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# B22: only-author status notes (MR author daniel, #188-exempt prose) →
+# verdict_absent before the PUT: the exemption creates no consent record.
+notes_fixture=$(fixture "$(note 222 2026-11-24T10:00:00Z daniel.phanes "Verification at exact head $REVIEWED_SHA: pipeline success. No approval or merge action taken.")")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *"NO recognised clearing verdict at the reviewed SHA $REVIEWED_SHA"* ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B22 only-author status notes refuse verdict_absent before the merge PUT"
+else
+  fail "B22 got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# B23: a clearing verdict scoped to a DIFFERENT head is not consent here.
+notes_fixture=$(fixture "$(note 223 2026-11-24T10:00:00Z grace.phanes "Verdict: APPROVED at $OLD_SHA")")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'NO recognised clearing verdict'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B23 foreign-SHA scoped clear alone refuses verdict_absent (no PUT)"
+else
+  fail "B23 got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# B24: --verdict-gate cannot bypass the absence refusal (compatibility no-op).
+notes_fixture="$TMPROOT/none.json"; notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA" --verdict-gate
+if [[ $RC -ne 0 && "$OUT" == *'NO recognised clearing verdict'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B24 --verdict-gate (no-op flag) cannot bypass the absence refusal"
+else
+  fail "B24 got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
 print ""
 
 # ────────────────────────────────────────────────────────────────────
@@ -1033,16 +1235,32 @@ F=$(fixture "$(note 222 2026-11-25T21:52:00Z grace.phanes "Approval withheld on 
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 222 grace HOLD' \
   "B26 #190b lead withhold phrase unchanged"
 
-# B27 (#196): a roster-member MR author's own verdict statement is excluded
-# from the consent set and surfaced as a SELF_VERDICT record; it neither
-# clears nor blocks. The classifier's first line PROCEEDs (no verdict record)
-# and a SELF_VERDICT marker line names the author's note.
+# B27 (#196 + #209): a roster-member MR author's own verdict statement is
+# excluded from the consent set and surfaced as a SELF_VERDICT record; it
+# neither clears nor blocks THE AUTHOR — and since it is not reviewer consent,
+# an author-only clear history now falls through to verdict_absent (#209).
+# This is the "author's clearing token still classifies, contributes no
+# consent" rule; it mirrors the approval-axis author filter.
 F=$(fixture "$(note 230 2026-11-25T22:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
 OUT27=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
-if [[ "$OUT27" == PROCEED* && "$OUT27" == *'SELF_VERDICT 230 grace PASS'* ]]; then
-  pass "B27 #196 roster-author self-PASS is excluded from consent and surfaced as SELF_VERDICT"
+if [[ "$OUT27" == "REFUSE verdict_absent $REVIEWED_SHA" ]]; then
+  pass "B27 #196/#209 roster-author self-PASS alone is not consent → verdict_absent"
 else
   fail "B27 #196 got: $OUT27"
+fi
+
+# B27b (#196 + #209): the same author self-PASS PLUS one independent roster
+# clear proceeds — the author's note is still surfaced as SELF_VERDICT, and the
+# independent clear supplies the consent.
+F=$(fixture \
+  "$(note 230 2026-11-25T22:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 233 2026-11-25T22:05:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
+OUT27B=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT27B" == PROCEED* && "$OUT27B" == *'SELF_VERDICT 230 grace PASS'* &&
+      "$OUT27B" == *'CLEARING felix'* ]]; then
+  pass "B27b author self-PASS + one independent clear proceeds (author still disclosed)"
+else
+  fail "B27b got: $OUT27B"
 fi
 
 # B28 (#196 Condition A, Emma note 130446): a roster-author's WITHHOLDING
@@ -1062,10 +1280,17 @@ F=$(fixture "$(note 232 2026-11-25T22:02:00Z maya.phanes "Verdict: PASS at $REVI
 gate_allows "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
   "B29 #196 non-author reviewer verdict unaffected by the self-author rule"
 
+# #209: the verdict gate now refuses a head with no roster clearing verdict, and
+# it runs BEFORE the coverage/changes axes, so command-level cases that test
+# those axes at a legitimate merge must carry real verdict consent. This fixture
+# is one bare roster clear (grace) at the reviewed head; `none.json` (zero
+# verdicts) is reserved for the explicit verdict_absent cases.
+notes_clear=$(fixture "$(note 240 2026-11-24T10:00:00Z grace.phanes '## PASS')")
+
 # B30 (#190c, command-level): exactly ONE distinct non-author approval refuses
 # with approvals_coverage; approvals_required=0 is not sufficient.
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
-notes_fixture="$TMPROOT/none.json"; notes_page2=""; notes_full=0
+notes_fixture="$notes_clear"; notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "B30 #190c single distinct exact-head approval refuses approvals_coverage (no PUT)"
@@ -1076,6 +1301,7 @@ fi
 # B31 (#190c): two approvals where one is the MR author still refuse — the
 # author's own approval does not count toward independent coverage.
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "daniel.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "B31 #190c author approval does not satisfy reviewer coverage"
@@ -1087,6 +1313,7 @@ fi
 # among the exact-head approvals.
 changes_fixture='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
 approvals_fixture=""
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *"diff touches the security-relevant path"* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "B32 #190c security path without the security reviewer refuses"
@@ -1097,6 +1324,7 @@ fi
 # B33 (#190c): the same security path WITH maya among the approvers proceeds.
 changes_fixture='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "maya.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] && grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "B33 #190c security path with maya among exact-head approvals proceeds"
@@ -1108,6 +1336,7 @@ fi
 changes_http=500
 changes_fixture=""
 approvals_fixture=""
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'changed-path evidence unavailable'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "B34 #190c changes HTTP failure refuses fail-closed"
@@ -1116,6 +1345,7 @@ else
 fi
 changes_http=200
 changes_fixture='{"changes": "not-a-list"}'
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'changed-path evidence is missing, empty or malformed'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "B34 #190c malformed changes payload refuses fail-closed"
@@ -1146,9 +1376,11 @@ fi
 
 # B37 (#196, end-to-end): a roster-member author's self-PASS note is excluded
 # from consent and surfaced as a WARN; with two independent non-author
-# approvals the merge proceeds and the warning is visible.
+# approvals AND one independent roster clearing verdict (#209) the merge
+# proceeds and the warning is visible.
 mr_author_fixture=grace.phanes
-notes_fixture=$(fixture "$(note 250 2026-11-25T22:20:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+notes_fixture=$(fixture "$(note 250 2026-11-25T22:20:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+                       "$(note 251 2026-11-25T22:25:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 notes_page2=""; notes_full=0
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA"
@@ -1179,7 +1411,8 @@ done
 # grammar clears that specific note at the exact head; the disclosure record
 # is still emitted.
 F=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
-            "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA because PO accepted the residual risk")")
+            "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA because PO accepted the residual risk")" \
+            "$(note 236 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
 if [[ "$OUT" == PROCEED* && "$OUT" == *'SELF_VERDICT 231 grace HOLD'* ]]; then
   pass "C2 later emma override clears the author HOLD at the exact head"
@@ -1211,7 +1444,8 @@ gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
 # C6 (Condition A): a later clearing self-verdict from the same author
 # supersedes the earlier withholding one (latest wins, as for any reviewer).
 F=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
-            "$(note 273 2026-11-25T22:40:00Z grace.phanes "## PASS at $REVIEWED_SHA")")
+            "$(note 273 2026-11-25T22:40:00Z grace.phanes "## PASS at $REVIEWED_SHA")" \
+            "$(note 237 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
 if [[ "$OUT" == PROCEED* && "$OUT" == *'SELF_VERDICT 231 grace HOLD'* && "$OUT" == *'SELF_VERDICT 273 grace PASS'* ]]; then
   pass "C6 author HOLD then later author PASS proceeds (latest wins), both surfaced"
@@ -1231,7 +1465,8 @@ gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
 # C19 (Grace !245 130987, scope — over-refusal direction): a WITHHOLDING
 # self-verdict scoped to a DIFFERENT SHA does not bind the reviewed head, so
 # it must not block a merge at that head.
-F=$(fixture "$(note 282 2026-11-25T22:42:00Z grace.phanes "## HOLD at $OLD_SHA")")
+F=$(fixture "$(note 282 2026-11-25T22:42:00Z grace.phanes "## HOLD at $OLD_SHA")" \
+            "$(note 238 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 gate_allows "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
   "C19 off-head withholding self-verdict does NOT block the reviewed head"
 
@@ -1239,7 +1474,8 @@ gate_allows "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
 # self-verdict blocks, and is superseded ONLY by a later scope-less clear at
 # the same head. Both disclosure records remain surfaced.
 F=$(fixture "$(note 283 2026-11-25T22:43:00Z grace.phanes '## HOLD')" \
-            "$(note 284 2026-11-25T22:51:00Z grace.phanes '## PASS')")
+            "$(note 284 2026-11-25T22:51:00Z grace.phanes '## PASS')" \
+            "$(note 239 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
 if [[ "$OUT" == PROCEED* && "$OUT" == *'SELF_VERDICT 283 grace HOLD'* && "$OUT" == *'SELF_VERDICT 284 grace PASS'* ]]; then
   pass "C20 scope-less HOLD then scope-less PASS proceeds (scope-less binds every head)"
@@ -1251,7 +1487,8 @@ fi
 # self-verdict scoped to the REVIEWED head also supersedes the scope-less
 # withholding (scope-consistent supersede).
 F=$(fixture "$(note 285 2026-11-25T22:44:00Z grace.phanes '## HOLD')" \
-            "$(note 286 2026-11-25T22:52:00Z grace.phanes "## PASS at $REVIEWED_SHA")")
+            "$(note 286 2026-11-25T22:52:00Z grace.phanes "## PASS at $REVIEWED_SHA")" \
+            "$(note 241 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
 if [[ "$OUT" == PROCEED* ]]; then
   pass "C21 later same-head clearing self-verdict supersedes the scope-less withholding"
@@ -1317,9 +1554,10 @@ gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 298' \
 
 # C7 (#188 unchanged): the author's withheld-PHRASE prose is status reporting,
 # not a verdict record — no refusal, no SELF_VERDICT marker.
-F=$(fixture "$(note 274 2026-11-25T22:06:00Z grace.phanes 'Approval withheld on CI: pipeline pending.')")
+F=$(fixture "$(note 274 2026-11-25T22:06:00Z grace.phanes 'Approval withheld on CI: pipeline pending.')" \
+            "$(note 242 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
-if [[ "$OUT" == 'PROCEED' ]]; then
+if [[ "$OUT" == PROCEED* && "$OUT" != *SELF_VERDICT* ]]; then
   pass "C7 author withheld-phrase prose stays exempt (no verdict record, #188)"
 else
   fail "C7 got: $OUT"
@@ -1332,7 +1570,8 @@ gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
   "C8 non-roster author bare HOLD refuses (token-led refusal stays)"
 
 # C9 (#188 unchanged): a non-roster author's prose-only note is exempt.
-F=$(fixture "$(note 276 2026-11-25T22:08:00Z daniel.phanes 'No approval or merge action taken.')")
+F=$(fixture "$(note 276 2026-11-25T22:08:00Z daniel.phanes 'No approval or merge action taken.')" \
+            "$(note 243 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
   "C9 non-roster author prose-only note is exempt (#188 unchanged)"
 
@@ -1346,7 +1585,8 @@ gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
 # refused even when the roster author self-clears — the coverage gate is the
 # structural consent boundary, not the note verdict.
 mr_author_fixture=grace.phanes
-notes_fixture=$(fixture "$(note 250 2026-11-25T22:20:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+notes_fixture=$(fixture "$(note 250 2026-11-25T22:20:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+                         "$(note 244 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 changes_fixture='{"changes":[{"old_path":"infra/credential-store.sh","new_path":"infra/credential-store.sh"}]}'
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA"
@@ -1377,7 +1617,8 @@ fi
 # the SELF_VERDICT marker is (a) in the merge output block and (b) recorded in
 # an MR note via POST.
 notes_fixture=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
-                        "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA because PO accepted the residual risk")")
+                        "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA because PO accepted the residual risk")" \
+                        "$(note 245 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA"
 mr_author_fixture=""
@@ -1397,7 +1638,8 @@ fi
 merge_note_http=500
 mr_author_fixture=grace.phanes
 notes_fixture=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
-                        "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA")")
+                        "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA")" \
+                        "$(note 246 2026-11-25T23:00:00Z felix.phanes "Verdict: APPROVED at $REVIEWED_SHA")")
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA"
 merge_note_http=""
@@ -1448,6 +1690,13 @@ notes_fixture="$TMPROOT/none.json"
 # Part B4b — #190/#190c hardening (Maya 130376 / Marcus 130355)
 # ────────────────────────────────────────────────────────────────────
 print "\nPart B4b — widen-only overrides, overflow, trigger map, precision"
+
+# #209: the verdict gate runs BEFORE the security/coverage/changes axes, so
+# every case in this Part that exercises those axes must carry real verdict
+# consent. Default to one bare roster clear (grace) at the reviewed head;
+# individual cases override notes_fixture when they test note handling.
+notes_fixture="$notes_clear"
+notes_page2=""; notes_full=0
 
 # D1 (Objection 1): an ambient OELITE_SECURITY_PATH_PATTERNS that matches
 # NOTHING can no longer remove the security requirement (widen-only: the
@@ -1552,8 +1801,10 @@ else
 fi
 
 # D11/D12 (AC2 trigger map): validation -> olivia, query/projection -> victor.
+# #209: these must carry verdict consent (a grace clear) so the absence check
+# passes and the COVERAGE gate — not verdict_absent — produces the refusal.
 changes_fixture='{"changes":[{"old_path":"src/Api/RequestValidator.cs","new_path":"src/Api/RequestValidator.cs"}]}'
-notes_fixture="$TMPROOT/none.json"
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'olivia'* && "$OUT" == *'validation-endpoint'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "D11 validation endpoint triggers olivia (rule named)"
@@ -1561,6 +1812,7 @@ else
   fail "D11 got rc=$RC out=$OUT"
 fi
 changes_fixture='{"changes":[{"old_path":"src/Query/OrderProjection.cs","new_path":"src/Query/OrderProjection.cs"}]}'
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'victor'* && "$OUT" == *'query-projection-cache'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "D12 query/projection path triggers victor (rule named)"
@@ -1585,7 +1837,9 @@ fi
 # wrapper-only change with grace+felix (no sec reviewer) refuses.
 mr_author_fixture=""
 changes_fixture='{"changes":[{"old_path":"scripts/oelite-gitlab.sh","new_path":"scripts/oelite-gitlab.sh"}]}'
-notes_fixture="$TMPROOT/none.json"
+# #209: verdict consent present (grace clear) so the SECURITY axis, not
+# verdict_absent, produces the refusal (grace is not the required maya).
+notes_fixture="$notes_clear"
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* && "$OUT" == *'scripts/oelite-gitlab.sh'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
@@ -1596,6 +1850,7 @@ fi
 
 # D17 (item 3): the offline test harness is also a security path by default.
 changes_fixture='{"changes":[{"old_path":"scripts/tests/test-verdict-gate.sh","new_path":"scripts/tests/test-verdict-gate.sh"}]}'
+notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* && "$OUT" == *'scripts/tests/test-verdict-gate.sh'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "D17 the test harness path is a security path under the built-in defaults"
@@ -1608,6 +1863,8 @@ fi
 # reviewer from the defaults, so the set is invalid on sight — named refusal.
 mr_author_fixture=maya.phanes
 changes_fixture='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
+# #209: consent present (grace clear) → the security-SET validity gate fires.
+notes_fixture="$notes_clear"
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'security_reviewer_set_invalid'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then

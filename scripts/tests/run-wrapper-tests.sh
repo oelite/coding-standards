@@ -1498,8 +1498,13 @@ api_get() {
   case "$1" in
     */notes*)
       # #173: verdict evaluation is mandatory on the merge path, so every
-      # merge attempt reads the notes. This fixture returns a clear slate.
-      _API_RESPONSE='[]' ;;
+      # merge attempt reads the notes. #209: verdict ABSENCE fails closed, so
+      # the slate must carry a recognised roster clearing verdict at the
+      # reviewed head (grace, scoped to REVIEWED_SHA) — the consent the merge
+      # scenarios assume. The verdict axis must not be the refusal these cases
+      # exercise; all other axes behave as they did before #209's absence
+      # check was added.
+      _API_RESPONSE="[{\"id\": 42, \"system\": false, \"created_at\": \"2026-11-24T10:00:00Z\", \"author\": {\"username\": \"grace.phanes\"}, \"body\": \"Verdict: PASS at $REVIEWED_SHA\"}]" ;;
     */approvals)
       if [[ "$scenario" == approvals-http ]]; then
         _API_STATUS=403
