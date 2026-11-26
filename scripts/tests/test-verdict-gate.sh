@@ -1259,6 +1259,43 @@ else
   fail "C21 got: $OUT"
 fi
 
+# E1 (#245 round 3, Marcus 131264 must-fix 2): a self-verdict note carrying TWO
+# distinct CONDITIONAL condition lists is ambiguous — the same shape the
+# non-author path refuses. An emma override that discharges only list A must
+# NOT clear it (reducing to the first list would silently drop list B).
+F=$(fixture \
+  "$(note 290 2026-11-25T23:00:00Z grace.phanes $'## CONDITIONAL: list A\n\n## CONDITIONAL: list B')" \
+  "$(note 291 2026-11-25T23:10:00Z emma.phanes "AUTHORIZATION: clears grace CONDITIONAL note 290 at $REVIEWED_SHA; discharge list A => done")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict_ambiguous 290' \
+  "E1 one-of-two-condition-lists override cannot clear an ambiguous self-verdict"
+
+# E2 (must-fix 2): even an override naming BOTH lists cannot clear it — the
+# single-condition-list AUTHORIZATION grammar cannot match a multi-list note, so
+# the note fails closed (no partial discharge path exists).
+F=$(fixture \
+  "$(note 290 2026-11-25T23:00:00Z grace.phanes $'## CONDITIONAL: list A\n\n## CONDITIONAL: list B')" \
+  "$(note 292 2026-11-25T23:11:00Z emma.phanes "AUTHORIZATION: clears grace CONDITIONAL note 290 at $REVIEWED_SHA; discharge list A => done A; discharge list B => done B")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict_ambiguous 290' \
+  "E2 multi-condition-list self-verdict fails closed even with both lists discharged"
+
+# E3 (parity guard): the SAME two-list shape from a NON-author reviewer refuses
+# as verdict_ambiguous — the self-verdict path now matches the non-author path.
+F=$(fixture "$(note 293 2026-11-25T23:12:00Z maya.phanes $'## CONDITIONAL: list A\n\n## CONDITIONAL: list B')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 293' \
+  "E3 non-author multi-condition-list verdict refuses verdict_ambiguous (parity)"
+
+# E4 (must-fix 2, single-line shape): one CONDITIONAL line with two conditions
+# must have BOTH discharged; a one-clause override never clears it (fail closed
+# through the Condition A refusal — nothing is partially discharged).
+F=$(fixture \
+  "$(note 294 2026-11-25T23:13:00Z grace.phanes '## CONDITIONAL: list A; list B')" \
+  "$(note 295 2026-11-25T23:14:00Z emma.phanes "AUTHORIZATION: clears grace CONDITIONAL note 294 at $REVIEWED_SHA; discharge list A => done")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict_self_author_withheld 294 grace CONDITIONAL' \
+  "E4 one-of-two-conditions override cannot clear a CONDITIONAL self-verdict"
+
 # C7 (#188 unchanged): the author's withheld-PHRASE prose is status reporting,
 # not a verdict record — no refusal, no SELF_VERDICT marker.
 F=$(fixture "$(note 274 2026-11-25T22:06:00Z grace.phanes 'Approval withheld on CI: pipeline pending.')")
@@ -1661,6 +1698,23 @@ if [[ $RC -ne 0 && "$OUT" == *'neither the MR author'* ]] && [[ ! -s "$undraft_u
 else
   fail "B42 got rc=$RC out=$OUT"
 fi
+
+# B40-PC (#197 positive control, ported from the parked #196 lane — test only):
+# the same predicate and command with the write log deliberately poisoned. The
+# refusal clauses must still hold and the `[[ ! -s ]]` guard must now report
+# non-empty; if this case passes, the B40-B42 no-write assertions are not
+# vacuous.
+UNDRAFT_MR_STATE="$undraft_merged"
+RC=0
+: > "$undraft_undraft_log"
+OUT=$(cmd_mr_undraft oelite/test/project 888 emma 2>&1) || RC=$?
+print -r -- 'PUT:injected-by-positive-control' >> "$undraft_undraft_log"
+if [[ $RC -ne 0 && "$OUT" == *'is merged; the draft flag cannot be cleared'* ]] && [[ ! -s "$undraft_undraft_log" ]]; then
+  fail "B40-PC positive control is vacuous: the no-write assertion passed with a non-empty log"
+else
+  pass "B40-PC positive control: the [[ ! -s ]] guard fails on a non-empty write log"
+fi
+: > "$undraft_undraft_log"
 
 # B43 (#197): the MR author (non-emma) is authorized — role name matches the
 # GitLab username after normalization.
