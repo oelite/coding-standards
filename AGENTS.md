@@ -560,6 +560,7 @@ The wrapper is the only supported interface for issues, worktrees, MRs, comments
 | `mr-update <project> <iid> <agent> <title> [desc] [target-branch]` | Update title, description, or a verifiably non-protected, existing target; protected, qualified-ref, cross-project, nonexistent, or unverifiable targets fail closed. |
 | `mr-status <project> <iid>` | Report merge readiness, pipeline evidence, and approvals independently (fail-closed) — used for merge verification |
 | `mr-show <project> <iid> [--raw]` | Read MR description and authoritative status fields through the wrapper |
+| `mr-upload <project> <agent> <file>...` | Upload evidence artifacts to the named project's uploads API (multipart) and print sanitized markdown links for MR/issue notes. Credential is header-only (`PRIVATE-TOKEN`, never echoed); per-file cap `OELITE_MR_UPLOAD_MAX_MB` (default 50 MB); fail-closed on transport/non-2xx, unsafe paths, or unsanitizable markdown; never merges or changes gate state. See GIT-WORKFLOW-STANDARDS §1.9.9 |
 | `project-approvals <project> [agent]` | Read project-level approval settings (approvals required, reset-on-push, named approvers/groups); read-only |
 | `pipeline-jobs <project> <pipeline-id>` | List jobs and failure reasons for a pipeline |
 | `pipeline-job-trace <project> <job-id>` | Fetch a job trace (may contain sensitive build output; fetch only when needed) |
