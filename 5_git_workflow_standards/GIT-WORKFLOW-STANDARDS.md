@@ -334,6 +334,30 @@ These limitations do not weaken the fail-closed direction: unknown evidence refu
   Case 6 is implemented by capturing the head SHA at recording time and **re-reading the MR** immediately after; a changed head refuses with no PUT. The PUT's `sha` precondition remains the server-atomic guard against a push in the final window. Case 5 refuses **even when the security reviewer has already consented** — naming the security reviewer under the flag asserts a security waiver, and there is none. A second missing triggered reviewer still refuses (`approvals_triggered_reviewer`): the exception waives exactly the one reviewer it names.
 - **Cross-references.** CLI row `mr-merge` in `AGENTS.md`; implementation in `scripts/oelite-gitlab.sh` (`cmd_mr_merge`, `mr_merge_gate`, `mr_merge_verdict_gate`); offline matrix in `scripts/tests/test-verdict-gate.sh` (Part B4c — the six refusals, the recorded line shape, the one-reviewer-only and coverage-floor controls, and the head-move positive control).
 
+### 1.9.11 Per-repo approval floor — `project-approvals-set` (#190 AC3)
+
+- **What it is (and is not).** Every active repo carries a platform-level approval **floor**: `approvals_before_merge = 2` and **`reset_approvals_on_push = true`**. `project-approvals-set <project-path> [agent] --required <n> [--reset-on-push true|false] [--expect-current-required <n>] [--i-understand-ungoverned]` is the **only sanctioned** way to apply that floor (raw API calls are prohibited). The setting is a **floor only** — the wrapper consent gate remains the authority: `mr-merge` still requires >=2 distinct non-author exact-head approvals, the mandatory verdict gate (§1.9, #173/#209), and the reviewer-coverage/manage rules (§1.9.8). `approvals_required = 0` is **never** sufficient on its own and is never inferred from the platform number.
+- **Why reset-on-push.** The two stale-approval near-misses (!245/!246) both read `0`/`false` at the project level. Reset-on-push retires the stale-approval class by voiding approvals whenever a commit lands, forcing a fresh exact-head consent after any push.
+- **Rollout order (M2M-critical first).** `origin-auth → coding-standards → apex → orion → kortex`, then the remaining active repos. Applied and read back per repo; AC3 stays open until each repo is verified (§ note 132808). Application to live projects is a separate, post-merge step — never performed from the implementation MR.
+- **Authority and bounds.** The command is **`emma`-only**: any other caller (or an unknown agent) is refused **before the credential loader runs**, with **zero requests** — not even a Keychain read or an identity probe. `--required` is mandatory and must be a canonical decimal integer in `0..100`. The write body always carries **both** `approvals_before_merge` and `reset_approvals_on_push`; when `--reset-on-push` is omitted the current value is preserved so the floor cannot silently flip.
+- **Compare-and-set.** `--expect-current-required <n>` performs a read-then-write CAS: the wrapper reads the live `approvals_before_merge` and, if it differs from `<n>`, refuses **naming the observed value** (`observed=<live>`) with no write attempted. This prevents a concurrent operator from being clobbered.
+- **Ungoverned guard and lowering.** `--required 0` is refused unless `--i-understand-ungoverned` is passed explicitly (a zero floor silently invites the coverage gaps this issue exists to close). Lowering below the current value is allowed but always emits a `[WARN] lowers approvals_before_merge from <current> to <target>` line on stderr, so the weakening is visible in the record.
+- **Write + readback semantics.** The write is `POST /projects/:id/approvals` with `{"approvals_before_merge": <n>, "reset_approvals_on_push": <bool>}`. A write response is **never** verification: the command re-reads `GET /projects/:id/approvals` and requires both fields to match. On any mismatch (or read-back transport/malformed failure) it prints a **value-free readback/diagnostic block** — only the two governing fields, never the raw response body, never the PAT — and **exits nonzero**. On success it prints `[READBACK] approvals_before_merge=<n> (verified)` / `[READBACK] reset_approvals_on_push=<bool> (verified)`.
+- **Fail-closed refusals.**
+
+  | Condition | Refusal |
+  |-----------|---------|
+  | Caller is not `emma` (or unknown agent) | `Emma-only (issue #190 AC3) … No request was sent.` — zero requests |
+  | `--required` absent / non-canonical / out of `0..100` | `--required must be a canonical decimal integer in 0..100.` |
+  | Unknown/duplicate flag or missing flag value | `Unknown … option` / `Duplicate … option` / `requires a value` |
+  | Live `approvals_before_merge` ≠ `--expect-current-required` | `compare-and-set mismatch: expected … observed=<live> … No write attempted.` |
+  | `--required 0` without `--i-understand-ungoverned` | `refuses approvals_before_merge=0 (ungoverned) …` |
+  | Preflight non-2xx / malformed / duplicate-key / conflicting alias | `preflight …` / `malformed or ambiguous approval evidence` — no write |
+  | Write non-2xx | `write: HTTP <status> … the write was attempted but NOT verified.` |
+  | Read-back non-2xx / malformed / value mismatch | `read-back …` / `read-back mismatch … NOT verified.` (nonzero exit) |
+
+- **Cross-references.** CLI row `project-approvals-set` in `AGENTS.md`; implementation in `scripts/oelite-gitlab.sh` (`cmd_project_approvals_set`, `project_approvals_set_parse_args`, `project_approvals_set_parse_state`); offline suite in `scripts/tests/test-project-approvals-set.sh`, wired into the `scripts-regression` CI job.
+
 ---
 
 ## 2. Team Identity Registry

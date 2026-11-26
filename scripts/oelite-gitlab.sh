@@ -77,6 +77,105 @@ if [[ "${1:-}" == approvals-set ]]; then
   ( typeset -a keys=() desired=(); approvals_set_parse_args "${@[2,-1]}" ) || exit 1
 fi
 
+# #190 AC3: project-approvals-set is the sanctioned writer for the per-repo
+# approval floor. Parse arguments AND the caller identity before the
+# credential loader runs: a stale or cold Keychain cache makes that loader
+# perform `/user` network checks, so a non-emma caller must be refused with
+# ZERO requests (arguably the whole point of the emma-only rule).
+project_approvals_set_parse_args() {
+  local project_path="${1:-}"
+  local LC_ALL=C
+  if [[ ! "$project_path" =~ '^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$' ]]; then
+    echo "[ERROR] project-approvals-set requires a namespaced project path (e.g. oelite/helios/kortex)." >&2
+    return 1
+  fi
+  shift
+  if [[ -n "${1:-}" && "${1:-}" != --* ]]; then
+    agent="${1:-}"
+    shift
+  fi
+  if [[ -z "$agent" || -z "${AGENT_IDS[$agent]:-}" ]]; then
+    echo "[ERROR] project-approvals-set: unknown agent." >&2
+    return 1
+  fi
+  # Identity gate before ANY request, including loader startup requests.
+  if [[ "$agent" != emma ]]; then
+    echo "[ERROR] project-approvals-set is Emma-only (issue #190 AC3): '$agent' cannot change per-repo approval floors. No request was sent." >&2
+    return 1
+  fi
+  local flag value
+  while (( $# > 0 )); do
+    flag="$1"
+    case "$flag" in
+      --required|--reset-on-push|--expect-current-required)
+        value="${2:-}"
+        if [[ -z "$value" || "$value" == --* ]]; then
+          echo "[ERROR] project-approvals-set: $flag requires a value." >&2
+          return 1
+        fi
+        ;;
+      --i-understand-ungoverned)
+        value="" ;;
+      *) echo "[ERROR] Unknown project-approvals-set option: $flag. See help." >&2; return 1 ;;
+    esac
+    case "$flag" in
+      --required)
+        if [[ ! "$value" =~ '^(0|[1-9][0-9]?|100)$' ]]; then
+          echo "[ERROR] project-approvals-set: --required must be a canonical decimal integer in 0..100." >&2
+          return 1
+        fi
+        if [[ "$seen_required" == 1 ]]; then
+          echo "[ERROR] Duplicate project-approvals-set option: --required." >&2
+          return 1
+        fi
+        seen_required=1
+        required="$value" ;;
+      --reset-on-push)
+        case "$value" in
+          true|false) ;;
+          *) echo "[ERROR] project-approvals-set: --reset-on-push accepts 'true' or 'false'." >&2; return 1 ;;
+        esac
+        if [[ "$seen_reset" == 1 ]]; then
+          echo "[ERROR] Duplicate project-approvals-set option: --reset-on-push." >&2
+          return 1
+        fi
+        seen_reset=1
+        reset="$value"; reset_given=1 ;;
+      --expect-current-required)
+        if [[ ! "$value" =~ '^(0|[1-9][0-9]?|100)$' ]]; then
+          echo "[ERROR] project-approvals-set: --expect-current-required must be a canonical decimal integer in 0..100." >&2
+          return 1
+        fi
+        if [[ "$seen_expect" == 1 ]]; then
+          echo "[ERROR] Duplicate project-approvals-set option: --expect-current-required." >&2
+          return 1
+        fi
+        seen_expect=1
+        expect="$value" ;;
+      --i-understand-ungoverned)
+        if [[ "$ungoverned" == 1 ]]; then
+          echo "[ERROR] Duplicate project-approvals-set option: --i-understand-ungoverned." >&2
+          return 1
+        fi
+        ungoverned=1 ;;
+    esac
+    case "$flag" in
+      --required|--reset-on-push|--expect-current-required) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [[ "$seen_required" != 1 ]]; then
+    echo "[ERROR] project-approvals-set: --required <n> is mandatory." >&2
+    return 1
+  fi
+  return 0
+}
+
+if [[ "${1:-}" == project-approvals-set ]]; then
+  ( typeset agent="emma" required="" reset="" reset_given=0 expect="" ungoverned=0 seen_required=0 seen_reset=0 seen_expect=0
+    project_approvals_set_parse_args "${@[2,-1]}" ) || exit 1
+fi
+
 mr_merge_validate_agent() {
   local agent="$1" mr_iid="$2"
   if [[ -z "${AGENT_IDS[$agent]:-}" ]]; then
@@ -8540,6 +8639,170 @@ cmd_approvals_set() {
   echo "[OK] Requested approval values confirmed by independent read-back."
 }
 
+# ── #190 AC3: sanctioned writer for the per-repo approvals floor ──
+# Syntax:
+#   project-approvals-set <project> [agent] --required <n> \
+#     [--reset-on-push true|false] [--expect-current-required <n>] \
+#     [--i-understand-ungoverned]
+#
+# Details:
+#   - Emma-only: any caller other than emma is refused with zero requests.
+#   - --required is mandatory; must be a canonical decimal 0..100.
+#   - --reset-on-push preserves the reset state (default preserves current).
+#   - --expect-current-required performs a read-then-write compare-and-set:
+#     if the live value differs from the expected, refuse naming the observed
+#     current value; no write attempted.
+#   - --i-understand-ungoverned: allow --required 0 without the usual guard.
+#   - After write, read back and verify; exit nonzero on mismatch.
+#   - Never echoes tokens; PAT header-only; URL-encodes the project path.
+#   - The write body always includes both approvals_before_merge and
+#     reset_approvals_on_push (preserving the ratified floor).
+cmd_project_approvals_set() {
+  emulate -L zsh
+  unsetopt xtrace
+  local project_path="${1:-}"
+  local agent="emma" required="" reset="" reset_given=0 expect="" ungoverned=0
+  local seen_required=0 seen_reset=0 seen_expect=0
+  # Parse entirely before the credential loader runs (zero requests for non-emma).
+  project_approvals_set_parse_args "$@" || return 1
+  # parse sets the locally-scoped vars: agent, required, reset, reset_given,
+  # expect, ungoverned (caller-declared locals via zsh dynamic scoping).
+
+  local pat
+  if ! pat=$(get_pat "$agent" 2>/dev/null) || [[ -z "$pat" ]]; then
+    echo "[ERROR] project-approvals-set: no GitLab credential available; verify with setup." >&2
+    return 1
+  fi
+
+  local base="/projects/$(url_encode_path "$project_path")"
+  local endpoint="$base/approvals"
+
+  # Preflight read: authoritative current state.
+  local _API_STATUS="" _API_RESPONSE="" _API_HEADERS=""
+  if ! api_get "$endpoint" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+    echo "[ERROR] project-approvals-set preflight: unable to read current approval settings for $project_path (HTTP ${_API_STATUS:-none}). No write attempted." >&2
+    return 1
+  fi
+  # python3 parser with strict duplicate-key protection:
+  # prints "<required> <reset_bool>" to stdout, or exits nonzero on malformed JSON.
+  local current
+  if ! current=$(project_approvals_set_parse_state <<< "$_API_RESPONSE"); then
+    echo "[ERROR] project-approvals-set preflight: malformed or ambiguous approval evidence; no write attempted." >&2
+    return 1
+  fi
+  local current_required="${current%% *}"
+  local current_reset="${current#* }"
+
+  # Compare-and-set guard
+  if [[ -n "$expect" && "$current_required" != "$expect" ]]; then
+    echo "[ERROR] project-approvals-set: compare-and-set mismatch: expected approvals_before_merge=$expect, observed=$current_required on $project_path. No write attempted." >&2
+    return 1
+  fi
+
+  # Ungoverned floor guard — refuse --required 0 unless --i-understand-ungoverned
+  if [[ "$required" == 0 && "$ungoverned" != 1 ]]; then
+    echo "[ERROR] project-approvals-set refuses approvals_before_merge=0 (ungoverned) without --i-understand-ungoverned; the per-repo floor must not silently drop below the authoritative consent gate." >&2
+    return 1
+  fi
+
+  # Warn when lowering the floor below the current value
+  if (( required < current_required )); then
+    echo "[WARN] project-approvals-set lowers approvals_before_merge from $current_required to $required on $project_path; this weakens the per-repo review floor (#190)." >&2
+  fi
+
+  # Determine desired reset-on-push value
+  local desired_reset
+  if [[ "$reset_given" == 1 ]]; then
+    desired_reset="$reset"
+  elif [[ "$current_reset" == true || "$current_reset" == false ]]; then
+    desired_reset="$current_reset"
+  else
+    desired_reset=true
+    echo "[WARN] project-approvals-set: current reset_approvals_on_push unreadable; defaulting to true (the ratified #190 floor)." >&2
+  fi
+
+  # Idempotent no-op: values already match
+  if [[ "$current_required" == "$required" && "$current_reset" == "$desired_reset" ]]; then
+    echo "[OK] project-approvals-set: requested values already confirmed on $project_path; no write needed."
+    return 0
+  fi
+
+  # Write: POST /projects/:id/approvals with body that carries both governing fields.
+  local payload="{\"approvals_before_merge\":$required,\"reset_approvals_on_push\":$desired_reset}"
+  if ! api_post "$endpoint" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+    echo "[ERROR] project-approvals-set write: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
+    return 1
+  fi
+
+  # Read-back: a write response is never verification; re-read and assert match.
+  _API_STATUS=""; _API_RESPONSE=""; _API_HEADERS=""
+  if ! api_get "$endpoint" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+    echo "[ERROR] project-approvals-set read-back: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified." >&2
+    return 1
+  fi
+  if ! current=$(project_approvals_set_parse_state <<< "$_API_RESPONSE"); then
+    echo "[ERROR] project-approvals-set read-back: malformed or ambiguous approval evidence; the write was NOT verified." >&2
+    return 1
+  fi
+  local verified_required="${current%% *}"
+  local verified_reset="${current#* }"
+  if [[ "$verified_required" != "$required" || "$verified_reset" != "$desired_reset" ]]; then
+    echo "[ERROR] project-approvals-set read-back mismatch: requested approvals_before_merge=$required reset_approvals_on_push=$desired_reset, observed approvals_before_merge=$verified_required reset_approvals_on_push=$verified_reset. The write was NOT verified." >&2
+    return 1
+  fi
+  print "[READBACK] project=$project_path"
+  print "[READBACK] approvals_before_merge=$verified_required (verified)"
+  print "[READBACK] reset_approvals_on_push=$verified_reset (verified)"
+  echo "[OK] project-approvals-set: per-repo approval floor applied and confirmed by independent read-back."
+}
+
+# Python parser for the project-approvals-set preflight/read-back state.
+# Input: JSON object from GET /projects/:id/approvals response.
+# Output: "<approvals_required_value> <reset_approvals_on_push_bool>" on stdout.
+# Fails closed (exits nonzero) on malformed JSON, duplicate keys, missing fields,
+# unexpected types, or any ambiguity between approvals_required / approvals_before_merge.
+project_approvals_set_parse_state() {
+  python3 -c '
+import json, sys
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError()
+        result[key] = value
+    return result
+
+raw = sys.stdin.read()
+try:
+    data = json.loads(raw, object_pairs_hook=unique_object)
+except ValueError:
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    sys.exit(1)
+
+req_keys = [k for k in ("approvals_required", "approvals_before_merge") if k in data]
+if not req_keys:
+    sys.exit(1)
+vals = set()
+for k in req_keys:
+    v = data[k]
+    if isinstance(v, bool) or not isinstance(v, int):
+        sys.exit(1)
+    vals.add(v)
+if len(vals) != 1:
+    sys.exit(1)
+required = vals.pop()
+
+reset = data.get("reset_approvals_on_push")
+if not isinstance(reset, bool):
+    sys.exit(1)
+
+print(str(required) + " " + ("true" if reset else "false"))
+'
+}
+
 cmd_checkpoint() {
   local project_path="${1:-}"
   local iid="${2:-}"
@@ -9267,6 +9530,22 @@ COMMANDS:
       enforces named approvers. Defaults to the emma PAT.
       Example: oelite-gitlab.sh project-approvals oelite/helios/kortex emma
 
+  project-approvals-set <project-path> [agent] --required <n> [--reset-on-push true|false] [--expect-current-required <n>] [--i-understand-ungoverned]
+      Set the per-repo approval floor (approvals_before_merge) and, optionally,
+      reset_approvals_on_push. EMMA-ONLY (#190 AC3): any other caller is refused
+      with a zero-request diagnostic. The wrapper consent gate (>=2 distinct
+      non-author exact-head approvals + verdict gate) remains the authority; this
+      platform setting is only a floor and must never undercut it.
+        --required <n>                    mandatory; canonical decimal 0..100
+        --reset-on-push true|false        optional; when omitted the current value is preserved
+        --expect-current-required <n>     read-then-write compare-and-set guard; refuses naming the observed value on mismatch
+        --i-understand-ungoverned         required to set --required 0
+      Behavior: reads current state, refuses-to-weaken only warns (lowering below
+      the current value prints a warning), writes via POST /projects/:id/approvals,
+      then reads back and verifies. Exits nonzero if read-back does not match.
+      Never echoes tokens; the project path is URL-encoded.
+      Example: oelite-gitlab.sh project-approvals-set oelite/uranus/orion emma --required 2 --reset-on-push true --expect-current-required 0
+
   ci-vars <project-path> [<agent>]
       List CI/CD variable KEYS with protected/masked/environment_scope flags for a
       project (for groups, prefix the path with groups/). READ-ONLY: variable
@@ -9479,6 +9758,7 @@ case "$command" in
   approvals-set)  cmd_approvals_set "$@" ;;
   project-permissions) cmd_project_permissions "$@" ;;
   project-approvals)   cmd_project_approvals "$@" ;;
+  project-approvals-set) cmd_project_approvals_set "$@" ;;
   ci-vars)        cmd_ci_vars "$@" ;;
   ci-variable-set) cmd_ci_variable_set "$@" ;;
   ci-variable-delete) cmd_ci_variable_delete "$@" ;;
