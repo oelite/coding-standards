@@ -8723,6 +8723,89 @@ if approver_groups:
 ' "$project_path"
 }
 
+# ── #229: read-only diagnostic for the EE approval-setting surface ──
+# Syntax:
+#   project-approval-setting <project> [agent]
+#
+# Reads GET /projects/:id/merge_request_approval_setting (the EE surface that
+# project-approvals-set writes to) and prints a value-free table of the setting
+# objects (value / locked / inherited_from presence — never usernames, never
+# the raw response, never a token). Read-only: it never writes. A 403 here is
+# an entitlement/role boundary of the EE surface on this instance — a
+# fail-closed diagnostic, never evidence that a setting is unset or that the
+# endpoint is absent. Malformed evidence fails closed with no partial table.
+cmd_project_approval_setting() {
+  emulate -L zsh
+  unsetopt xtrace
+  local project_path="${1:-}"
+  local agent="${2:-emma}"
+  [[ -z "$project_path" ]] && { echo "[ERROR] project-approval-setting requires a namespaced project path." >&2; return 1; }
+  validate_agent "$agent" || return 1
+
+  local pat
+  pat=$(get_pat "$agent")
+
+  local encoded_path
+  encoded_path=$(url_encode_path "$project_path")
+
+  local _API_STATUS="" _API_RESPONSE="" _API_HEADERS=""
+  if ! api_get "/projects/$encoded_path/merge_request_approval_setting" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+    echo "[ERROR] project-approval-setting: unable to read the EE approval-setting surface for $project_path (HTTP ${_API_STATUS:-none})." >&2
+    case "$_API_STATUS" in
+      403) echo "[HINT] 403 on this endpoint is a Maintainer-role/entitlement boundary of the EE approval-setting surface for this credential (fail-closed; not evidence about setting values)." >&2 ;;
+      404) echo "[HINT] 404 suggests the EE approval-setting surface is not exposed for this project on this GitLab version." >&2 ;;
+    esac
+    return 1
+  fi
+
+  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+import json, sys
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError()
+        result[key] = value
+    return result
+
+
+try:
+    body = json.loads(sys.stdin.read(), object_pairs_hook=unique_object)
+except ValueError:
+    sys.exit(1)
+
+if not isinstance(body, dict) or not body:
+    sys.exit(1)
+
+# Validate EVERY entry before printing anything: a malformed row must fail
+# closed with no partial table on stdout.
+rows = []
+for key in body:
+    setting = body[key]
+    if not isinstance(setting, dict):
+        sys.exit(1)
+    value = setting.get("value")
+    locked = setting.get("locked")
+    inherited = setting.get("inherited_from")
+    if not isinstance(value, bool):
+        sys.exit(1)
+    if not isinstance(locked, bool):
+        sys.exit(1)
+    if inherited is not None and not isinstance(inherited, (str, int)):
+        sys.exit(1)
+    rows.append((key, "true" if value else "false", "true" if locked else "false"))
+
+print("Project:                     {}".format(sys.argv[1]))
+print("EE approval-setting surface: GET /projects/:id/merge_request_approval_setting")
+print()
+print("SETTING                                              VALUE     LOCKED")
+for key, value, locked in rows:
+    print("{:<52} {:<9} {}".format(key[:52], value, locked))
+' "$project_path"
+}
+
 # Parse only the approval evidence needed by approvals-set. Never emit raw
 # response values or parser errors, including when JSON contains duplicate keys.
 approvals_set_parse() {
@@ -9024,7 +9107,9 @@ cmd_approvals_set() {
 #   - Never echoes tokens; PAT header-only; URL-encodes the project path.
 #   - The write body always includes both approvals_before_merge and
 #     reset_approvals_on_push (preserving the ratified floor).
-#   - The settings write targets PUT /projects/:id (project edit endpoint):
+#   - The settings write targets PUT /projects/:id/merge_request_approval_setting
+#     (EE approval-setting surface; #229): the project-edit endpoint silently
+#     ignores these deprecated fields on this GitLab version, and
 #     POST /projects/:id/approvals creates approval RULES on this GitLab
 #     version and must not be used for settings (#190 incident note 133880).
 cmd_project_approvals_set() {
@@ -9097,19 +9182,19 @@ cmd_project_approvals_set() {
     return 0
   fi
 
-  # Write: PUT /projects/:id (project edit endpoint) with a body that carries
-  # both governing fields. Incident #190 note 133880: on this GitLab version
-  # POST /projects/:id/approvals creates approval RULES (201) and does NOT
-  # change project approval settings, while GET /projects/:id/approvals reads
-  # settings. Settings writes therefore go to the project edit endpoint; the
-  # GET read side is kept unchanged for preflight and read-back. Project edit
-  # is PUT (issue #228 rollout: POST /projects/:id is not an edit route — it
-  # returned HTTP 404 on every live repo, first observed 2026-11-27); PUT
-  # returns 200 (typically) or 201; both count as write-accepted, and neither
-  # is ever verification. The deprecated project-edit fields are a silent
-  # no-op on this instance — the endpoint-surface fix is tracked in #229.
+  # Write: PUT /projects/:id/merge_request_approval_setting (EE approval
+  # setting surface) with a body that carries both governing fields (#229).
+  # The project edit endpoint (PUT/POST /projects/:id) accepts the deprecated
+  # approvals_before_merge / reset_approvals_on_push fields but SILENTLY
+  # IGNORES them on this GitLab version — a 200 that changes nothing (#228
+  # rollout). POST /projects/:id/approvals creates approval RULES (201) and
+  # must not be used for settings (#190 incident note 133880). The GET read
+  # side is kept unchanged for preflight and read-back. HTTP 200 is the only
+  # accepted write-attempted status on this endpoint; acceptance is never
+  # verification.
+  local write_endpoint="$base/merge_request_approval_setting"
   local payload="{\"approvals_before_merge\":$required,\"reset_approvals_on_push\":$desired_reset}"
-  if ! api_put "$base" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
+  if ! api_put "$write_endpoint" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
     echo "[ERROR] project-approvals-set write: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
     return 1
   fi
@@ -10051,12 +10136,23 @@ COMMANDS:
         --expect-current-required <n>     read-then-write compare-and-set guard; refuses naming the observed value on mismatch
         --i-understand-ungoverned         required to set --required 0
       Behavior: reads current state, refuses-to-weaken only warns (lowering below
-      the current value prints a warning), writes via PUT /projects/:id
-      (project edit endpoint; POST /projects/:id/approvals creates approval rules,
-      not settings, on this GitLab version), then reads back and verifies. Exits
-      nonzero if read-back does not match.
+      the current value prints a warning), writes via PUT
+      /projects/:id/merge_request_approval_setting (the EE approval-setting
+      surface; the project edit endpoint silently ignores the deprecated
+      approvals fields on this GitLab version — #229; POST
+      /projects/:id/approvals creates approval rules, not settings), then reads
+      back GET /projects/:id/approvals and verifies. Exits nonzero if read-back
+      does not match.
       Never echoes tokens; the project path is URL-encoded.
       Example: oelite-gitlab.sh project-approvals-set oelite/uranus/orion emma --required 2 --reset-on-push true --expect-current-required 0
+
+  project-approval-setting <project-path> [agent]
+      Read-only diagnostic for GET /projects/:id/merge_request_approval_setting —
+      the EE surface project-approvals-set writes to. Prints a value-free table
+      of setting keys with value/locked (never the raw response, never a token).
+      A 403 is a Maintainer-role/entitlement boundary of the EE surface on this
+      instance (fail-closed; not evidence about setting values).
+      Example: oelite-gitlab.sh project-approval-setting oelite/uranus/orion emma
 
   project-approval-rules <project-path> [agent]
       Read-only listing of the project's GitLab approval RULES (GET
@@ -10281,6 +10377,7 @@ case "$command" in
   project-permissions) cmd_project_permissions "$@" ;;
   project-approvals)   cmd_project_approvals "$@" ;;
   project-approvals-set) cmd_project_approvals_set "$@" ;;
+  project-approval-setting) cmd_project_approval_setting "$@" ;;
   project-approval-rules) cmd_project_approval_rules "$@" ;;
   ci-vars)        cmd_ci_vars "$@" ;;
   ci-variable-set) cmd_ci_variable_set "$@" ;;

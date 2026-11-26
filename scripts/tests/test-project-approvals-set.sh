@@ -11,12 +11,14 @@
 #   * lowering-below-current warning
 #   * idempotent no-op when values already match
 #   * successful write + independent read-back, asserting the request shape:
-#     PUT to the PROJECT EDIT endpoint /projects/<encoded> (NOT
+#     PUT to the EE approval-setting endpoint
+#     /projects/<encoded>/merge_request_approval_setting (NOT
 #     /projects/<encoded>/approvals, which creates approval rules on this
-#     GitLab version — incident 133880; and NOT POST /projects/<encoded>, which
-#     is not an edit route and returned HTTP 404 on every live repo during the
-#     #228 rollout) carrying BOTH approvals_before_merge and
-#     reset_approvals_on_push, with 200 OR 201 accepted as write-attempted
+#     GitLab version — incident 133880; and NOT the project edit endpoint
+#     /projects/<encoded>, whose deprecated approvals fields are a SILENT
+#     NO-OP on this GitLab version — incident #229) carrying BOTH
+#     approvals_before_merge and reset_approvals_on_push, with ONLY HTTP 200
+#     accepted as write-attempted
 #   * read-back mismatch / failure => nonzero exit, no success claim, and no
 #     settings change beyond the single refused write attempt
 #   * project-approval-rules: read-only listing shape (id, name,
@@ -69,7 +71,7 @@ PA_WRITE_ENDPOINT="$TMPROOT/write.endpoint"
 PA_WRITE_PAYLOAD="$TMPROOT/write.payload"
 PA_MARKER='synthetic-sensitive-response'
 
-# Working write double: the settings write is a PUT to the project edit
+# Working write double: the settings write is a PUT to the EE approval-setting
 # endpoint. POST is stubbed to fail — the settings write must never POST.
 api_put() {
   print -r -- "PUT:$1" >> "$PA_CALL_LOG"
@@ -284,10 +286,10 @@ print "\nPart E — successful write, request shape and read-back"
 pa_prepare; set_preflight 0 false; set_readback 2 true
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -eq 0 &&
-      "$PA_WRITE_EP_VAL" == '/projects/fixture%2Fproject' &&
+      "$PA_WRITE_EP_VAL" == '/projects/fixture%2Fproject/merge_request_approval_setting' &&
       "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":true}' &&
-      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject GET:/projects/fixture%2Fproject/approvals" ]]; then
-  pass 'E1 write goes to the project-edit endpoint with both fields, then read-back (GET PUT GET)'
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject/merge_request_approval_setting GET:/projects/fixture%2Fproject/approvals" ]]; then
+  pass 'E1 write goes to the EE approval-setting endpoint with both fields, then read-back (GET PUT GET)'
 else
   fail "E1 (rc=$RC endpoint=[$PA_WRITE_EP_VAL] payload=[$PA_WRITE_PL_VAL] seq=[$(call_seq)] out=$OUT)"
 fi
@@ -311,26 +313,26 @@ pa_run fixture/project emma --required 2
   fail "E4 (rc=$RC payload=[$PA_WRITE_PL_VAL] out=$OUT)"
 pa_prepare; set_preflight 0 false; set_readback 2 true
 pa_run oelite/helios/kortex emma --required 2 --reset-on-push true
-[[ $RC -eq 0 && "$PA_WRITE_EP_VAL" == '/projects/oelite%2Fhelios%2Fkortex' ]] &&
+[[ $RC -eq 0 && "$PA_WRITE_EP_VAL" == '/projects/oelite%2Fhelios%2Fkortex/merge_request_approval_setting' ]] &&
   pass 'E5 project path is URL-encoded in the write endpoint' ||
   fail "E5 (rc=$RC endpoint=[$PA_WRITE_EP_VAL])"
-# Project edit returns 200 typically, but 201 is accepted as write-attempted.
-# Acceptance is only about the write response: the read-back still decides.
+# Only HTTP 200 is write-attempted on the EE approval-setting endpoint; 201 is
+# not a settings-write success on this surface and must refuse.
 pa_prepare; set_preflight 0 false; set_readback 2 true; set_write_http 201
 pa_run fixture/project emma --required 2 --reset-on-push true
-if [[ $RC -eq 0 && "$OUT" == *'[READBACK] approvals_before_merge=2 (verified)'* &&
-      "$(grep -c '^PUT:' "$PA_CALL_LOG")" == 1 ]]; then
-  pass 'E6 HTTP 201 is accepted as write-accepted and still verified by read-back'
+if [[ $RC -ne 0 && "$OUT" == *"write: HTTP 201"* && "$OUT" == *'NOT verified'* &&
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject/merge_request_approval_setting" ]]; then
+  pass 'E6 HTTP 201 is refused on the EE approval-setting endpoint (no read-back, no success claim)'
 else
   fail "E6 (rc=$RC out=$OUT)"
 fi
 # Issue #228 rollout incident mirror: the live settings write used the POST
 # verb against the project edit endpoint (HTTP 404 on every repo). The success
-# path must carry exactly one PUT and zero POST calls.
+# path must carry exactly one PUT to the EE setting surface and zero POST calls.
 pa_prepare; set_preflight 0 false; set_readback 2 true
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -eq 0 && "$(grep -c '^PUT:' "$PA_CALL_LOG")" == 1 && "$(grep -c '^POST:' "$PA_CALL_LOG")" == 0 ]]; then
-  pass 'E7 #228 incident mirror: settings write is PUT (project edit), never POST'
+  pass 'E7 #228 incident mirror: settings write is PUT (EE setting surface), never POST'
 else
   fail "E7 (rc=$RC seq=[$(call_seq)] out=$OUT)"
 fi
@@ -381,29 +383,30 @@ pa_run fixture/project emma --required 2 --reset-on-push true
 pa_prepare; set_preflight 0 false; set_write_http 403
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -ne 0 && "$OUT" == *'write: HTTP 403'* && "$OUT" == *'NOT verified'* &&
-      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject" ]]; then
+      "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject/merge_request_approval_setting" ]]; then
   pass 'G4 write failure exits nonzero and skips the read-back'
 else
   fail "G4 (rc=$RC seq=[$(call_seq)] out=$OUT)"
 fi
-# Incident #190 note 133880 mirror: the write returns 201 but the settings do
-# NOT change (the rules-endpoint behaviour). 201 acceptance must never relax
-# the read-back: this exits nonzero with no success claim and one attempt.
-pa_prepare; set_preflight 0 false; set_readback 0 false; set_write_http 201
+# Incident #229 mirror: the settings write returns HTTP 200 but the settings do
+# NOT change (the deprecated project-edit silent no-op). An accepted status must
+# never relax the read-back: this exits nonzero with no success claim and one
+# attempt, leaving the live settings untouched.
+pa_prepare; set_preflight 0 false; set_readback 0 false; set_write_http 200
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* &&
       "$OUT" != *'[OK] project-approvals-set'* && "$(cat "$PA_READBACK")" == '{"approvals_required": 0, "reset_approvals_on_push": false}' &&
       $(grep -c '^PUT:' "$PA_CALL_LOG") -eq 1 ]]; then
-  pass 'G5 incident mirror: 201 accepted, unchanged settings caught by read-back (nonzero, zero settings change)'
+  pass 'G5 incident mirror (#229): 200 accepted, unchanged settings caught by read-back (nonzero, zero settings change)'
 else
   fail "G5 (rc=$RC out=$OUT)"
 fi
-# Only 200/201 count as write-attempted; any other success-class code refuses.
-for code in 202 204; do
+# Only HTTP 200 counts as write-attempted; any other success-class code refuses.
+for code in 201 202 204; do
   pa_prepare; set_preflight 0 false; set_readback 2 true; set_write_http "$code"
   pa_run fixture/project emma --required 2 --reset-on-push true
   if [[ $RC -ne 0 && "$OUT" == *"write: HTTP $code"* && "$OUT" == *'NOT verified'* &&
-        "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject" ]]; then
+        "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject/merge_request_approval_setting" ]]; then
     pass "G6 write HTTP $code is not an accepted status (nonzero, no read-back)"
   else
     fail "G6/$code (rc=$RC seq=[$(call_seq)] out=$OUT)"
@@ -507,6 +510,85 @@ for bad in 'garbage' '{}' 'null' '[1]' '[{"id":"42","name":"x","approvals_requir
     pass "H7 malformed rules evidence refused (${(qq)bad})"
   else
     fail "H7 (${(qq)bad}) rc=$RC out=$HR_OUT"
+  fi
+done
+
+print "\nPart I — project-approval-setting (read-only EE surface diagnostic, #229)"
+
+IQ_URL="$TMPROOT/iq.url"
+IQ_HTTP="$TMPROOT/iq.http"
+IQ_JSON="$TMPROOT/iq.json"
+print -r -- 200 > "$IQ_HTTP"
+# EE-surface transport double: records the URL, returns the fixture body.
+api_get() {
+  print -r -- "GET:$1" >> "$PA_CALL_LOG"
+  print -r -- "$1" > "$IQ_URL"
+  _API_STATUS="$(<"$IQ_HTTP")"
+  _API_RESPONSE="$(<"$IQ_JSON")"
+  return 0
+}
+iq_prepare() {
+  : > "$PA_CALL_LOG"; : > "$PA_GETPAT_LOG"
+  rm -f "$IQ_URL"
+  print -r -- 200 > "$IQ_HTTP"
+  print -r -- '{"retain_approvals_on_push":{"value":true,"locked":false,"inherited_from":null},"allow_author_approval":{"value":false,"locked":false,"inherited_from":null}}' > "$IQ_JSON"
+}
+iq_run() { # args...
+  RC=0
+  IQ_OUT=$(cmd_project_approval_setting "$@" 2>&1) || RC=$?
+  IQ_URL_VAL=''; if [[ -f "$IQ_URL" ]]; then IQ_URL_VAL=$(<"$IQ_URL"); fi
+  IQ_GETPAT_VAL=''; if [[ -f "$PA_GETPAT_LOG" ]]; then IQ_GETPAT_VAL=$(<"$PA_GETPAT_LOG"); fi
+}
+
+iq_prepare; iq_run
+if [[ $RC -ne 0 && "$IQ_OUT" == *'requires a namespaced project path'* && -z "$IQ_URL_VAL" && -z "$IQ_GETPAT_VAL" ]]; then
+  pass 'I1 missing project path refused before any credential load or transport'
+else
+  fail "I1 (rc=$RC getpat=[$IQ_GETPAT_VAL] url=[$IQ_URL_VAL] out=$IQ_OUT)"
+fi
+iq_prepare; iq_run fixture/project nobody
+if [[ $RC -ne 0 && "$IQ_OUT" == *'Unknown agent'* && -z "$IQ_URL_VAL" && -z "$IQ_GETPAT_VAL" ]]; then
+  pass 'I2 unknown agent refused before any credential load or transport'
+else
+  fail "I2 (rc=$RC getpat=[$IQ_GETPAT_VAL] url=[$IQ_URL_VAL] out=$IQ_OUT)"
+fi
+iq_prepare; iq_run fixture/project emma
+if [[ $RC -eq 0 &&
+      "$IQ_URL_VAL" == '/projects/fixture%2Fproject/merge_request_approval_setting' &&
+      "$IQ_OUT" == *'EE approval-setting surface'* &&
+      "$IQ_OUT" == *'GET /projects/:id/merge_request_approval_setting'* ]] &&
+   print -r -- "$IQ_OUT" | grep -qE '^retain_approvals_on_push +true +false$' &&
+   print -r -- "$IQ_OUT" | grep -qE '^allow_author_approval +false +false$'; then
+  pass 'I3 value/locked table read from the encoded EE approval-setting endpoint'
+else
+  fail "I3 (rc=$RC url=[$IQ_URL_VAL] out=$IQ_OUT)"
+fi
+if [[ "$IQ_OUT" != *'synthetic-sensitive-response'* && "$IQ_OUT" != *'offline-paset-fixture'* &&
+      "$(grep -c -E '^(PUT|POST):' "$PA_CALL_LOG")" == 0 ]]; then
+  pass 'I4 diagnostic is read-only and value-free (no write, no token/raw echo)'
+else
+  fail "I4 (out=$IQ_OUT calls=[$(call_seq)])"
+fi
+iq_prepare; print -r -- 403 > "$IQ_HTTP"
+iq_run fixture/project emma
+if [[ $RC -ne 0 && "$IQ_OUT" == *'HTTP 403'* && "$IQ_OUT" == *'fail-closed'* &&
+      "$IQ_OUT" != *'SETTING'* && "$IQ_OUT" != *'Approvals required'* ]]; then
+  pass 'I5 403 is reported as an entitlement boundary with no table (fail closed)'
+else
+  fail "I5 (rc=$RC out=$IQ_OUT)"
+fi
+for bad in 'garbage' '{}' 'null' '[]' \
+           '{"retain_approvals_on_push":true}' \
+           '{"retain_approvals_on_push":{"value":"true","locked":false}}' \
+           '{"retain_approvals_on_push":{"value":true,"locked":"false"}}' \
+           '{"retain_approvals_on_push":{"value":true,"locked":false},"a":2}' \
+           '{"retain_approvals_on_push":{"value":true,"locked":false},"retain_approvals_on_push":{"value":false,"locked":false}}'; do
+  iq_prepare; print -r -- "$bad" > "$IQ_JSON"
+  iq_run fixture/project emma
+  if [[ $RC -ne 0 && "$IQ_OUT" != *'SETTING'* && "$IQ_OUT" != *'synthetic-sensitive-response'* ]]; then
+    pass "I6 malformed EE-surface evidence refused (${(qq)bad})"
+  else
+    fail "I6 (${(qq)bad}) rc=$RC out=$IQ_OUT"
   fi
 done
 
