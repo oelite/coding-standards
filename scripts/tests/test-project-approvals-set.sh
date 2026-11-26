@@ -16,9 +16,13 @@
 #     /projects/<encoded>/approvals, which creates approval rules on this
 #     GitLab version — incident 133880; and NOT the project edit endpoint
 #     /projects/<encoded>, whose deprecated approvals fields are a SILENT
-#     NO-OP on this GitLab version — incident #229) carrying BOTH
-#     approvals_before_merge and reset_approvals_on_push, with ONLY HTTP 200
-#     accepted as write-attempted
+#     NO-OP on this GitLab version — incident #229). That surface declares
+#     BOOLEAN settings only and enforces at_least_one_of (review !267 note
+#     134706): the body is exactly one declared key,
+#     retain_approvals_on_push = INVERSE of the desired reset; ONLY HTTP 200
+#     is accepted as write-attempted; approvals_before_merge is NOT declared
+#     there and is never written — when it differs the command prints the
+#     count-unsettable diagnostic (#134047 rules gate) and exits nonzero
 #   * read-back mismatch / failure => nonzero exit, no success claim, and no
 #     settings change beyond the single refused write attempt
 #   * project-approval-rules: read-only listing shape (id, name,
@@ -275,43 +279,53 @@ else
 fi
 pa_prepare; set_preflight 1 false; set_readback 0 false
 pa_run fixture/project emma --required 0 --i-understand-ungoverned
-if [[ $RC -eq 0 && "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":0,"reset_approvals_on_push":false}' && "$OUT" == *'[WARN]'* && "$OUT" == *'lowers approvals_before_merge from 1 to 0'* ]]; then
-  pass 'D2 --i-understand-ungoverned permits 0 with a lowering warning'
+if [[ $RC -ne 0 && "$OUT" == *'[WARN]'* && "$OUT" == *'lowers approvals_before_merge from 1 to 0'* &&
+      "$OUT" == *'was NOT applied'* && "$OUT" == *'no count parameter'* && -z "$WRITES" ]]; then
+  pass 'D2 --i-understand-ungoverned passes the guard (lowering warns) but the count is refused unwritten — the EE surface declares booleans only'
 else
   fail "D2 (rc=$RC payload=[$PA_WRITE_PL_VAL] out=$OUT)"
 fi
 
 print "\nPart E — successful write, request shape and read-back"
 
-pa_prepare; set_preflight 0 false; set_readback 2 true
+# Success path: the count already matches (2), so only the reset half is
+# written. The EE approval-setting surface declares BOOLEAN settings only and
+# enforces at_least_one_of (review !267 note 134706), so the body is exactly
+# one declared key: retain_approvals_on_push, the inverse of the desired reset.
+pa_prepare; set_preflight 2 false; set_readback 2 true
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -eq 0 &&
       "$PA_WRITE_EP_VAL" == '/projects/fixture%2Fproject/merge_request_approval_setting' &&
-      "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":true}' &&
+      "$PA_WRITE_PL_VAL" == '{"retain_approvals_on_push":false}' &&
       "$(call_seq)" == "GET:/projects/fixture%2Fproject/approvals PUT:/projects/fixture%2Fproject/merge_request_approval_setting GET:/projects/fixture%2Fproject/approvals" ]]; then
-  pass 'E1 write goes to the EE approval-setting endpoint with both fields, then read-back (GET PUT GET)'
+  pass 'E1 reset half is written to the EE approval-setting endpoint as retain_approvals_on_push (inverse), then read-back (GET PUT GET)'
 else
   fail "E1 (rc=$RC endpoint=[$PA_WRITE_EP_VAL] payload=[$PA_WRITE_PL_VAL] seq=[$(call_seq)] out=$OUT)"
 fi
 if [[ "$OUT" == *'[READBACK] project=fixture/project'* &&
       "$OUT" == *'[READBACK] approvals_before_merge=2 (verified)'* &&
-      "$OUT" == *'[READBACK] reset_approvals_on_push=true (verified)'* &&
+      "$OUT" == *'[READBACK] reset_approvals_on_push=true (verified; written as retain_approvals_on_push=false)'* &&
       "$OUT" == *'[OK] project-approvals-set'* && "$OUT" != *"$PA_MARKER"* ]]; then
-  pass 'E2 read-back block names the verified values and never echoes the raw response'
+  pass 'E2 read-back block names the verified values and the inverted write mapping; never echoes the raw response'
 else
   fail "E2 (out=$OUT)"
 fi
 pa_prepare; set_preflight 2 true; set_readback 2 false
 pa_run fixture/project emma --required 2 --reset-on-push false
-[[ $RC -eq 0 && "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":false}' ]] &&
-  pass 'E3 --reset-on-push false is written and verified' ||
+[[ $RC -eq 0 && "$PA_WRITE_PL_VAL" == '{"retain_approvals_on_push":true}' ]] &&
+  pass 'E3 --reset-on-push false is written as retain_approvals_on_push=true and verified' ||
   fail "E3 (rc=$RC payload=[$PA_WRITE_PL_VAL] out=$OUT)"
-pa_prepare; set_preflight 0 true; set_readback 2 true
+# Omitted --reset-on-push preserves the current reset value: no reset write is
+# issued. The count still differs (0 vs 2) and is NOT settable on this
+# surface, so the command refuses the count without any write.
+pa_prepare; set_preflight 0 true; set_readback 0 true
 pa_run fixture/project emma --required 2
-[[ $RC -eq 0 && "$PA_WRITE_PL_VAL" == '{"approvals_before_merge":2,"reset_approvals_on_push":true}' ]] &&
-  pass 'E4 omitted --reset-on-push preserves the current reset value' ||
+if [[ $RC -ne 0 && "$OUT" == *'was NOT applied'* && -z "$WRITES" ]]; then
+  pass 'E4 omitted --reset-on-push preserves the current reset value (no reset write); the differing count is refused unwritten'
+else
   fail "E4 (rc=$RC payload=[$PA_WRITE_PL_VAL] out=$OUT)"
-pa_prepare; set_preflight 0 false; set_readback 2 true
+fi
+pa_prepare; set_preflight 2 false; set_readback 2 true
 pa_run oelite/helios/kortex emma --required 2 --reset-on-push true
 [[ $RC -eq 0 && "$PA_WRITE_EP_VAL" == '/projects/oelite%2Fhelios%2Fkortex/merge_request_approval_setting' ]] &&
   pass 'E5 project path is URL-encoded in the write endpoint' ||
@@ -336,15 +350,75 @@ if [[ $RC -eq 0 && "$(grep -c '^PUT:' "$PA_CALL_LOG")" == 1 && "$(grep -c '^POST
 else
   fail "E7 (rc=$RC seq=[$(call_seq)] out=$OUT)"
 fi
+# E8: only-declared-keys / at_least_one_of compliance. The EE approval-setting
+# surface filters undeclared keys and requires at least one declared key
+# (review !267 note 134706), so the body must be EXACTLY one declared boolean
+# key — anchored regex, no count key, no undeclared key.
+pa_prepare; set_preflight 2 false; set_readback 2 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -eq 0 ]] &&
+   print -r -- "$PA_WRITE_PL_VAL" | grep -qE '^\{"(allow_author_approval|allow_committer_approval|allow_overrides_to_approver_list_per_merge_request|retain_approvals_on_push|selective_code_owner_removals|require_password_to_approve|require_reauthentication_to_approve)":(true|false)\}$' &&
+   [[ "$PA_WRITE_PL_VAL" != *'approvals_before_merge'* && "$PA_WRITE_PL_VAL" != *'reset_approvals_on_push'* ]]; then
+  pass 'E8 write body is exactly one DECLARED boolean key (at_least_one_of compliant; no count key, no undeclared key)'
+else
+  fail "E8 (rc=$RC payload=[$PA_WRITE_PL_VAL])"
+fi
+# E9: polarity inversion in BOTH directions — the wrapper must map desired
+# reset-on-push to the inverse retain_approvals_on_push.
+pa_prepare; set_preflight 2 false; set_readback 2 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+dir_true="$PA_WRITE_PL_VAL"
+pa_prepare; set_preflight 2 true; set_readback 2 false
+pa_run fixture/project emma --required 2 --reset-on-push false
+dir_false="$PA_WRITE_PL_VAL"
+if [[ "$dir_true" == '{"retain_approvals_on_push":false}' && "$dir_false" == '{"retain_approvals_on_push":true}' ]]; then
+  pass 'E9 polarity inversion: desired reset=true writes retain=false; desired reset=false writes retain=true'
+else
+  fail "E9 (true->[$dir_true] false->[$dir_false])"
+fi
+# E10: count refusal diagnostic, no-write variant. The reset half already
+# matches, so nothing writable differs: the count must be refused WITHOUT any
+# write, naming the surface limit and the human-gated rules audit.
+pa_prepare; set_preflight 0 true; set_readback 0 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -ne 0 &&
+      "$OUT" == *'approvals_before_merge=2 was NOT applied'* &&
+      "$OUT" == *'boolean settings only'* &&
+      "$OUT" == *'no count parameter'* &&
+      "$OUT" == *'#134047 / #134181'* &&
+      "$OUT" == *'approval-rules surface'* &&
+      -z "$WRITES" && "$OUT" != *'[OK] project-approvals-set'* ]]; then
+  pass 'E10 count-unsettable diagnostic names the surface limit and the #134047 rules gate; refused with ZERO writes'
+else
+  fail "E10 (rc=$RC writes=[$WRITES] out=$OUT)"
+fi
+# E11: count refusal AFTER the boolean half is applied, with the inverted
+# read-back mapping disclosed. The reset half is written and verified via the
+# reset-vs-reset comparison; the count still differs at read-back, so the
+# command exits nonzero with no count success claim — exactly one PUT.
+pa_prepare; set_preflight 0 false; set_readback 1 true
+pa_run fixture/project emma --required 2 --reset-on-push true
+if [[ $RC -ne 0 &&
+      "$OUT" == *'[READBACK] reset_approvals_on_push=true (verified; written as retain_approvals_on_push=false)'* &&
+      "$OUT" == *'approvals_before_merge=2 was NOT applied'* &&
+      "$OUT" == *'observed approvals_before_merge=1'* &&
+      "$OUT" != *'approvals_before_merge=2 (verified)'* &&
+      "$OUT" != *'[OK] project-approvals-set'* &&
+      "$(grep -c '^PUT:' "$PA_CALL_LOG")" -eq 1 ]]; then
+  pass 'E11 boolean half applied and read-back verified (inverted mapping) while the count is refused — no count success claim, one PUT'
+else
+  fail "E11 (rc=$RC out=$OUT)"
+fi
 
 print "\nPart F — lowering warning and idempotent no-op"
 
 pa_prepare; set_preflight 2 true; set_readback 1 true
 pa_run fixture/project emma --required 1 --reset-on-push true
-if [[ $RC -eq 0 && "$OUT" == *'[WARN]'* && "$OUT" == *'lowers approvals_before_merge from 2 to 1'* ]]; then
-  pass 'F1 lowering below the current value warns but proceeds'
+if [[ $RC -ne 0 && "$OUT" == *'[WARN]'* && "$OUT" == *'lowers approvals_before_merge from 2 to 1'* &&
+      "$OUT" == *'was NOT applied'* && -z "$WRITES" ]]; then
+  pass 'F1 lowering below the current count warns, but the count is not writable on this surface — refused unwritten (nonzero)'
 else
-  fail "F1 (rc=$RC out=$OUT)"
+  fail "F1 (rc=$RC writes=[$WRITES] out=$OUT)"
 fi
 pa_prepare; set_preflight 0 false; set_readback 2 true
 pa_run fixture/project emma --required 2 --reset-on-push true
@@ -361,12 +435,15 @@ fi
 
 print "\nPart G — failed or mismatched read-back exits nonzero"
 
-pa_prepare; set_preflight 0 false; set_readback 1 true
-pa_run fixture/project emma --required 2 --reset-on-push true
-if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* && "$OUT" != *'[OK] project-approvals-set'* ]] && \
+pa_prepare; set_preflight 2 true; set_readback 2 true
+pa_run fixture/project emma --required 2 --reset-on-push false
+if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* &&
+      "$OUT" == *'wrote retain_approvals_on_push=true (intended reset_approvals_on_push=false)'* &&
+      "$OUT" == *'observed reset_approvals_on_push=true'* &&
+      "$OUT" == *'NOT verified'* && "$OUT" != *'[OK] project-approvals-set'* ]] && \
      [[ $(grep -c '^PUT:' "$PA_CALL_LOG") -eq 1 ]] && \
-     [[ "$(cat "$PA_PREFLIGHT")" == '{"approvals_required": 0, "reset_approvals_on_push": false}' ]]; then
-  pass 'G1 read-back mismatch exits nonzero with no success claim, exactly one write attempt, and fixture settings unchanged (zero settings change)'
+     [[ "$(cat "$PA_PREFLIGHT")" == '{"approvals_required": 2, "reset_approvals_on_push": true}' ]]; then
+  pass 'G1 inverted read-back mapping (false direction): retained-but-not-reset write is caught; mismatch names retain/intended/observed, one attempt, fixture unchanged'
 else
   fail "G1 (rc=$RC out=$OUT)"
 fi
@@ -395,9 +472,11 @@ fi
 pa_prepare; set_preflight 0 false; set_readback 0 false; set_write_http 200
 pa_run fixture/project emma --required 2 --reset-on-push true
 if [[ $RC -ne 0 && "$OUT" == *'read-back mismatch'* && "$OUT" == *'NOT verified'* &&
+      "$OUT" == *'wrote retain_approvals_on_push=false (intended reset_approvals_on_push=true)'* &&
+      "$OUT" == *'observed reset_approvals_on_push=false'* &&
       "$OUT" != *'[OK] project-approvals-set'* && "$(cat "$PA_READBACK")" == '{"approvals_required": 0, "reset_approvals_on_push": false}' &&
       $(grep -c '^PUT:' "$PA_CALL_LOG") -eq 1 ]]; then
-  pass 'G5 incident mirror (#229): 200 accepted, unchanged settings caught by read-back (nonzero, zero settings change)'
+  pass 'G5 incident mirror (#229): 200 accepted, unchanged settings caught by the inverted read-back mapping (nonzero, zero settings change)'
 else
   fail "G5 (rc=$RC out=$OUT)"
 fi

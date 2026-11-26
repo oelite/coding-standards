@@ -9105,12 +9105,17 @@ cmd_approvals_set() {
 #   - --i-understand-ungoverned: allow --required 0 without the usual guard.
 #   - After write, read back and verify; exit nonzero on mismatch.
 #   - Never echoes tokens; PAT header-only; URL-encodes the project path.
-#   - The write body always includes both approvals_before_merge and
-#     reset_approvals_on_push (preserving the ratified floor).
 #   - The settings write targets PUT /projects/:id/merge_request_approval_setting
-#     (EE approval-setting surface; #229): the project-edit endpoint silently
-#     ignores these deprecated fields on this GitLab version, and
-#     POST /projects/:id/approvals creates approval RULES on this GitLab
+#     (EE approval-setting surface; #229). That surface declares BOOLEAN
+#     settings only and enforces at_least_one_of, so the body is exactly one
+#     declared key: retain_approvals_on_push (the INVERSE of reset-on-push —
+#     desired reset=true => retain=false). The count approvals_before_merge is
+#     NOT declared there and is NEVER written by this command: when it differs
+#     from --required the command names the count as unsettable on this surface
+#     (settable only via approval rules, gated on #134047 / #134181) and exits
+#     nonzero, while optionally applying the boolean half. The project-edit
+#     endpoint silently ignores the deprecated approvals fields on this GitLab
+#     version, and POST /projects/:id/approvals creates approval RULES on this
 #     version and must not be used for settings (#190 incident note 133880).
 cmd_project_approvals_set() {
   emulate -L zsh
@@ -9183,42 +9188,75 @@ cmd_project_approvals_set() {
   fi
 
   # Write: PUT /projects/:id/merge_request_approval_setting (EE approval
-  # setting surface) with a body that carries both governing fields (#229).
-  # The project edit endpoint (PUT/POST /projects/:id) accepts the deprecated
-  # approvals_before_merge / reset_approvals_on_push fields but SILENTLY
-  # IGNORES them on this GitLab version — a 200 that changes nothing (#228
-  # rollout). POST /projects/:id/approvals creates approval RULES (201) and
-  # must not be used for settings (#190 incident note 133880). The GET read
-  # side is kept unchanged for preflight and read-back. HTTP 200 is the only
-  # accepted write-attempted status on this endpoint; acceptance is never
-  # verification.
-  local write_endpoint="$base/merge_request_approval_setting"
-  local payload="{\"approvals_before_merge\":$required,\"reset_approvals_on_push\":$desired_reset}"
-  if ! api_put "$write_endpoint" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
-    echo "[ERROR] project-approvals-set write: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
+  # setting surface; #229). Its declared parameter set is BOOLEAN-ONLY —
+  # allow_author_approval, allow_committer_approval,
+  # allow_overrides_to_approver_list_per_merge_request,
+  # retain_approvals_on_push, selective_code_owner_removals,
+  # require_password_to_approve, require_reauthentication_to_approve — with
+  # declared_params(include_missing: false) + at_least_one_of
+  # (ee/lib/api/merge_request_approval_settings.rb; review !267 note 134706).
+  # It does NOT declare approvals_before_merge or reset_approvals_on_push:
+  # sending either yields HTTP 400 (validation) or a 200 no-op (filtered), so
+  # the count is never written here and reset-on-push is written as the
+  # INVERSE of the declared retain_approvals_on_push (desired reset=true <=>
+  # retain=false; the wrapper's existing mapping at approvals-set). The
+  # project edit endpoint silently ignores the deprecated approvals fields
+  # (#228), and POST /projects/:id/approvals creates approval RULES (incident
+  # note 133880) — neither is a settings surface. Only HTTP 200 counts as
+  # write-attempted; acceptance is never verification.
+  local count_unsettable_message="[ERROR] project-approvals-set: approvals_before_merge=$required was NOT applied — PUT /projects/:id/merge_request_approval_setting declares boolean settings only and has no count parameter (review !267 note 134706). The approval count is settable only through the approval-rules surface (POST/PUT /projects/:id/approval_rules), which is gated on the completed human rules audit (#134047 / #134181). No success claim is made for the count."
+  local reset_change=0 count_outstanding=0
+  [[ "$current_reset" != "$desired_reset" ]] && reset_change=1
+  [[ "$current_required" != "$required" ]] && count_outstanding=1
+
+  local verified_required="$current_required" verified_reset="$current_reset"
+  if (( reset_change == 0 )) && (( count_outstanding == 1 )); then
+    # Nothing writable differs: refuse the count without a pointless write.
+    echo "$count_unsettable_message" >&2
     return 1
   fi
 
-  # Read-back: a write response is never verification; re-read and assert match.
-  _API_STATUS=""; _API_RESPONSE=""; _API_HEADERS=""
-  if ! api_get "$endpoint" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
-    echo "[ERROR] project-approvals-set read-back: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified." >&2
-    return 1
+  local write_endpoint="$base/merge_request_approval_setting"
+  if (( reset_change == 1 )); then
+    local retain_value
+    if [[ "$desired_reset" == true ]]; then retain_value=false; else retain_value=true; fi
+    local payload="{\"retain_approvals_on_push\":$retain_value}"
+    if ! api_put "$write_endpoint" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+      echo "[ERROR] project-approvals-set write: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
+      return 1
+    fi
+
+    # Read-back: a write response is never verification; re-read and assert
+    # match. GET /projects/:id/approvals reports reset_approvals_on_push, the
+    # inverse of the retain_approvals_on_push we wrote, so the comparison is
+    # deliberately reset-vs-reset (the resolver inverts for us, !267 note 134706).
+    _API_STATUS=""; _API_RESPONSE=""; _API_HEADERS=""
+    if ! api_get "$endpoint" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+      echo "[ERROR] project-approvals-set read-back: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified." >&2
+      return 1
+    fi
+    if ! current=$(project_approvals_set_parse_state <<< "$_API_RESPONSE"); then
+      echo "[ERROR] project-approvals-set read-back: malformed or ambiguous approval evidence; the write was NOT verified." >&2
+      return 1
+    fi
+    verified_required="${current%% *}"
+    verified_reset="${current#* }"
+    if [[ "$verified_reset" != "$desired_reset" ]]; then
+      echo "[ERROR] project-approvals-set read-back mismatch: wrote retain_approvals_on_push=$retain_value (intended reset_approvals_on_push=$desired_reset), observed reset_approvals_on_push=$verified_reset. The write was NOT verified." >&2
+      return 1
+    fi
+    print "[READBACK] reset_approvals_on_push=$verified_reset (verified; written as retain_approvals_on_push=$retain_value)"
   fi
-  if ! current=$(project_approvals_set_parse_state <<< "$_API_RESPONSE"); then
-    echo "[ERROR] project-approvals-set read-back: malformed or ambiguous approval evidence; the write was NOT verified." >&2
-    return 1
-  fi
-  local verified_required="${current%% *}"
-  local verified_reset="${current#* }"
-  if [[ "$verified_required" != "$required" || "$verified_reset" != "$desired_reset" ]]; then
-    echo "[ERROR] project-approvals-set read-back mismatch: requested approvals_before_merge=$required reset_approvals_on_push=$desired_reset, observed approvals_before_merge=$verified_required reset_approvals_on_push=$verified_reset. The write was NOT verified." >&2
+
+  if [[ "$verified_required" != "$required" ]]; then
+    echo "$count_unsettable_message" >&2
+    echo "[INFO] observed approvals_before_merge=$verified_required (requested $required); reset half state: reset_approvals_on_push=$verified_reset." >&2
     return 1
   fi
   print "[READBACK] project=$project_path"
   print "[READBACK] approvals_before_merge=$verified_required (verified)"
   print "[READBACK] reset_approvals_on_push=$verified_reset (verified)"
-  echo "[OK] project-approvals-set: per-repo approval floor applied and confirmed by independent read-back."
+  echo "[OK] project-approvals-set: requested values confirmed by independent read-back."
 }
 
 # Python parser for the project-approvals-set preflight/read-back state.
@@ -10135,14 +10173,20 @@ COMMANDS:
         --reset-on-push true|false        optional; when omitted the current value is preserved
         --expect-current-required <n>     read-then-write compare-and-set guard; refuses naming the observed value on mismatch
         --i-understand-ungoverned         required to set --required 0
-      Behavior: reads current state, refuses-to-weaken only warns (lowering below
-      the current value prints a warning), writes via PUT
+      Behavior: reads current state; lowering below the current count prints a
+      warning. The reset half is written via PUT
       /projects/:id/merge_request_approval_setting (the EE approval-setting
-      surface; the project edit endpoint silently ignores the deprecated
-      approvals fields on this GitLab version — #229; POST
-      /projects/:id/approvals creates approval rules, not settings), then reads
-      back GET /projects/:id/approvals and verifies. Exits nonzero if read-back
-      does not match.
+      surface declares boolean settings ONLY and enforces at_least_one_of), as
+      retain_approvals_on_push = INVERSE of the requested reset (reset=true =>
+      retain=false). HTTP 200 is the only accepted write status; the command
+      then re-reads GET /projects/:id/approvals and verifies reset-vs-reset.
+      THE COUNT IS NOT SETTABLE ON THIS SURFACE: approvals_before_merge is not
+      a declared parameter, so when it differs from --required the command
+      prints a named diagnostic (count settable only via approval rules, gated
+      on the human rules audit #134047/#134181), applies the boolean half if
+      needed, and exits nonzero without any count success claim. The project
+      edit endpoint silently ignores the deprecated approvals fields (#229);
+      POST /projects/:id/approvals creates approval rules, not settings.
       Never echoes tokens; the project path is URL-encoded.
       Example: oelite-gitlab.sh project-approvals-set oelite/uranus/orion emma --required 2 --reset-on-push true --expect-current-required 0
 
