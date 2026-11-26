@@ -1240,6 +1240,12 @@ print(i.get("description", "(no description)"))
 NOTES_PAGE_SIZE=100
 NOTES_PAGE_CAP=10
 NOTES_PAGE_BOUND=$(( NOTES_PAGE_SIZE * NOTES_PAGE_CAP ))
+# MR commit reads (mr-commits): bounded exactly like the notes read; a page
+# bound hit with a full final page fails closed (#224 — a truncated commit
+# list could silently hide the very trailer the closing-keyword scan exists
+# to catch).
+COMMITS_PAGE_SIZE=100
+COMMITS_PAGE_CAP=10
 
 notes_print_json() {
   printf '%s\n' "$1" | python3 -c '
@@ -4469,6 +4475,125 @@ print()
 print('=== Description ===')
 print(desc if desc.strip() else '(empty)')
 "
+}
+
+cmd_mr_commits() {
+  local project_path="${1:-}"
+  local mr_iid="${2:-}"
+  local mode="${3:-}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  [[ -z "$mr_iid" ]] && { echo "[ERROR] MR IID required" >&2; return 1; }
+  [[ -n "$mode" && "$mode" != "--raw" ]] && { echo "[ERROR] Unknown option: $mode (only --raw is supported)" >&2; return 1; }
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path")
+  pat=$(get_pat "emma")
+
+  # Bounded, fail-closed pagination (same contract as the notes read, #194):
+  # COMMITS_PAGE_SIZE per page, at most COMMITS_PAGE_CAP pages, and a page
+  # bound hit WITH a full final page is truncated evidence — later commits
+  # would be invisible to the closing-keyword scan, so the read fails closed
+  # instead of returning a partial list.
+  local page=1 count overflow=0 page_file
+  local -a page_files
+  page_files=()
+  local page_dir
+  page_dir=$(mktemp -d "${TMPDIR:-/tmp}/oelite-mr-commits.XXXXXX")
+  while (( page <= COMMITS_PAGE_CAP )); do
+    if ! api_get "/projects/$encoded_path/merge_requests/$mr_iid/commits?per_page=$COMMITS_PAGE_SIZE&page=$page" "$pat" \
+       || [[ "$_API_STATUS" != "200" ]]; then
+      echo "[ERROR] Failed to fetch commits for MR !$mr_iid (HTTP ${_API_STATUS:-?}) page $page — failing closed." >&2
+      api_error_hint "${_API_STATUS:-?}" "$project_path"
+      echo "$_API_RESPONSE" >&2
+      rm -rf -- "$page_dir"
+      return 1
+    fi
+    page_file="$page_dir/page-$page.json"
+    printf '%s' "$_API_RESPONSE" > "$page_file"
+    count=$(mr_commits_page_count "$_API_RESPONSE")
+    if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+      echo "[ERROR] Unparseable commit page response — failing closed." >&2
+      rm -rf -- "$page_dir"
+      return 1
+    fi
+    page_files+=("$page_file")
+    if (( count == COMMITS_PAGE_SIZE )) && (( page == COMMITS_PAGE_CAP )); then
+      overflow=1
+      break
+    fi
+    if (( count == 0 )); then
+      break
+    fi
+    page=$(( page + 1 ))
+  done
+  if (( overflow == 1 )); then
+    echo "[ERROR] Commit list for MR !$mr_iid exceeded the ${COMMITS_PAGE_CAP}-page bound (${COMMITS_PAGE_SIZE}/page) — truncated evidence; failing closed." >&2
+    rm -rf -- "$page_dir"
+    return 1
+  fi
+
+  local merged_json
+  merged_json=$(mr_commits_concat_pages "${page_files[@]}") || {
+    echo "[ERROR] Commit page merge failed — failing closed." >&2
+    rm -rf -- "$page_dir"
+    return 1
+  }
+  rm -rf -- "$page_dir"
+
+  if [[ "$mode" == "--raw" ]]; then
+    printf '%s\n' "$merged_json"
+    return 0
+  fi
+
+  printf '%s\n' "$merged_json" | python3 -c '
+import json, sys
+try:
+    rows = json.load(sys.stdin)
+except Exception:
+    print("[ERROR] unparseable commit list (fail closed)", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(rows, list):
+    print("[ERROR] unexpected commit list shape (fail closed)", file=sys.stderr)
+    sys.exit(1)
+print("=== MR Commits ===")
+for commit in rows:
+    author = str(commit.get("author_name") or "(unknown)")
+    print("  %-10s %-24s %s" % (str(commit.get("short_id", "")), author, commit.get("title", "")))
+print("  total: %d" % len(rows))
+'
+}
+
+# Element count of one commit page (JSON array) on stdout, empty when the body
+# is malformed or is not a JSON array (the caller regex-validates the result).
+mr_commits_page_count() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    data = None
+print(len(data) if isinstance(data, list) else "")
+'
+}
+
+# Concatenate page JSON files (in page order) into one pretty JSON array on
+# stdout; non-zero when any page is malformed or not a JSON array.
+mr_commits_concat_pages() {
+  python3 -c '
+import json, sys
+merged = []
+for path in sys.argv[1:]:
+    try:
+        with open(path) as handle:
+            page = json.load(handle)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(page, list):
+        sys.exit(1)
+    merged.extend(page)
+print(json.dumps(merged, indent=2))
+' "$@"
 }
 
 cmd_pipeline_jobs() {
@@ -9823,6 +9948,13 @@ COMMANDS:
      Use --raw to inspect the complete read-only API response.
       Example: oelite-gitlab.sh mr-show uranus/origin-auth 15 --raw
 
+  mr-commits <project-path> <mr-iid> [--raw]
+    List the commits of a merge request (read-only; sha, author, title).
+    Pagination is bounded (100/page, 10 pages) and a page bound hit with a
+    full final page fails closed — a truncated list must never look clean to
+    the closing-keyword scanner (#224). --raw prints the merged JSON array.
+      Example: oelite-gitlab.sh mr-commits uranus/orion 371 --raw
+
   mr-notes <project-path> <mr-iid> [agent] [--all] [--page N]
     List non-system comments on a merge request (read-only). Notes are read in
     chronological order, following pages up to a hard bound of 1000 notes /
@@ -10134,6 +10266,7 @@ case "$command" in
   mr-status)      cmd_mr_status "$@" ;;
   mr-approvals)   cmd_mr_approvals "$@" ;;
   mr-show)        cmd_mr_show "$@" ;;
+  mr-commits)     cmd_mr_commits "$@" ;;
   mr-notes)       cmd_mr_notes "$@" ;;
   pipeline-list)  cmd_pipeline_list "$@" ;;
   job-token-allowlist-add) cmd_job_token_allowlist_add "$@" ;;
