@@ -8899,7 +8899,7 @@ cmd_approvals_set() {
 #   - Never echoes tokens; PAT header-only; URL-encodes the project path.
 #   - The write body always includes both approvals_before_merge and
 #     reset_approvals_on_push (preserving the ratified floor).
-#   - The settings write targets POST /projects/:id (project edit endpoint):
+#   - The settings write targets PUT /projects/:id (project edit endpoint):
 #     POST /projects/:id/approvals creates approval RULES on this GitLab
 #     version and must not be used for settings (#190 incident note 133880).
 cmd_project_approvals_set() {
@@ -8972,16 +8972,18 @@ cmd_project_approvals_set() {
     return 0
   fi
 
-  # Write: POST /projects/:id (project edit endpoint) with a body that carries
+  # Write: PUT /projects/:id (project edit endpoint) with a body that carries
   # both governing fields. Incident #190 note 133880: on this GitLab version
   # POST /projects/:id/approvals creates approval RULES (201) and does NOT
   # change project approval settings, while GET /projects/:id/approvals reads
   # settings. Settings writes therefore go to the project edit endpoint; the
   # GET read side is kept unchanged for preflight and read-back. Project edit
+  # is PUT (issue #228 rollout: POST /projects/:id is not an edit route — it
+  # returned HTTP 404 on every live repo, first observed 2026-11-27); PUT
   # returns 200 (typically) or 201; both count as write-accepted, and neither
   # is ever verification.
   local payload="{\"approvals_before_merge\":$required,\"reset_approvals_on_push\":$desired_reset}"
-  if ! api_post "$base" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
+  if ! api_put "$base" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
     echo "[ERROR] project-approvals-set write: HTTP ${_API_STATUS:-none}; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
     return 1
   fi
@@ -9916,7 +9918,7 @@ COMMANDS:
         --expect-current-required <n>     read-then-write compare-and-set guard; refuses naming the observed value on mismatch
         --i-understand-ungoverned         required to set --required 0
       Behavior: reads current state, refuses-to-weaken only warns (lowering below
-      the current value prints a warning), writes via POST /projects/:id
+      the current value prints a warning), writes via PUT /projects/:id
       (project edit endpoint; POST /projects/:id/approvals creates approval rules,
       not settings, on this GitLab version), then reads back and verifies. Exits
       nonzero if read-back does not match.
