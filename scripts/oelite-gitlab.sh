@@ -1229,15 +1229,36 @@ print(i.get("description", "(no description)"))
 '
 }
 
-cmd_print_notes() {
-  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+# ── #194 (decision 8): notes-read pagination ────────────────────────────────
+# The mr-notes / issue-notes reads follow pages up to a HARD bound of
+# 1000 notes / 10 pages. The bound is a CEILING and is never raised — there is
+# no unbounded read. When the bound is reached with a full final page the read
+# is TRUNCATED: a loud [NOTES-OVERFLOW] record names the bound, and every
+# consumer that needs complete notes evidence must treat the result as unknown
+# (fail closed), per the verdict-gate doctrine (GIT-WORKFLOW-STANDARDS §1.9 /
+# #174). A single-page read keeps today's byte-identical output.
+NOTES_PAGE_SIZE=100
+NOTES_PAGE_CAP=10
+NOTES_PAGE_BOUND=$(( NOTES_PAGE_SIZE * NOTES_PAGE_CAP ))
+NOTES_FETCH_ERROR=""
+
+notes_print_json() {
+  printf '%s\n' "$1" | python3 -c '
 import sys, json
-notes = json.load(sys.stdin)
+try:
+    notes = json.load(sys.stdin)
+except Exception:
+    notes = None
+if not isinstance(notes, list):
+    print("(unparseable notes response)")
+    sys.exit(0)
 if not notes:
     print("(no notes)")
     sys.exit(0)
 printed = False
 for n in notes:
+    if not isinstance(n, dict):
+        continue
     if n.get("system"):
         continue
     printed = True
@@ -1250,10 +1271,168 @@ if not printed:
 '
 }
 
+cmd_print_notes() {
+  notes_print_json "$_API_RESPONSE"
+}
+
+# Element count of one notes page (JSON array) on stdout, -1 when the body is
+# malformed or is not a JSON array.
+notes_page_count() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    data = None
+print(len(data) if isinstance(data, list) else -1)
+'
+}
+
+# Fetch pages 1..NOTES_PAGE_CAP of a notes collection into "$3/page-N.json".
+# Page 1 fetches "$4" verbatim (today's exact single-page URL, preserving the
+# byte-identical single-page transport); later pages request "&page=N" on "$1".
+# Echoes "<pages> <total> <overflow>": pages counts non-empty pages, total the
+# notes read, and overflow=1 when the bound was hit with a full final page
+# (truncated evidence — later notes may exist). Returns non-zero on any
+# transport/HTTP/malformed failure, setting NOTES_FETCH_ERROR.
+notes_fetch_paginated() {
+  local base_endpoint="$1" pat="$2" out_dir="$3" first_url="$4"
+  local page=1 total=0 pages=0 count overflow=0 url page_file
+  NOTES_FETCH_ERROR=""
+  while (( page <= NOTES_PAGE_CAP )); do
+    if (( page == 1 )); then
+      url="$first_url"
+    else
+      url="$base_endpoint?per_page=$NOTES_PAGE_SIZE&page=$page&sort=asc&order_by=created_at"
+    fi
+    if ! api_get "$url" "$pat" || [[ "$_API_STATUS" != "200" ]]; then
+      NOTES_FETCH_ERROR="$_API_STATUS"
+      return 1
+    fi
+    page_file="$out_dir/page-$page.json"
+    printf '%s' "$_API_RESPONSE" > "$page_file"
+    count=$(notes_page_count "$_API_RESPONSE")
+    if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+      NOTES_FETCH_ERROR="malformed"
+      return 1
+    fi
+    if (( count > 0 )); then
+      pages=$(( pages + 1 ))
+    fi
+    total=$(( total + count ))
+    if (( count < NOTES_PAGE_SIZE )); then
+      break
+    fi
+    if (( page == NOTES_PAGE_CAP )); then
+      # Bound reached with a full page: notes may continue beyond the ceiling
+      # and cannot be read. Fail closed downstream — never a partial decision.
+      overflow=1
+      break
+    fi
+    page=$(( page + 1 ))
+  done
+  print -r -- "$pages $total $overflow"
+}
+
+# Concatenate page-N.json files (in page order) into one JSON array.
+notes_concat_pages() {
+  python3 -c '
+import json, sys
+merged = []
+for path in sys.argv[1:]:
+    try:
+        with open(path) as handle:
+            page = json.load(handle)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(page, list):
+        sys.exit(1)
+    merged.extend(page)
+print(json.dumps(merged))
+' "$@"
+}
+
+# Shared renderer for the display reads (#194 decision 8).
+#   $1 subject label (e.g. "MR !999" / "issue #194")
+#   $2 legacy page-1 URL (fetched verbatim for byte-identical single pages)
+#   $3 base notes endpoint (later pages request &page=N on it)
+#   $4 agent
+#   $5 explicit-page value ("" = paginate to the bound; N = page N only)
+#   $6 want_all (1 = explicit full-history request; forces the totals footer)
+# Prints the notes in today's shape, then (only when pagination exceeded one
+# page, the bound was hit, or --all was given) a totals footer and a loud
+# overflow record.
+notes_read_and_print() {
+  local subject="$1" first_url="$2" base_endpoint="$3" agent="$4" want_page="$5" want_all="${6:-0}"
+  local pat
+  pat=$(get_pat "$agent")
+
+  if [[ -n "$want_page" ]]; then
+    if [[ ! "$want_page" =~ ^[1-9][0-9]*$ ]] || (( want_page > NOTES_PAGE_CAP )); then
+      echo "[ERROR] --page must be an integer in 1..$NOTES_PAGE_CAP (the $NOTES_PAGE_BOUND-note / $NOTES_PAGE_CAP-page read bound; the cap is never raised, no unbounded read)." >&2
+      return 1
+    fi
+    api_get "$base_endpoint?per_page=$NOTES_PAGE_SIZE&page=$want_page&sort=asc&order_by=created_at" "$pat"
+    if [[ "$_API_STATUS" != "200" ]]; then
+      echo "[ERROR] Failed to fetch notes for $subject (HTTP $_API_STATUS)" >&2
+      return 1
+    fi
+    notes_print_json "$_API_RESPONSE"
+    echo ""
+    echo "=== Notes page $want_page (per_page=$NOTES_PAGE_SIZE; explicit single page) ==="
+    return 0
+  fi
+
+  local out_dir result
+  out_dir=$(mktemp -d)
+  if ! result=$(notes_fetch_paginated "$base_endpoint" "$pat" "$out_dir" "$first_url"); then
+    rm -rf "$out_dir"
+    echo "[ERROR] Failed to fetch notes for $subject (HTTP ${NOTES_FETCH_ERROR:-unknown})" >&2
+    return 1
+  fi
+  local pages total overflow
+  pages="${result[(ws: :)1]}"
+  total="${result[(ws: :)2]}"
+  overflow="${result[(ws: :)3]}"
+  local combined
+  if ! combined=$(notes_concat_pages "$out_dir"/page-*.json); then
+    rm -rf "$out_dir"
+    echo "[ERROR] Notes response for $subject was malformed; refusing to render a partial view (fail closed)." >&2
+    return 1
+  fi
+  rm -rf "$out_dir"
+
+  notes_print_json "$combined"
+
+  if (( overflow == 1 )); then
+    echo ""
+    echo "=== Notes TRUNCATED: read hit the $NOTES_PAGE_BOUND-note / $NOTES_PAGE_CAP-page safety bound ($total read); newer notes may be absent. Treat notes evidence as UNKNOWN (fail closed). ==="
+    echo "[NOTES-OVERFLOW] $subject notes read TRUNCATED at the safety bound ($NOTES_PAGE_BOUND notes / $NOTES_PAGE_CAP pages): evidence is incomplete — later notes may exist and cannot be read (fail closed)." >&2
+  elif (( pages > 1 )) || (( want_all == 1 )); then
+    echo ""
+    echo "=== Notes total: $total notes across $pages page(s) (complete) ==="
+  fi
+  return 0
+}
+
 cmd_mr_notes() {
-  local project_path="${1:-}"
-  local mr_iid="${2:-}"
-  local agent="${3:-emma}"
+  local want_all=0 want_page=""
+  local -a positional
+  positional=()
+  while (( $# > 0 )); do
+    case "$1" in
+      --all) want_all=1; shift ;;
+      --page) [[ -n "${2:-}" ]] || { echo "[ERROR] --page requires a page number" >&2; return 1; }; want_page="$2"; shift 2 ;;
+      --page=*) want_page="${1#--page=}"; shift ;;
+      --) shift; while (( $# > 0 )); do positional+=("$1"); shift; done ;;
+      -*) echo "[ERROR] Unknown mr-notes option: $1" >&2; return 1 ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+
+  local project_path="${positional[1]:-}"
+  local mr_iid="${positional[2]:-}"
+  local agent="${positional[3]:-emma}"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
   [[ -z "$mr_iid" ]] && { echo "[ERROR] MR IID required" >&2; return 1; }
@@ -1262,25 +1441,36 @@ cmd_mr_notes() {
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
 
-  local pat
-  pat=$(get_pat "$agent")
-  api_get "/projects/$encoded_path/merge_requests/$mr_iid/notes?per_page=100&sort=asc&order_by=created_at" "$pat"
-
-  if [[ "$_API_STATUS" != "200" ]]; then
-    echo "[ERROR] Failed to fetch notes for MR !$mr_iid (HTTP $_API_STATUS)" >&2
-    api_error_hint "$_API_STATUS" "$project_path"
-    echo "$_API_RESPONSE" >&2
-    return 1
-  fi
-
-  cmd_print_notes
+  local base="/projects/$encoded_path/merge_requests/$mr_iid/notes"
+  # Page 1 keeps today's exact URL so a single-page read is byte-identical;
+  # --all is an explicit full-history request of the same bounded pagination
+  # (it only adds the totals footer, so a single page stays complete either way).
+  local first_url="$base?per_page=$NOTES_PAGE_SIZE&sort=asc&order_by=created_at"
+  notes_read_and_print "MR !$mr_iid" "$first_url" "$base" "$agent" "$want_page" "$want_all"
 }
 
 cmd_issue_notes() {
-  local project_path="${1:-}"
-  local iid="${2:-}"
-  local agent="${3:-emma}"
-  local page="${4:-1}"
+  local want_all=0 want_page=""
+  local -a positional
+  positional=()
+  while (( $# > 0 )); do
+    case "$1" in
+      --all) want_all=1; shift ;;
+      --page) [[ -n "${2:-}" ]] || { echo "[ERROR] --page requires a page number" >&2; return 1; }; want_page="$2"; shift 2 ;;
+      --page=*) want_page="${1#--page=}"; shift ;;
+      --) shift; while (( $# > 0 )); do positional+=("$1"); shift; done ;;
+      -*) echo "[ERROR] Unknown issue-notes option: $1" >&2; return 1 ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+
+  local project_path="${positional[1]:-}"
+  local iid="${positional[2]:-}"
+  local agent="${positional[3]:-emma}"
+  # Legacy compatibility: the undocumented 4th positional was a page number.
+  if [[ -z "$want_page" && -n "${positional[4]:-}" && "${positional[4]:-}" =~ ^[1-9][0-9]*$ ]]; then
+    want_page="${positional[4]}"
+  fi
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
   [[ -z "$iid" ]] && { echo "[ERROR] Issue IID required" >&2; return 1; }
@@ -1289,18 +1479,12 @@ cmd_issue_notes() {
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
 
-  local pat
-  pat=$(get_pat "$agent")
-  api_get "/projects/$encoded_path/issues/$iid/notes?per_page=100&sort=asc&order_by=created_at&page=${page}" "$pat"
-
-  if [[ "$_API_STATUS" != "200" ]]; then
-    echo "[ERROR] Failed to fetch notes for issue #$iid (HTTP $_API_STATUS)" >&2
-    api_error_hint "$_API_STATUS" "$project_path"
-    echo "$_API_RESPONSE" >&2
-    return 1
-  fi
-
-  cmd_print_notes
+  local base="/projects/$encoded_path/issues/$iid/notes"
+  # Page 1 keeps today's exact URL so a single-page read is byte-identical;
+  # --all is an explicit full-history request of the same bounded pagination
+  # (it only adds the totals footer, so a single page stays complete either way).
+  local first_url="$base?per_page=$NOTES_PAGE_SIZE&sort=asc&order_by=created_at&page=1"
+  notes_read_and_print "issue #$iid" "$first_url" "$base" "$agent" "$want_page" "$want_all"
 }
 
 cmd_issue_create() {
@@ -9481,15 +9665,25 @@ COMMANDS:
      Use --raw to inspect the complete read-only API response.
       Example: oelite-gitlab.sh mr-show uranus/origin-auth 15 --raw
 
-  mr-notes <project-path> <mr-iid> [agent]
-    List non-system comments on a merge request (read-only, shows up to 100 notes);
-    defaults to emma's PAT when [agent] is omitted.
-    Example: oelite-gitlab.sh mr-notes oelite/helios/kortex 128 grace
+  mr-notes <project-path> <mr-iid> [agent] [--all] [--page N]
+    List non-system comments on a merge request (read-only). Notes are read in
+    chronological order, following pages up to a hard bound of 1000 notes /
+    10 pages (#194); the bound is a ceiling and is never raised. When the bound
+    is reached with a full final page a loud [NOTES-OVERFLOW] record is emitted
+    and the view is marked TRUNCATED — treat notes evidence as unknown (fail
+    closed). Use --all for the full bounded history, or --page N (1..10) for a
+    single explicit page. Defaults to emma's PAT when [agent] is omitted.
+    Example: oelite-gitlab.sh mr-notes oelite/helios/kortex 128 grace --all
 
-  issue-notes <project-path> <iid> [agent]
-    List non-system comments on an issue (read-only, shows up to 100 notes);
-    defaults to emma's PAT.
-    Example: oelite-gitlab.sh issue-notes oelite/helios/kortex 207 olivia
+  issue-notes <project-path> <iid> [agent] [--all] [--page N]
+    List non-system comments on an issue (read-only). Notes are read in
+    chronological order, following pages up to a hard bound of 1000 notes /
+    10 pages (#194); the bound is a ceiling and is never raised. When the bound
+    is reached with a full final page a loud [NOTES-OVERFLOW] record is emitted
+    and the view is marked TRUNCATED — treat notes evidence as unknown (fail
+    closed). Use --all for the full bounded history, or --page N (1..10) for a
+    single explicit page. Defaults to emma's PAT.
+    Example: oelite-gitlab.sh issue-notes oelite/helios/kortex 207 olivia --all
 
   checkpoint <project-path> <iid> <agent> <stage> [options]
     Validate and append a GitLab-backed mission checkpoint to issue notes.
