@@ -657,7 +657,7 @@ Compose does not set per-service CPU limits.
 | mongo-mongos | 512 MiB |
 | redis | 512 MiB |
 | clickhouse | 4 GiB by default (`CLICKHOUSE_MEM_LIMIT`) |
-| kafka | 1,024 MiB |
+| kafka | 1,024 MiB (JVM heap bounded to 512 MiB) |
 | rabbitmq | 2 GiB |
 | minio | 512 MiB |
 | opensearch | 1,024 MiB |
@@ -680,6 +680,12 @@ Arithmetic for the RabbitMQ 2 GiB limit merged by MR !227:
 - With UIs: 14,976 + 1,792 = **16,768 MiB (16.375 GiB)**
 
 (With the pre-!227 RabbitMQ limit of 512 MiB the same sums were 13,440 MiB core / 15,232 MiB with UIs.)
+
+> **Kafka sizing** (coding-standards#208): the broker JVM heap is explicitly bounded to
+> 512 MiB (`KAFKA_HEAP_OPTS`) under the 1,024 MiB container limit. Without the override
+> the cp-kafka image defaults to `-Xms1G -Xmx1G`, which equals the container limit and
+> makes the broker OOMKilled on startup or catch-up load (exit 137). Keep the heap
+> strictly below `mem_limit`; do not remove the override without raising the limit.
 
 > **ClickHouse sizing** (issues/28): ClickHouse runs with a 4 GiB container limit,
 > a 3 GiB `max_server_memory_usage` cap, explicitly bounded caches, and jemalloc decay
