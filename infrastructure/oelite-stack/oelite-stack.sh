@@ -166,7 +166,7 @@ case "$cmd" in
     ./scripts/health-check.sh || true
     echo ""
     if [ "$WITH_UI" -eq 1 ]; then
-      echo "Run './oelite-stack.sh up --no-ui' to skip debug UIs (saves ~1 GB RAM)."
+      echo "Run './oelite-stack.sh up --no-ui' to skip debug UIs (saves 1.75 GiB RAM)."
     else
       echo "Run './oelite-stack.sh up' to include debug UIs."
     fi
