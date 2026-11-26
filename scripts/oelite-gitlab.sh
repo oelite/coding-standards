@@ -6932,7 +6932,7 @@ def main():
         for later_created, later_note, later_reviewer, later_tokens, later_scopes, _lc, _lw, later_reason in self_verdicts:
             if later_reviewer != self_reviewer or later_created <= created:
                 continue
-            if not any(t in CLEARING for t in later_tokens):
+            if not any(t in CLEARING for t in later_tokens) and later_reason is None:
                 continue
             if None not in later_scopes and expected_sha not in later_scopes:
                 continue
@@ -7328,11 +7328,22 @@ cmd_mr_merge() {
   # ambient OELITE_SECURITY_REVIEWER_SUBSTITUTE that is not this flag value.
   gate_clearing_file=$(mktemp) || return 1
   printf '%s\n' "$verdict_verdict" | awk '$1 == "CLEARING" { print $2 }' > "$gate_clearing_file"
+  # #217 D1 / Emma PO ruling (option A, this session): capture the inherited
+  # ambient value BEFORE the flag-derived export. A non-empty ambient value that
+  # differs from the explicit --substitute-reviewer flag (including when no flag
+  # is passed) refuses with the same recorded line as the direct-gate and
+  # readiness paths — no ambient value is ever silently overwritten, honoured,
+  # or allowed to re-point the requirement. An ambient value exactly equal to
+  # the flag value is the only sanctioned overlap (an ordinary recorded
+  # substitution). The unset below leaves no residue for later calls.
+  local ambient_substitute="${OELITE_SECURITY_REVIEWER_SUBSTITUTE:-}"
+  if [[ -n "$ambient_substitute" && "$ambient_substitute" != "${substitute_reviewer:-}" ]]; then
+    rm -f "$gate_clearing_file"
+    mr_merge_gate_refuse "$mr_iid" "$expected_sha" "REFUSE substitute_reviewer_ambient $ambient_substitute" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
+    return 1
+  fi
   # #217 D1: the sanctioned value is passed explicitly as argv[6]; this export
-  # keeps the documented flag-derived channel in sync with it (the gate treats
-  # an ambient value that differs from the explicit parameter as poisoning and
-  # refuses). The merge path therefore can never honour an externally-injected
-  # substitute, and the unset below leaves no residue for later calls.
+  # keeps the documented flag-derived channel in sync with it.
   export OELITE_SECURITY_REVIEWER_SUBSTITUTE="${substitute_reviewer:-}"
   # #190 AC4: the exception names at most ONE triggered reviewer whose
   # unavailability is waived for this merge. It is passed to the approvals gate
