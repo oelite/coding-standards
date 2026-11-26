@@ -1895,6 +1895,246 @@ gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "D15 same-sentence pipeline-scoped withhold stays CI commentary"
 
 # ────────────────────────────────────────────────────────────────────
+print "\nPart B4c — #190 AC4 reviewer exception (Emma #190 note 132808)"
+
+# The exception waives a SINGLE triggered reviewer's UNAVAILABILITY for <= 24h,
+# emma-only, recorded durably, and bound to the reviewed SHA. It never weakens
+# the verdict gate, the two-distinct-approval coverage floor, the security-path
+# rule, or a recorded withhold. Cases run against the Part B transport stubs.
+changes_fixture='{"changes":[{"old_path":"src/Query/OrderProjection.cs","new_path":"src/Query/OrderProjection.cs"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
+notes_page2=""; notes_full=0; notes_http=200; changes_http=200
+mr_author_fixture=""
+
+# E1 (refusal 1): a non-emma caller is refused BEFORE any request.
+merge_run ethan --sha "$REVIEWED_SHA" --reviewer-exception victor 12 "victor OOTO"
+if [[ $RC -ne 0 && "$OUT" == *"'ethan' cannot merge"* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass "E1 non-emma caller refuses with zero API requests"
+else
+  fail "E1 got rc=$RC calls=$(cat "$MERGE_CALL_LOG") out=$OUT"
+fi
+
+# E2 (refusal 2): absent or empty compensating-control text refuses.
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 12
+if [[ $RC -ne 0 && "$OUT" == *'requires non-empty compensating-control text'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass "E2 absent compensating control refuses before any request"
+else
+  fail "E2a got rc=$RC out=$OUT"
+fi
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 12 ""
+if [[ $RC -ne 0 && "$OUT" == *'requires non-empty compensating-control text'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass "E2b empty compensating control refuses before any request"
+else
+  fail "E2b got rc=$RC out=$OUT"
+fi
+
+# E3 (refusal 3): an absent, non-integer, non-positive, or >24h window refuses.
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor abc "control"
+if [[ $RC -ne 0 && "$OUT" == *'must be a positive integer number of hours'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass "E3a non-integer window refuses before any request"
+else
+  fail "E3a got rc=$RC out=$OUT"
+fi
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 0 "control"
+if [[ $RC -ne 0 && "$OUT" == *'must be a positive integer number of hours'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass "E3b non-positive window refuses before any request"
+else
+  fail "E3b got rc=$RC out=$OUT"
+fi
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 25 "control"
+if [[ $RC -ne 0 && "$OUT" == *'exceeds the 24h maximum'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass "E3c window greater than 24h refuses before any request"
+else
+  fail "E3c got rc=$RC out=$OUT"
+fi
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor
+if [[ $RC -ne 0 && "$OUT" == *'must be a positive integer number of hours'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass "E3d absent window refuses before any request"
+else
+  fail "E3d got rc=$RC out=$OUT"
+fi
+
+# E4: the merge authority (emma) can never be the waived reviewer.
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception emma 12 "control"
+if [[ $RC -ne 0 && "$OUT" == *'cannot be the waived reviewer'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass "E4 --reviewer-exception emma refuses (merge authority)"
+else
+  fail "E4 got rc=$RC out=$OUT"
+fi
+
+# E5 (refusal 4): a recorded WITHHOLDING verdict at the reviewed head is never
+# overridden by an exception — HOLD and undischarged CONDITIONAL both refuse.
+changes_fixture='{"changes":[{"old_path":"src/Api/RequestValidator.cs","new_path":"src/Api/RequestValidator.cs"}]}'
+notes_fixture=$(fixture \
+  "$(note 401 2026-11-26T10:00:00Z grace.phanes '## PASS')" \
+  "$(note 402 2026-11-26T10:05:00Z olivia.phanes '## HOLD: release checklist open')")
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception olivia 4 "checklist tracked in issue 190"
+if [[ $RC -ne 0 && "$OUT" == *'cannot override a recorded withhold'* && "$OUT" == *'active HOLD verdict from olivia'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "E5a exception never overrides the named reviewer's recorded HOLD (no PUT)"
+else
+  fail "E5a got rc=$RC out=$OUT"
+fi
+notes_fixture=$(fixture \
+  "$(note 403 2026-11-26T10:00:00Z grace.phanes '## PASS')" \
+  "$(note 404 2026-11-26T10:05:00Z olivia.phanes '## CONDITIONAL: E2E evidence attached')")
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception olivia 4 "checklist tracked in issue 190"
+if [[ $RC -ne 0 && "$OUT" == *'cannot override a recorded withhold'* && "$OUT" == *'undischarged CONDITIONAL verdict'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "E5b exception never overrides the named reviewer's undischarged CONDITIONAL (no PUT)"
+else
+  fail "E5b got rc=$RC out=$OUT"
+fi
+
+# E6 (refusal 5): NO security exception — maya on a security-triggered path
+# refuses even when maya has already recorded a clearing verdict at the head.
+changes_fixture='{"changes":[{"old_path":"origin-auth/Service/CredentialStore.cs","new_path":"origin-auth/Service/CredentialStore.cs"}]}'
+notes_fixture=$(fixture "$(note 405 2026-11-26T10:00:00Z maya.phanes "Verdict: PASS at $REVIEWED_SHA")")
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception maya 6 "backup security reviewer on call"
+if [[ $RC -ne 0 && "$OUT" == *'There is NO security exception'* && "$OUT" == *'maya'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "E6 maya on a security-triggered path refuses (no security exception, no PUT)"
+else
+  fail "E6 got rc=$RC out=$OUT"
+fi
+
+# E7 (positive control): a valid exception waives ONE unavailable triggered
+# reviewer (victor, query path) and the merge proceeds with every other gate
+# satisfied. The record line is echoed in the exact ratified shape and the SAME
+# line is appended to the MR as a durable note.
+changes_fixture='{"changes":[{"old_path":"src/Query/OrderProjection.cs","new_path":"src/Query/OrderProjection.cs"}]}'
+notes_fixture=$(fixture "$(note 406 2026-11-26T10:00:00Z grace.phanes '## PASS')")
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 12 "victor OOTO; no approval cast before leave"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
+   print -r -- "$OUT" | grep -Eq '^\[MERGE-RECORD\] EXCEPTION reviewer=victor until=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z control=victor OOTO; no approval cast before leave$' &&
+   grep -q 'EXCEPTION reviewer=victor until=' "$MERGE_NOTE_LOG" &&
+   [[ "$OUT" == *'EXCEPTION:      recorded in merge note'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "E7 exception recorded in the ratified line shape and appended to the MR, merge proceeds"
+else
+  fail "E7 got rc=$RC out=$OUT note=$(cat "$MERGE_NOTE_LOG" 2>/dev/null)"
+fi
+
+# E9: the durable exception note is fenced, so caller-supplied control text
+# (here containing "no approval") is never verdict evidence. Replaying the
+# captured note body as an emma note must not create a HOLD.
+if [[ -s "$MERGE_NOTE_LOG" ]]; then
+  exc_note_body=$(python3 -c 'import json,sys
+try:
+    print(json.load(open(sys.argv[1]))["body"])
+except Exception:
+    sys.exit(1)' "$MERGE_NOTE_LOG") || exc_note_body=""
+fi
+F=$(fixture \
+  "$(note 407 2026-11-26T12:00:00Z emma.phanes "$exc_note_body")" \
+  "$(note 408 2026-11-26T12:01:00Z grace.phanes '## PASS')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "E9 the durable exception note is fenced and never verdict evidence"
+
+# E7b: the flag is recorded even when the named reviewer turns out to be
+# already satisfied by a clearing exact-head verdict (the waiver is unused).
+changes_fixture='{"changes":[{"old_path":"src/Api/RequestValidator.cs","new_path":"src/Api/RequestValidator.cs"}]}'
+notes_fixture=$(fixture \
+  "$(note 409 2026-11-26T10:00:00Z grace.phanes '## PASS')" \
+  "$(note 410 2026-11-26T10:01:00Z olivia.phanes "Verdict: PASS at $REVIEWED_SHA")")
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception olivia 4 "olivia on leave; verdict already recorded"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
+   print -r -- "$OUT" | grep -Eq '^\[MERGE-RECORD\] EXCEPTION reviewer=olivia until=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z control=olivia on leave; verdict already recorded$'; then
+  pass "E7b exception recorded when the named reviewer is already satisfied (merge proceeds)"
+else
+  fail "E7b got rc=$RC out=$OUT"
+fi
+
+# E10: exactly ONE reviewer is waived. Two triggered rules fire (victor waive,
+# olivia still missing) — the exception must not cover the second reviewer.
+changes_fixture='{"changes":[{"old_path":"src/Api/RequestValidator.cs","new_path":"src/Api/RequestValidator.cs"},{"old_path":"src/Query/OrderProjection.cs","new_path":"src/Query/OrderProjection.cs"}]}'
+notes_fixture="$notes_clear"
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 12 "victor OOTO"
+if [[ $RC -ne 0 && "$OUT" == *'olivia'* && "$OUT" == *'validation-endpoint'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "E10 exception waives only the named reviewer; a second missing trigger still refuses (no PUT)"
+else
+  fail "E10 got rc=$RC out=$OUT"
+fi
+
+# E11: the exception never lowers the two-distinct-approval coverage floor.
+changes_fixture='{"changes":[{"old_path":"src/Query/OrderProjection.cs","new_path":"src/Query/OrderProjection.cs"}]}'
+notes_fixture="$notes_clear"
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 12 "victor OOTO"
+if [[ $RC -ne 0 && "$OUT" == *'merge gate requires >= 2 distinct non-author approvals'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "E11 exception never lowers the two-distinct-approval coverage floor (no PUT)"
+else
+  fail "E11 got rc=$RC out=$OUT"
+fi
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+
+# E8 (refusal 6): the exception is bound to the reviewed SHA. The transport
+# stub returns a MOVED head on the re-read that follows exception recording, so
+# the merge refuses with no PUT. E8b is the positive control under the SAME
+# stub (head unchanged → merge proceeds), proving the refusal is the head move.
+exc_moved_sha='abcdef0123456789abcdef0123456789abcdef01'
+exc_mr_gets=0
+exc_move_after_record=0
+api_get() {
+  if [[ "$1" == "/user" ]]; then
+    print -r -- "GET:/user" >> "$MERGE_IDENTITY_LOG"
+    _API_STATUS=200
+    _API_RESPONSE='{"username":"emma.phanes","id":7}'
+    return 0
+  fi
+  print -r -- "GET:$1" >> "$MERGE_CALL_LOG"
+  case "$1" in
+    */merge_requests/999)
+      exc_mr_gets=$((exc_mr_gets + 1))
+      local returned_sha="$server_sha"
+      if (( exc_move_after_record == 1 && exc_mr_gets >= 2 )); then
+        returned_sha="$exc_moved_sha"
+      fi
+      _API_STATUS=200
+      _API_RESPONSE="{\"sha\": \"$returned_sha\", \"head_pipeline\": {\"status\": \"$pipeline_status\", \"sha\": \"$pipeline_sha\", \"created_at\": \"2026-11-24T12:00:00Z\"}, \"author\": {\"username\": \"${mr_author_fixture:-daniel.phanes}\"}, \"diff_refs\": {\"head_sha\": \"$returned_sha\"}}"
+      return 0 ;;
+    */approvals)
+      _API_STATUS=200
+      _API_RESPONSE="$approvals_fixture"
+      return 0 ;;
+    */changes)
+      _API_STATUS="${changes_http:-200}"
+      _API_RESPONSE="$changes_fixture"
+      return 0 ;;
+    */notes*)
+      notes_page=$((notes_page + 1))
+      _API_STATUS="$notes_http"
+      _API_RESPONSE="$(<"$notes_fixture")"
+      return 0 ;;
+    *)
+      _API_STATUS=200
+      _API_RESPONSE='{}'
+      return 0 ;;
+  esac
+}
+
+changes_fixture='{"changes":[{"old_path":"src/Query/OrderProjection.cs","new_path":"src/Query/OrderProjection.cs"}]}'
+notes_fixture=$(fixture "$(note 411 2026-11-26T10:00:00Z grace.phanes '## PASS')")
+exc_mr_gets=0
+exc_move_after_record=1
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 12 "victor OOTO"
+exc_move_after_record=0
+if [[ $RC -ne 0 && "$OUT" == *'moved after the reviewer exception was recorded'* ]] &&
+   [[ "$(grep -c 'GET:/projects/oelite%2Ftest%2Fproject/merge_requests/999$' "$MERGE_CALL_LOG")" -ge 2 ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "E8 head move after the exception is recorded refuses the merge (no PUT)"
+else
+  fail "E8 got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+exc_mr_gets=0
+exc_move_after_record=0
+merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 12 "victor OOTO"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] && grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "E8b positive control: unchanged head under the same stub merges (re-read count > 1)"
+else
+  fail "E8b got rc=$RC out=$OUT"
+fi
+
+# ────────────────────────────────────────────────────────────────────
 # B38 (#197): mr-undraft clears the draft flag by rewriting the TITLE (this
 # GitLab drives draft from the "Draft: " prefix and rejects a bare `draft`
 # field with HTTP 400 — evidence 132294). The PUT body must carry an ACCEPTED

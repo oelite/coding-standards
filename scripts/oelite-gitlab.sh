@@ -5862,6 +5862,18 @@ def main():
     substitute = normalize_roster(
         os.environ.get("OELITE_SECURITY_REVIEWER_SUBSTITUTE", "")) or None
     security_reviewers(author_role, substitute)
+    # #190 AC4 (Emma #190 note 132808): the single named reviewer whose
+    # unavailability is waived. The merge authority and the MR author can never
+    # be waived (neither can consent), and the security-path rule below admits
+    # no exception at all. The two-distinct-approval floor is untouched: the
+    # exception satisfies a triggered-reviewer requirement only.
+    exception = normalize_roster(
+        os.environ.get("OELITE_REVIEWER_EXCEPTION", "")) or None
+    if exception is not None:
+        if exception == "emma":
+            refuse("reviewer_exception_refused", exception, "merge_authority")
+        if author_role is not None and exception == author_role:
+            refuse("reviewer_exception_refused", exception, "mr_author")
     changes = load(sys.argv[4])
     paths = changed_paths(changes)
     # #190 AC2: a triggered reviewer is satisfied by an exact-head approval OR
@@ -5877,11 +5889,21 @@ def main():
             clearing = set()
     satisfied = set(fresh_names) | set(clearing)
     for rule_name, rule_reviewers, matched_path in triggered_rules(paths, author_role, substitute):
+        # #190 AC4: NO security exception. Naming the security reviewer on a
+        # security-triggered path refuses outright — even if that reviewer has
+        # already consented — because the flag itself asserts a security waiver.
+        if rule_name == "security-path" and exception is not None and exception in rule_reviewers:
+            refuse("reviewer_exception_security", exception, matched_path)
         missing = [name for name in rule_reviewers if name not in satisfied]
         if not missing:
             continue
         if rule_name == "security-path":
             refuse("approvals_security_reviewer", matched_path, ",".join(rule_reviewers))
+        if exception is not None and exception in missing:
+            # AC4: waive the named reviewer's unavailability for this rule.
+            # Exactly one reviewer is ever named; every other missing reviewer
+            # still refuses on the next rule or below.
+            continue
         refuse("approvals_triggered_reviewer", missing[0], rule_name, matched_path)
     raw_patterns = os.environ.get("OELITE_SECURITY_PATH_PATTERNS", "").strip()
     if raw_patterns:
@@ -5995,6 +6017,20 @@ mr_merge_gate_refuse() {
       triggered_path="${triggered_path#* $triggered_rule }"
       echo "[ERROR] MR !$mr_iid diff touches '$triggered_path' (rule $triggered_rule): the triggered reviewer '$triggered_reviewer' is neither among the exact-head approvals nor the holder of a clearing exact-head verdict (#190 AC2). No merge sent." >&2
       echo "[HINT] Record an exact-head approval by $triggered_reviewer (oelite-gitlab.sh mr-approve <project-path> $mr_iid $triggered_reviewer) or a bare clearing verdict at $expected_sha." >&2 ;;
+    REFUSE\ reviewer_exception_refused\ *)
+      local exc_detail exc_name exc_reason
+      exc_detail="${verdict#REFUSE reviewer_exception_refused }"
+      exc_reason="${exc_detail##* }"
+      exc_name="${exc_detail% *}"
+      echo "[ERROR] MR !$mr_iid --reviewer-exception refuses: '$exc_name' ($exc_reason) can never be the waived reviewer. No merge sent." >&2
+      echo "[HINT] Name a triggered reviewer other than the merge authority (emma) and the MR author." >&2 ;;
+    REFUSE\ reviewer_exception_security\ *)
+      local exc_sec_detail exc_sec_reviewer exc_sec_path
+      exc_sec_detail="${verdict#REFUSE reviewer_exception_security }"
+      exc_sec_reviewer="${exc_sec_detail%% *}"
+      exc_sec_path="${exc_sec_detail#* }"
+      echo "[ERROR] MR !$mr_iid --reviewer-exception refuses: '$exc_sec_reviewer' is the security reviewer and the diff touches the security-relevant path '$exc_sec_path'. There is NO security exception (fail closed). No merge sent." >&2
+      echo "[HINT] Have the security reviewer approve the current head or record a bare clearing verdict at $expected_sha." >&2 ;;
     *)
       echo "[ERROR] MR !$mr_iid merge preflight could not be evaluated ($verdict); refusing (fail closed). No merge sent." >&2 ;;
   esac
@@ -6863,6 +6899,7 @@ cmd_mr_merge() {
   local agent=emma expected_sha=""
   local allow_failed_pipeline=0 pipeline_override_arg=""
   local substitute_reviewer="" substitute_reason=""
+  local reviewer_exception="" reviewer_exception_hours="" reviewer_exception_control=""
   reject_merge_deletion "$@" || return 1
 
   [[ -n "$project_path" ]] || { echo "[ERROR] Project path required" >&2; return 1; }
@@ -6930,6 +6967,48 @@ cmd_mr_merge() {
         substitute_reviewer="$sub_named"
         substitute_reason="$sub_reason"
         shift 3 ;;
+      --reviewer-exception)
+        # #190 AC4 (Emma #190 note 132808): the ONE sanctioned, time-bounded,
+        # recorded waiver of a triggered reviewer's unavailability. emma-only
+        # (mr_merge_validate_agent refuses any other caller before any request).
+        # It waives reviewer UNAVAILABILITY only: it can never convert a stale
+        # approval, a missing verdict or an ambiguous note into consent, never
+        # overrides a recorded withholding verdict, never waives the security
+        # reviewer on a security-triggered path, and never persists past the
+        # 24h window. Every accepted exception is echoed and durably appended
+        # to the MR as `[MERGE-RECORD] EXCEPTION reviewer=<name> until=<UTC>
+        # control=<text>` and is bound to the reviewed SHA.
+        [[ -z "$reviewer_exception" ]] || { echo "[ERROR] Supply --reviewer-exception only once" >&2; return 1; }
+        local exc_reviewer="${2:-}" exc_hours="${3:-}" exc_control="${4:-}"
+        if [[ -z "$exc_reviewer" || "$exc_reviewer" == -* ]]; then
+          echo "[ERROR] --reviewer-exception requires <reviewer> <hours> <compensating-control>" >&2
+          return 1
+        fi
+        if [[ ! "$exc_hours" =~ '^[1-9][0-9]*$' ]]; then
+          echo "[ERROR] --reviewer-exception <hours> must be a positive integer number of hours (absent, non-integer or non-positive windows are refused)." >&2
+          return 1
+        fi
+        if (( exc_hours > 24 )); then
+          echo "[ERROR] --reviewer-exception window ${exc_hours}h exceeds the 24h maximum; a reviewer exception is always time-bounded and never persists beyond 24h." >&2
+          return 1
+        fi
+        if [[ -z "$exc_control" || "$exc_control" == -* ]]; then
+          echo "[ERROR] --reviewer-exception requires non-empty compensating-control text (an empty or absent control is refused)." >&2
+          return 1
+        fi
+        if [[ "$exc_control" == *$'\n'* || "$exc_control" == *$'\r'* ]]; then
+          echo "[ERROR] --reviewer-exception compensating-control text must be a single line." >&2
+          return 1
+        fi
+        validate_agent "$exc_reviewer" || return 1
+        if [[ "$exc_reviewer" == emma ]]; then
+          echo "[ERROR] --reviewer-exception refuses: the merge authority (emma) cannot be the waived reviewer. No merge attempted." >&2
+          return 1
+        fi
+        reviewer_exception="$exc_reviewer"
+        reviewer_exception_hours="$exc_hours"
+        reviewer_exception_control="$exc_control"
+        shift 4 ;;
       *) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
     esac
   done
@@ -7063,10 +7142,16 @@ cmd_mr_merge() {
         echo "[HINT] Have an independent reviewer record a bare clearing verdict at this head, e.g. 'Verdict: PASS at exact head $expected_sha' (PASS/APPROVED/APPROVE/CLEARED/RELEASED). A withdrawn, expired-SHA or author-only note is not consent; --verdict-gate stays a compatibility no-op and cannot opt out of this check." >&2 ;;
       REFUSE\ verdict\ *)
         echo "[ERROR] MR !$mr_iid has an active $blocking_verdict verdict from $blocking_reviewer (note $blocking_id) at the reviewed SHA $expected_sha; the merge is not authorized. No merge sent." >&2
+        if [[ -n "$reviewer_exception" && "$blocking_reviewer" == "$reviewer_exception" ]]; then
+          echo "[ERROR] --reviewer-exception '$reviewer_exception' is refused: the named reviewer holds a recorded withholding verdict at $expected_sha. An exception waives reviewer unavailability only and cannot override a recorded withhold; only a later clearing verdict or the §1.9.4 AUTHORIZATION grammar can clear it. No merge sent."
+        fi
         echo "[HINT] Obtain an explicit authorization note that postdates note $blocking_id and names $blocking_reviewer, the verdict $blocking_verdict and the reviewed SHA $expected_sha, or have $blocking_reviewer record a clearing verdict at this head." >&2
         echo "[HINT] A prose update does NOT clear a machine-readable verdict (#190e, !242 note 129913 vs 130145): the remedy is a bare 'Verdict: PASS at $expected_sha' line as $blocking_reviewer's LATEST note." >&2 ;;
       REFUSE\ verdict_conditional_undischarged\ *)
         echo "[ERROR] MR !$mr_iid has an active CONDITIONAL verdict from $blocking_reviewer (note $blocking_id) whose condition(s) are not discharged at the reviewed SHA $expected_sha; a CONDITIONAL verdict may only be cleared by an authorization that names the verdict note, the reviewer, the verdict token, the reviewed SHA, each condition and its discharge evidence (fail closed). No merge sent." >&2
+        if [[ -n "$reviewer_exception" && "$blocking_reviewer" == "$reviewer_exception" ]]; then
+          echo "[ERROR] --reviewer-exception '$reviewer_exception' is refused: the named reviewer holds an undischarged CONDITIONAL verdict at $expected_sha. An exception waives reviewer unavailability only and cannot override a recorded withhold; discharge every condition through the §1.9.4 AUTHORIZATION grammar first. No merge sent."
+        fi
         echo "[HINT] Record: AUTHORIZATION: clears $blocking_reviewer CONDITIONAL note $blocking_id at $expected_sha; discharge <condition> => <evidence>[; discharge <condition> => <evidence> ...] — one clause per condition, authored by $blocking_reviewer or emma." >&2 ;;
       REFUSE\ verdict_scope_ambiguous\ *)
         echo "[ERROR] MR !$mr_iid note $blocking_id declares more than one reviewed SHA (or a non-full-length SHA) via the verdict scope clause; the verdict scope is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
@@ -7114,8 +7199,14 @@ cmd_mr_merge() {
   gate_clearing_file=$(mktemp) || return 1
   printf '%s\n' "$verdict_verdict" | awk '$1 == "CLEARING" { print $2 }' > "$gate_clearing_file"
   export OELITE_SECURITY_REVIEWER_SUBSTITUTE="${substitute_reviewer:-}"
+  # #190 AC4: the exception names at most ONE triggered reviewer whose
+  # unavailability is waived for this merge. It is passed to the approvals gate
+  # (which refuses any security-path exception and keeps the two-approval floor
+  # intact) and never to the verdict gate, so a recorded withhold always wins.
+  export OELITE_REVIEWER_EXCEPTION="${reviewer_exception:-}"
   verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file" "$gate_clearing_file")
   unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
+  unset OELITE_REVIEWER_EXCEPTION
   # #190c: the gate may emit audit records alongside the decision; the merge is
   # authorized ONLY by an exact PROCEED line (never by a prefix on other text).
   if ! printf '%s\n' "$verdict" | grep -qx 'PROCEED'; then
@@ -7139,6 +7230,32 @@ cmd_mr_merge() {
     esac
   done <<< "$verdict"
   rm -f "$gate_clearing_file" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
+  # #190 AC4: record the reviewer exception, then re-verify the reviewed head.
+  # The exception is bound to the SHA observed at recording time: a push after
+  # this point moves the head, so the merge is refused rather than carried
+  # forward on a waiver issued for a different head. The PUT's sha
+  # precondition remains the server-atomic guard.
+  local exception_record="" exception_until="" exception_bound_sha=""
+  if [[ -n "$reviewer_exception" ]]; then
+    exception_until=$(python3 -c 'import sys, datetime
+hours = int(sys.argv[1])
+print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$reviewer_exception_hours") || exception_until="unknown"
+    exception_bound_sha="$observed_sha"
+    exception_record="[MERGE-RECORD] EXCEPTION reviewer=$reviewer_exception until=$exception_until control=$reviewer_exception_control"
+    echo "$exception_record"
+    # Re-read the MR: if the head moved after the exception was recorded, the
+    # waiver belongs to the old head and the merge is refused (no PUT).
+    if ! api_get "$endpoint" "$pat" || [[ "$_API_STATUS" != 200 ]]; then
+      echo "[ERROR] MR !$mr_iid head could not be re-verified after recording the reviewer exception (HTTP ${_API_STATUS:-unknown}); the exception is bound to $exception_bound_sha. No merge sent." >&2
+      return 1
+    fi
+    local exception_observed_sha
+    exception_observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || exception_observed_sha=""
+    if [[ "$exception_observed_sha" != "$expected_sha" ]]; then
+      echo "[ERROR] MR !$mr_iid source HEAD moved after the reviewer exception was recorded: exception bound to $exception_bound_sha; observed SHA ${exception_observed_sha:-unavailable}. The waiver does not carry to the new head. No merge sent." >&2
+      return 1
+    fi
+  fi
   # Only the SHA on the PUT can guard against a push after the read above.
   # The validated hex SHA needs no JSON escaping.
   data=$(printf '{"sha": "%s", "should_remove_source_branch": false, "squash": false, "auto_merge": false}' "$expected_sha")
@@ -7206,6 +7323,36 @@ print(json.dumps({"body": body}))
       echo "  SELF_VERDICT:   recorded in merge note ${sv_note_id:-unknown} (#196 Condition B)"
     else
       echo "[WARN] MR !$mr_iid SELF_VERDICT merge note could not be recorded (HTTP ${_API_STATUS:-unknown}); the merge stands. Record the SELF_VERDICT line(s) above in the MR manually (#196 Condition B)." >&2
+    fi
+  fi
+  if [[ -n "$exception_record" ]]; then
+    # #190 AC4: append the SAME exception line to the MR record so the waiver is
+    # durable. It goes inside a fenced block: a fenced code block is never
+    # verdict evidence (§1.9.1/§1.9.5), so caller-supplied control text can
+    # never be classified as a reviewer verdict by the gate. A failed note write
+    # cannot unmerge and is reported with the manual-record duty.
+    local exc_notes_payload exc_note_id
+    exc_notes_payload=$(python3 -c '
+import json, sys
+sha, record, agent = sys.argv[1], sys.argv[2], sys.argv[3]
+body = (
+    "## Merge record — reviewer exception (#190 AC4; Emma note 132808)\n\n"
+    "Merged at head `" + sha + "` by " + agent + " under a time-bounded reviewer exception. "
+    "The exception waives reviewer unavailability only; the two-approval coverage floor, the "
+    "verdict gate and every other gate were satisfied at this head. The fail-closed refusal "
+    "rules (recorded withhold, security-path reviewer, head move after recording, >24h window) "
+    "were enforced before the merge PUT.\n\n"
+    "```\n" + record + "\n```\n\n"
+    "Recorded automatically by `oelite-gitlab.sh mr-merge`; the waiver line is the durable record."
+)
+print(json.dumps({"body": body}))
+' "$expected_sha" "$exception_record" "$agent" 2>/dev/null) || exc_notes_payload=""
+    if [[ -n "$exc_notes_payload" ]] && api_post "$endpoint/notes" "$pat" "$exc_notes_payload" &&
+       [[ "$_API_STATUS" == "200" || "$_API_STATUS" == "201" ]]; then
+      exc_note_id=$(printf '%s' "$_API_RESPONSE" | json_scalar id '')
+      echo "  EXCEPTION:      recorded in merge note ${exc_note_id:-unknown} (#190 AC4)"
+    else
+      echo "[WARN] MR !$mr_iid reviewer-exception merge note could not be recorded (HTTP ${_API_STATUS:-unknown}); the merge stands. Record the exception line above in the MR manually (#190 AC4)." >&2
     fi
   fi
   return 0
@@ -8750,7 +8897,7 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--i-understand-failed-pipeline] [--verdict-gate] [--keep-source-branch] [--preserve-worktree]
+  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--i-understand-failed-pipeline] [--verdict-gate] [--keep-source-branch] [--preserve-worktree] [--reviewer-exception <reviewer> <hours> <compensating-control>]
     Merge immediately as the specified agent (default emma). Emma-only (#138):
     any non-emma agent identity is rejected client-side before any request —
     GitLab cannot distinguish maintainer PATs at the merge endpoint (the
@@ -8837,6 +8984,24 @@ COMMANDS:
     read and merge PUT are not atomic with respect to a verdict recorded in
     the same-SHA window; exact-head SHA binding remains on the PUT and manual
     consent verification remains in force during rollout.
+    Reviewer exception (#190 AC4, Emma #190 note 132808):
+    --reviewer-exception <reviewer> <hours> <compensating-control> is the ONE
+    sanctioned, emma-only, time-bounded waiver of a single TRIGGERED reviewer's
+    unavailability. It waives unavailability only: it never converts a stale
+    approval, a missing verdict or an ambiguous note into consent, never
+    overrides a recorded withholding verdict (HOLD/BLOCKED/CHANGES REQUESTED or
+    an undischarged CONDITIONAL), never waives the security reviewer on a
+    security-triggered path, and never persists past 24h. Refused: a non-emma
+    caller (before any request); an empty/absent compensating control; a
+    window that is absent, non-integer, non-positive or >24h; a named reviewer
+    holding an active withholding verdict at the reviewed SHA; maya on a
+    security-triggered path; and a head that moves after the exception is
+    recorded (the waiver is bound to the reviewed SHA). The accepted waiver is
+    echoed and durably appended to the MR as
+    [MERGE-RECORD] EXCEPTION reviewer=<name> until=<UTC> control=<text>.
+    waive more than one reviewer per merge; the two-distinct-approval floor and
+    the verdict gate remain fully enforced.
+    Example: oelite-gitlab.sh mr-merge oelite/example 15 emma --expect-sha <reviewed-sha> --reviewer-exception victor 12 "victor OOTO; query-plan reviewed by grace offline"
     Example: oelite-gitlab.sh mr-merge oelite/example 15 emma --expect-sha <reviewed-sha> --verdict-gate
   mr-update <project-path> <mr-iid> <agent> <title> [description] [target-branch]
     Update MR title, description, or a verifiably non-protected, existing target.
