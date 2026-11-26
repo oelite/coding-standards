@@ -4,11 +4,23 @@
 Fixture convention: every closing reference below uses the fake issue number
 999999 and is marked as a fixture. These literals live in a test FILE; the CI
 gate scans commit MESSAGES, so a fixture here can never trip the gate on the
-change that introduces it (and a future reader can see the fake number at a
-glance).
+change that introduces it.
+
+Parity contract (Maya review 134385, F1–F3): the detector must be a strict
+SUPERSET of GitLab's `lib/gitlab/closing_issue_extractor.rb` default pattern
+family, which scans RAW text with no markdown awareness. One test per
+GitLab-honoured form; a fenced or inline-code description line must FAIL (F2),
+and `-`-adjacent keywords (`auto-fix`, `hot-fix`) must be caught (F3).
+
+Mutation hook: set CLOSING_SCANNER_PATH to point this suite at any other
+scanner build (e.g. the pre-fix implementation) — every test below then runs
+against that build, which is how the mutation evidence in issue #224 is
+produced: old scanner fails these tests, new scanner passes them.
 """
 
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,7 +29,8 @@ import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-SCANNER = SCRIPTS / "scan-mr-closing-keywords.py"
+SCANNER = Path(os.environ.get("CLOSING_SCANNER_PATH")
+               or (SCRIPTS / "scan-mr-closing-keywords.py"))
 
 
 def _load_scanner():
@@ -39,21 +52,71 @@ FR_FIX = "corrige #999999"
 CROSS_PROJECT = "Closes group/project#999999"
 
 
-class DetectionTests(unittest.TestCase):
-    def test_english_keywords_detected(self):
-        for text in (EN_CLOSE, EN_FIX, EN_RESOLVE):
-            with self.subTest(text=text):
-                findings = scanner.find_closing_keywords(f"work: {text}")
-                self.assertEqual(len(findings), 1)
-                self.assertIn("999999", findings[0][2])
+class GitLabFormParityTests(unittest.TestCase):
+    """F1: one test per GitLab-valid closing form (extractor semantics)."""
 
-    def test_localized_keywords_detected(self):
+    def _assert_one(self, text):
+        findings = scanner.find_closing_keywords(text)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("999999", findings[0][2])
+
+    def test_base_forms(self):
+        for text in (EN_CLOSE, EN_FIX, EN_RESOLVE, "Closed #999999",
+                     "fix #999999", "resolve #999999"):
+            with self.subTest(text=text):
+                self._assert_one(text)
+
+    def test_optional_colon_form(self):
+        self._assert_one("Closes: #999999")
+
+    def test_ing_forms(self):
+        for text in ("Closing #999999", "Fixing #999999",
+                     "Resolving #999999", "Implementing #999999"):
+            with self.subTest(text=text):
+                self._assert_one(text)
+
+    def test_implement_forms(self):
+        for text in ("Implements #999999", "Implemented #999999",
+                     "implement #999999"):
+            with self.subTest(text=text):
+                self._assert_one(text)
+
+    def test_issues_interlude(self):
+        for text in ("Closes issues #999999", "closes issue #999999"):
+            with self.subTest(text=text):
+                self._assert_one(text)
+
+    def test_full_issue_url(self):
+        self._assert_one(
+            "Closes https://code.phanes.ltd/oelite/x/y/issues/999999")
+
+    def test_work_item_url(self):
+        self._assert_one(
+            "Closes https://code.phanes.ltd/oelite/x/y/work_items/999999")
+
+    def test_dash_adjacent_keywords(self):
+        # F3: GitLab's `\b` matches a keyword directly after '-'.
+        for text in ("auto-fix #999999", "hot-fix #999999"):
+            with self.subTest(text=text):
+                self._assert_one(text)
+
+    def test_cross_project_reference(self):
+        self._assert_one(CROSS_PROJECT)
+
+    def test_jira_style_key(self):
+        self._assert_one("Closes FIXIT-999999")
+
+    def test_localized_keywords(self):
         for text in (DE_CLOSE, FR_FIX):
             with self.subTest(text=text):
-                self.assertEqual(len(scanner.find_closing_keywords(text)), 1)
+                self._assert_one(text)
 
-    def test_cross_project_reference_detected(self):
-        self.assertEqual(len(scanner.find_closing_keywords(CROSS_PROJECT)), 1)
+    def test_case_insensitive(self):
+        self._assert_one("CLOSES #999999")
+
+
+class NonClosingReferenceTests(unittest.TestCase):
+    """Mentions GitLab does NOT auto-close on must not fail the gate."""
 
     def test_plain_references_are_not_closing(self):
         for text in (
@@ -61,26 +124,25 @@ class DetectionTests(unittest.TestCase):
             "refs #999999",
             "part of #999999",
             "addresses #999999",
-            "autofixes #999999",
-            "closing #999999",
-            "fixes#999999",
-            "Closes issue #999999",
+            "autofixes #999999",   # 'fixes' inside a word: no boundary
+            "prefixes #999999",
+            "fixes#999999",        # no space: extractor requires ' +'
+            "Closes issue without a ref",
             "Closes #X",
         ):
             with self.subTest(text=text):
                 self.assertEqual(scanner.find_closing_keywords(text), [])
 
-    def test_multiple_matches_reported_once_per_line(self):
-        findings = scanner.find_closing_keywords(f"{EN_CLOSE}, {EN_FIX}")
-        self.assertEqual(len(findings), 1)
-
-    def test_line_numbers_are_one_based(self):
-        findings = scanner.find_closing_keywords(f"line one\nclean\n{EN_CLOSE}")
-        self.assertEqual(findings[0][0], 3)
+    def test_non_issue_url_is_not_closing(self):
+        # A URL without an issues path cannot resolve to an issue.
+        self.assertEqual(scanner.find_closing_keywords(
+            "Closes https://code.phanes.ltd/oelite/x/y/-/merge_requests/1"), [])
 
 
-class DescriptionCodeExemptionTests(unittest.TestCase):
-    def test_fenced_block_is_documentation(self):
+class RawDescriptionParityTests(unittest.TestCase):
+    """F2: GitLab scans the RAW description — fences do NOT suppress."""
+
+    def test_fenced_block_still_detected(self):
         description = textwrap.dedent(
             f"""\
             ## Notes
@@ -89,37 +151,28 @@ class DescriptionCodeExemptionTests(unittest.TestCase):
             ```
             """
         )
-        self.assertEqual(scanner.find_closing_keywords(
-            scanner.strip_markdown_code(description)), [])
+        findings = scanner.find_closing_keywords(description)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertEqual(findings[0][0], 3)
 
-    def test_inline_code_span_is_documentation(self):
+    def test_inline_code_span_still_detected(self):
         description = f"Never write `{EN_CLOSE}` in a description."
-        self.assertEqual(scanner.find_closing_keywords(
-            scanner.strip_markdown_code(description)), [])
+        findings = scanner.find_closing_keywords(description)
+        self.assertEqual(len(findings), 1, findings)
 
     def test_real_description_line_still_detected(self):
-        description = textwrap.dedent(
-            f"""\
-            ## Summary
-            This work {EN_FIX}.
-            """
-        )
-        findings = scanner.find_closing_keywords(scanner.strip_markdown_code(description))
-        self.assertEqual(len(findings), 1)
+        description = f"## Summary\nThis work {EN_FIX}.\n"
+        findings = scanner.find_closing_keywords(description)
+        self.assertEqual(len(findings), 1, findings)
         self.assertEqual(findings[0][0], 2)
 
-    def test_code_stripping_preserves_line_numbers(self):
-        description = textwrap.dedent(
-            f"""\
-            intro
-            ```
-            {EN_CLOSE}
-            ```
-            {EN_FIX}
-            """
-        )
-        findings = scanner.find_closing_keywords(scanner.strip_markdown_code(description))
-        self.assertEqual(findings[0][0], 5)
+    def test_line_numbers_are_one_based(self):
+        findings = scanner.find_closing_keywords(f"line one\nclean\n{EN_CLOSE}")
+        self.assertEqual(findings[0][0], 3)
+
+    def test_multiple_matches_reported_once_per_line(self):
+        findings = scanner.find_closing_keywords(f"{EN_CLOSE}, {EN_FIX}")
+        self.assertEqual(len(findings), 1)
 
 
 class CliTests(unittest.TestCase):
@@ -142,6 +195,19 @@ class CliTests(unittest.TestCase):
         self.assertIn("line 2", result.stderr)
         self.assertIn("[FAIL]", result.stderr)
 
+    def test_fenced_description_fails_the_gate(self):
+        # F2 parity: a fenced closing reference in an MR description DOES
+        # auto-close on GitLab, so the scanner must FAIL here, not pass.
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as handle:
+            handle.write(f"## Notes\n```\n{EN_CLOSE}\n```\n")
+            path = handle.name
+        try:
+            result = self._run("--description-file", path)
+        finally:
+            Path(path).unlink()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("line 3", result.stderr)
+
     def test_description_file_negative_exits_zero(self):
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as handle:
             handle.write("## Summary\nRefs #999999 only.\n")
@@ -153,50 +219,75 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("[PASS]", result.stdout)
 
+    def _fixture_repo(self):
+        repo = tempfile.mkdtemp()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "fixture@phanes.ltd")
+        _git(repo, "config", "user.name", "Fixture")
+        return repo
+
     def test_git_range_positive_names_the_commit(self):
-        with tempfile.TemporaryDirectory() as repo:
-            _git(repo, "init", "-q", "-b", "main")
-            _git(repo, "config", "user.email", "fixture@phanes.ltd")
-            _git(repo, "config", "user.name", "Fixture")
-            first = _commit(repo, "clean: start")
-            bad = _commit(repo, f"work: {EN_CLOSE}")
-            result = self._run("--git-range", f"{first}..{bad}", "--repo", repo)
+        repo = self._fixture_repo()
+        first = _commit(repo, "clean: start")
+        bad = _commit(repo, f"work: {EN_CLOSE}")
+        result = self._run("--git-range", f"{first}..{bad}", "--repo", repo)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(f"[CLOSING-KEYWORD] commit {bad[:10]}", result.stderr)
 
     def test_git_range_negative_exits_zero(self):
-        with tempfile.TemporaryDirectory() as repo:
-            _git(repo, "init", "-q", "-b", "main")
-            _git(repo, "config", "user.email", "fixture@phanes.ltd")
-            _git(repo, "config", "user.name", "Fixture")
-            first = _commit(repo, "clean: start")
-            _commit(repo, "see #999999, refs #999999")
-            result = self._run("--git-range", f"{first}..HEAD", "--repo", repo)
+        repo = self._fixture_repo()
+        first = _commit(repo, "clean: start")
+        _commit(repo, "see #999999, refs #999999")
+        result = self._run("--git-range", f"{first}..HEAD", "--repo", repo)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("[PASS]", result.stdout)
 
-    def test_git_range_excludes_merge_commits(self):
-        with tempfile.TemporaryDirectory() as repo:
-            _git(repo, "init", "-q", "-b", "main")
-            _git(repo, "config", "user.email", "fixture@phanes.ltd")
-            _git(repo, "config", "user.name", "Fixture")
-            base = _commit(repo, "clean: base")
-            _git(repo, "checkout", "-q", "-b", "side")
-            _commit(repo, "side: clean work")
-            _git(repo, "checkout", "-q", "main")
-            # The merge commit itself carries the keyword; --no-merges means the
-            # MR's own commits are scanned, not the generated merge message.
-            _git(repo, "merge", "-q", "--no-ff", "-m", f"Merge side: {EN_CLOSE}", "side")
-            result = self._run("--git-range", f"{base}..main", "--repo", repo)
+    def test_merge_commit_excluded_by_default(self):
+        # MR pipelines: DIFF_BASE..HEAD with --no-merges — the MR's own commits
+        # are scanned, not the generated merge message.
+        repo = self._fixture_repo()
+        base = _commit(repo, "clean: base")
+        _git(repo, "checkout", "-q", "-b", "side")
+        _commit(repo, "side: clean work")
+        _git(repo, "checkout", "-q", "main")
+        _git(repo, "merge", "-q", "--no-ff", "-m", f"Merge side: {EN_CLOSE}", "side")
+        result = self._run("--git-range", f"{base}..main", "--repo", repo)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("[PASS]", result.stdout)
+
+    def test_branch_pipeline_shape_includes_merges(self):
+        # F4: on a branch (develop) pipeline the push range must include the
+        # merge commit itself, or a closing reference embedded there is missed.
+        repo = self._fixture_repo()
+        base = _commit(repo, "clean: base")
+        _git(repo, "checkout", "-q", "-b", "side")
+        _commit(repo, "side: clean work")
+        _git(repo, "checkout", "-q", "main")
+        _git(repo, "merge", "-q", "--no-ff", "-m", f"Merge side: {EN_CLOSE}", "side")
+        head = _git(repo, "rev-parse", "HEAD").strip()
+        without = self._run("--git-range", f"{base}..{head}", "--repo", repo)
+        with_merges = self._run("--git-range", f"{base}..{head}",
+                                "--include-merges", "--repo", repo)
+        self.assertEqual(without.returncode, 0, without.stderr)
+        self.assertEqual(with_merges.returncode, 1, with_merges.stderr)
+        self.assertIn(f"[CLOSING-KEYWORD] commit {head[:10]}", with_merges.stderr)
+
+    def test_single_commit_shape_for_first_push(self):
+        # F4 guard: an absent/all-zero before-SHA scans exactly one commit via
+        # the <sha>^! range shape.
+        repo = self._fixture_repo()
+        _commit(repo, "clean: start")
+        head = _commit(repo, f"work: {EN_CLOSE}")
+        result = self._run("--git-range", f"{head}^!", "--repo", repo)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"commit {head[:10]}", result.stderr)
 
     def test_mr_mode_uses_the_wrapper_and_detects_description_only(self):
         with tempfile.TemporaryDirectory() as workdir:
             stub = Path(workdir) / "stub-wrapper"
             stub.write_text(_stub_wrapper(
-                commits='[{"id":"%s","short_id":"abc1234567","title":"clean work","message":"clean work"}]'
-                % ("a" * 40),
+                commits=json.dumps([{"id": "a" * 40, "short_id": "abc1234567",
+                                     "title": "clean work", "message": "clean work"}]),
                 description=f"## Summary\n{EN_FIX}\n",
             ))
             stub.chmod(0o755)
@@ -210,8 +301,8 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             stub = Path(workdir) / "stub-wrapper"
             stub.write_text(_stub_wrapper(
-                commits='[{"id":"%s","short_id":"abc1234567","title":"clean","message":"clean"}]'
-                % ("b" * 40),
+                commits=json.dumps([{"id": "b" * 40, "short_id": "abc1234567",
+                                     "title": "clean", "message": "clean"}]),
                 description="Refs #999999 only.",
             ))
             stub.chmod(0o755)
@@ -236,19 +327,17 @@ class CliTests(unittest.TestCase):
 
 
 def _git(repo, *args):
-    subprocess.run(["git", "-C", repo, *args], check=True,
-                   capture_output=True, text=True)
+    return subprocess.run(["git", "-C", repo, *args], check=True,
+                          capture_output=True, text=True).stdout
 
 
 def _commit(repo, message):
     _git(repo, "commit", "-q", "--allow-empty", "-m", message)
-    return subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
-                          check=True, capture_output=True, text=True).stdout.strip()
+    return _git(repo, "rev-parse", "HEAD").strip()
 
 
 def _stub_wrapper(commits, description):
     """A stand-in for oelite-gitlab.sh: canned reads only, no network."""
-    import json
     commits_json = json.dumps(json.loads(commits), indent=2)
     mr_json = json.dumps({"iid": 1, "description": description}, indent=2)
     return f"""#!/usr/bin/env python3

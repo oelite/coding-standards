@@ -100,6 +100,51 @@ else
   fail "expected rc=1; rc=$RC: $OUT"
 fi
 
+# ────────────────────────────────────────────────────────────────────
+print "\nTEST 6: GitLab parity forms (colon, -ing, boundary) are detected"
+commit "work: Closes: #999999"
+commit "work: Fixing #999999"
+commit "work: auto-fix #999999"
+F1="$(git -C "$REPO" rev-parse HEAD)"
+OUT="$(python3 "$SCANNER" --git-range "$LOC..$F1" --repo "$REPO" 2>&1)" && RC=0 || RC=$?
+N=$(print -r -- "$OUT" | grep -c '^\[CLOSING-KEYWORD\]' || true)
+if [[ $RC -eq 1 && "$N" -eq 3 ]]; then
+  pass "colon / -ing / dash-boundary forms each detected"
+else
+  fail "expected rc=1 with 3 findings; rc=$RC, findings=$N: $OUT"
+fi
+
+# ────────────────────────────────────────────────────────────────────
+print "\nTEST 7 (F2): fenced closing reference in a description FAILS"
+DESC_FENCE="$TMPROOT/description-fenced.md"
+{ print "## Notes"; print '```'; print "Closes #999999"; print '```'; } > "$DESC_FENCE"
+OUT="$(python3 "$SCANNER" --description-file "$DESC_FENCE" 2>&1)" && RC=0 || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"line 3"* ]]; then
+  pass "fenced reference reported — raw-scan parity with GitLab"
+else
+  fail "fenced reference must FAIL (rc=1, line 3); rc=$RC: $OUT"
+fi
+
+# ────────────────────────────────────────────────────────────────────
+print "\nTEST 8 (F4): branch-pipeline shape scans the merge commit itself"
+git -C "$REPO" checkout -q -b sidesh
+commit "side: clean work"
+git -C "$REPO" checkout -q main
+git -C "$REPO" merge -q --no-ff -m "Merge sidesh: Closes #999999" sidesh
+HEAD_SHA="$(git -C "$REPO" rev-parse HEAD)"
+OUT="$(python3 "$SCANNER" --git-range "$F1..$HEAD_SHA" --repo "$REPO" 2>&1)" && RC=0 || RC=$?
+if [[ $RC -eq 0 ]]; then
+  pass "default (MR-pipeline) shape excludes the merge commit"
+else
+  fail "MR shape must not scan the generated merge message; rc=$RC: $OUT"
+fi
+OUT="$(python3 "$SCANNER" --git-range "$F1..$HEAD_SHA" --include-merges --repo "$REPO" 2>&1)" && RC=0 || RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"[CLOSING-KEYWORD] commit ${HEAD_SHA:0:10}"* ]]; then
+  pass "--include-merges (branch-pipeline shape) catches the merge commit"
+else
+  fail "branch shape must FAIL naming the merge commit; rc=$RC: $OUT"
+fi
+
 print ""
 print "════════════════════════════════════"
 print "Results: $PASS passed, $FAIL failed"
