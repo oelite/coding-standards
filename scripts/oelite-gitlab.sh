@@ -6841,8 +6841,6 @@ def main():
         refuse("verdict_absent", expected_sha)
 
     print("PROCEED")
-
-    print("PROCEED")
     for clearing_reviewer, clearing_note, clearing_token in clearing_records:
         print("CLEARING", clearing_reviewer,
               str(clearing_note) if clearing_note is not None else "unknown",
