@@ -6129,8 +6129,15 @@ reject_merge_deletion() {
 #     masked (a backticked token is documentation, not a decision); quoted or
 #     indented verdict statements never clear.
 #   * Unavailable notes evidence (HTTP failure, malformed payload, or an
-#     unfetchable page) fails closed. An MR with no verdict statements has no
-#     contradicting verdict and proceeds.
+#     unfetchable page) fails closed.
+#   * Verdict ABSENCE fails closed (#209). Consent is positive evidence: when
+#     the reviewed head has no recognised clearing verdict (and no authorized
+#     CONDITIONAL discharge) from the roster at that exact SHA, the gate refuses
+#     `verdict_absent <head>` — even though approvals_required may be 0 and the
+#     pipeline green. An empty verdict set, an author-only history (the #188
+#     exemption creates no record), and a withdrawn verdict all leave the
+#     absence in place. This is an ADDITIONAL refusal; no pre-existing refusal
+#     or approvals_required semantic is weakened by it.
 #   * Known non-atomicity (documented, Marcus 124959): notes are read before
 #     the PUT and a verdict recorded in that window is invisible to this
 #     read; --expect-sha still binds the PUT to the reviewed head. Manual
@@ -6504,6 +6511,11 @@ def withdrawn(body):
     whole line. A prose mention never withdraws.
     """
     for raw in body.splitlines():
+        # #209: a blockquoted withdrawal marker (`> Superseded: ...`) is quoted
+        # evidence, not an affirmative line-anchored marker. Quoted markers
+        # never withdraw (fail-closed; self-heals via a fresh verdict note).
+        if re.match(r"^[ \t]{0,3}>", raw):
+            continue
         text = decorate(raw)
         if SUPERSEDED_TOKEN.match(text):
             return True
@@ -6722,18 +6734,28 @@ def main():
         emit_self_verdicts()
         return
 
+    # #209: consent is positive evidence. While applying the pre-existing
+    # refusals unchanged, track which roster reviewers demonstrably consent at
+    # the exact reviewed head: a recognised clearing token (also reported as a
+    # CLEARING record for the #190 coverage gate) or an authorized CONDITIONAL
+    # discharge (§1.9.4). A withdrawal removes a verdict record — a retired
+    # PASS is no more consent than a retired HOLD. If that set is empty, the
+    # absence check after Condition A refuses `verdict_absent`.
     clearing_records = []
+    consent = set()
     for reviewer, (created, note_id, token, conditions, reason, text) in sorted(latest.items()):
         if reason:
             refuse(reason, note_id or "unknown")
+        if withdrawn(text) and not durable(text):
+            continue
         if token in CLEARING:
             # #190 AC2: a clearing exact-head verdict satisfies a triggered
             # reviewer even without a GitLab approval. Report it as a CLEARING
             # record; the merge path passes the reviewer set to the
             # approvals/trigger gate.
             clearing_records.append((reviewer, note_id, token))
+            consent.add(reviewer)
             continue
-        if withdrawn(text) and not durable(text):
             continue
         untrusted = None
         cleared = False
@@ -6748,6 +6770,7 @@ def main():
                 break
             untrusted = (auth_id or "unknown", author or "unknown")
         if cleared:
+            consent.add(reviewer)
             continue
         if untrusted is not None:
             refuse("verdict_authorization_untrusted", *untrusted)
@@ -6807,6 +6830,17 @@ def main():
                str(self_note) if self_note is not None else "unknown",
                self_reviewer or "unknown",
                " ".join(self_tokens) if self_tokens else "ambiguous")
+
+    # #209: verdict ABSENCE is fail-closed. Consent is positive evidence: with
+    # no recognised clearing verdict and no authorized CONDITIONAL discharge at
+    # this exact head, the MR is mergeable and CI may be green but no roster
+    # reviewer has consented at the reviewed SHA (author self-verdicts are
+    # excluded from `latest` by #196 and never count). Refuse with a distinct
+    # reason so the refusal is diagnosable and never reported as an ambiguity.
+    if not consent:
+        refuse("verdict_absent", expected_sha)
+
+    print("PROCEED")
 
     print("PROCEED")
     for clearing_reviewer, clearing_note, clearing_token in clearing_records:
@@ -7027,6 +7061,9 @@ cmd_mr_merge() {
     blocking_reviewer=$(printf '%s' "$verdict_verdict" | awk '{print $4}')
     blocking_verdict=$(printf '%s' "$verdict_verdict" | awk '{for (i = 5; i <= NF; i++) printf "%s%s", $i, (i < NF ? " " : "")}')
     case "$verdict_verdict" in
+      REFUSE\ verdict_absent\ *)
+        echo "[ERROR] MR !$mr_iid has NO recognised clearing verdict at the reviewed SHA $expected_sha: no independent reviewer (grace/maya/olivia/marcus/emma/felix) has recorded a clearing verdict for this exact head. Approvals may be required=0 and the pipeline may be green, but consent is absent — not ambiguous (verdict_absent, fail closed, #209). No merge sent." >&2
+        echo "[HINT] Have an independent reviewer record a bare clearing verdict at this head, e.g. 'Verdict: PASS at exact head $expected_sha' (PASS/APPROVED/APPROVE/CLEARED/RELEASED). A withdrawn, expired-SHA or author-only note is not consent; --verdict-gate stays a compatibility no-op and cannot opt out of this check." >&2 ;;
       REFUSE\ verdict\ *)
         echo "[ERROR] MR !$mr_iid has an active $blocking_verdict verdict from $blocking_reviewer (note $blocking_id) at the reviewed SHA $expected_sha; the merge is not authorized. No merge sent." >&2
         echo "[HINT] Obtain an explicit authorization note that postdates note $blocking_id and names $blocking_reviewer, the verdict $blocking_verdict and the reviewed SHA $expected_sha, or have $blocking_reviewer record a clearing verdict at this head." >&2
@@ -8791,7 +8828,12 @@ COMMANDS:
     "[durable]" makes it non-withdrawable by a superseded marker. Missing,
     malformed, ambiguous, unknown-reviewer, or truncated (beyond the
     1000-note / 10-page cap) note histories fail closed, naming the
-    blocking note ID. `--verdict-gate` is accepted as a compatibility no-op;
+    blocking note ID. Verdict ABSENCE also fails closed (#209): when the
+    exact reviewed head carries no recognised clearing verdict from the
+    roster (empty notes, author-only status history, only withdrawn or
+    other-SHA verdicts), the merge refuses as verdict_absent naming the
+    head — approvals_required=0 and a green pipeline never substitute for
+    reviewer consent. `--verdict-gate` is accepted as a compatibility no-op;
     omitting it never skips evaluation. The mandatory check adds one notes GET
     per merge plus refusals on unknown evidence until reviewers follow the
     anchored contract above (normative amendment tracked in #174). The notes
