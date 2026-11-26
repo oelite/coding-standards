@@ -309,6 +309,31 @@ These limitations do not weaken the fail-closed direction: unknown evidence refu
 - **Fail-closed.** Transport errors and non-2xx responses abort with no retry, no fallback and no markdown; a response without a `markdown` field, or whose markdown is not exactly one `![alt](url)` / `[text](url)` construct whose target is `http(s)://` or site-relative, is refused. Each file prints `[OK] Uploaded <file> → <markdown>`; the block after `---MARKDOWN---` is the paste-ready list.
 - **Offline suite.** `scripts/tests/test-mr-upload.sh` (T1–T14: happy path, PAT hygiene, multi-file, non-2xx/transport, size cap, path hazards, endpoint/traversal guards, markdown sanitization, shape acceptance, empty markdown, unknown agent, dispatcher, help) runs with no network and no real PAT, and is wired into the `scripts-regression` CI job.
 
+### 1.9.10 Reviewer exception — `mr-merge --reviewer-exception` (#190 AC4)
+
+- **What it is (and is not).** `mr-merge <project-path> <mr-iid> [agent] --expect-sha <sha> --reviewer-exception <reviewer> <hours> <compensating-control>` is the **single** sanctioned way to record that a **triggered reviewer is unavailable**. It is a **consent-waiver record**, not a gate bypass: it waives the *availability* of one named triggered reviewer (§1.9.8 trigger map) and nothing else. It **never** converts a stale approval, an absent verdict or an ambiguous note into consent, **never** overrides a recorded withholding verdict, **never** lowers the two-distinct-approval coverage floor, and **never** touches the mandatory verdict gate (§1.9, #173/#209), which stays unconditional on the governed merge path. Approvals and a green pipeline remain insufficient on their own; the exception only stops an *availability* requirement from blocking an otherwise consent-complete merge.
+- **Authority and bound.** The flag is **`emma`-only**: any other merge identity is rejected client-side before any API request (`'<agent>' cannot merge`), exactly as the #138 merge-authority rule. The window is an integer number of hours, **1..24 inclusive** — the waiver is always time-bounded and never persists beyond 24h. At most **one** reviewer is named per merge, and that reviewer may not be the **merge authority (`emma`)** or the **MR author** (neither can consent, so neither can be waived). The compensating control is a non-empty **single-line** description of the control that stands in for the review (for example an offline review by another reviewer, or a tracked follow-up issue).
+- **Durable record.** Every accepted exception is echoed to stdout and appended to the MR as a note:
+  ```
+  [MERGE-RECORD] EXCEPTION reviewer=<name> until=<UTC> control=<text>
+  ```
+  The note is written inside a fenced code block, so caller-supplied control text is documentation and never verdict evidence (§1.9.1/§1.9.5). The note write is best-effort: it cannot unmerge, and a failure is reported with the exact line plus the manual-record duty.
+- **Fail-closed refusals (all before the merge PUT; six required cases plus the authority guards).**
+
+  | # | Condition | Refusal |
+  |---|-----------|---------|
+  | 1 | Caller is not `emma` | `'<agent>' cannot merge` — zero API requests |
+  | 2 | Compensating control absent or empty | `requires non-empty compensating-control text` |
+  | 3 | Window absent, non-integer, non-positive, or **> 24h** | `must be a positive integer number of hours` / `exceeds the 24h maximum` |
+  | 4 | Named reviewer holds an active **withholding** verdict at the reviewed head — `HOLD` / `BLOCKED` / `CHANGES REQUESTED`, or an **undischarged `CONDITIONAL`** | the verdict-gate refusal plus an exception-specific message: `cannot override a recorded withhold`; only a later clearing verdict or the §1.9.4 `AUTHORIZATION` grammar clears it |
+  | 5 | Named reviewer is the **security reviewer** and the diff touches a **`security-path`** rule | `reviewer_exception_security` — `There is NO security exception` |
+  | 6 | The source **head moves after the exception is recorded** | `moved after the reviewer exception was recorded` — the waiver is bound to the reviewed SHA and does not carry to a new head |
+  | — | Named reviewer resolves to `emma` or the MR author | `reviewer_exception_refused` (`merge_authority` / `mr_author`) |
+  | — | The flag is supplied more than once | `Supply --reviewer-exception only once` |
+
+  Case 6 is implemented by capturing the head SHA at recording time and **re-reading the MR** immediately after; a changed head refuses with no PUT. The PUT's `sha` precondition remains the server-atomic guard against a push in the final window. Case 5 refuses **even when the security reviewer has already consented** — naming the security reviewer under the flag asserts a security waiver, and there is none. A second missing triggered reviewer still refuses (`approvals_triggered_reviewer`): the exception waives exactly the one reviewer it names.
+- **Cross-references.** CLI row `mr-merge` in `AGENTS.md`; implementation in `scripts/oelite-gitlab.sh` (`cmd_mr_merge`, `mr_merge_gate`, `mr_merge_verdict_gate`); offline matrix in `scripts/tests/test-verdict-gate.sh` (Part B4c — the six refusals, the recorded line shape, the one-reviewer-only and coverage-floor controls, and the head-move positive control).
+
 ---
 
 ## 2. Team Identity Registry
