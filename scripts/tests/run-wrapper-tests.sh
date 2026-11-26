@@ -2165,6 +2165,113 @@ else
 fi
 rm -f "$T50"
 
+print "\nTEST 55 (#224): mr-commits merges pages and fails closed on truncated/malformed evidence"
+
+# Stub API transport: serve canned commit pages keyed by the page query param.
+mk_commits_page() {
+  python3 -c 'import json,sys
+n=int(sys.argv[1]); s=int(sys.argv[2])
+print(json.dumps([{"id":"%040x"%(i+1),"short_id":"%010x"%(i+1),"title":"fixture commit %d"%(i+1),"message":"fixture commit %d"%(i+1)} for i in range(s,s+n)]))' "$1" "$2"
+}
+MR_PAGE_JSON=""
+MR_PAGES_SEEN=""
+MC_PAGE1="$(mk_commits_page 2 0)"
+MC_PAGE2="$(mk_commits_page 1 2)"
+# Command substitution runs the wrapper in a subshell, so page traces go to a
+# file rather than shell variables (which would not escape the subshell).
+MR_TRACE="$TMPROOT/mr-commits-trace.txt"
+: > "$MR_TRACE"
+api_get() {
+  local page
+  print -r -- "$1" >> "$MR_TRACE"
+  page=$(print -r -- "$1" | sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p')
+  _API_STATUS=200
+  case "$page" in
+    1) _API_RESPONSE="$MC_PAGE1" ;;
+    2) _API_RESPONSE="$MC_PAGE2" ;;
+    *) _API_RESPONSE='[]' ;;
+  esac
+}
+get_pat() { print -r -- 'offline-fixture'; }
+
+RC=0
+MC_OUT="$(cmd_mr_commits oelite/x/y 7 --raw 2>&1)" || RC=$?
+MC_PAGES_SEEN="$(sed -n 's/.*[?&]page=\([0-9]*\).*/\1/p' "$MR_TRACE" | tr '\n' ' ')"
+MC_LAST_URL="$(tail -1 "$MR_TRACE")"
+MC_TOTAL=$(print -r -- "$MC_OUT" | python3 -c 'import json,sys
+try: print(len(json.load(sys.stdin)))
+except Exception: print(-1)' 2>/dev/null)
+if [[ $RC -eq 0 && "$MC_TOTAL" == 3 && "$MC_PAGES_SEEN" == "1 2 3 " ]]; then
+  pass 'multi-page commit read merges 3 commits from 2 pages'
+else
+  fail "multi-page merge wrong (rc=$RC, total=$MC_TOTAL, pages='$MC_PAGES_SEEN'): $MC_OUT"
+fi
+if [[ "$MC_LAST_URL" == *"per_page=100"* ]]; then
+  pass 'commit request uses the bounded page size'
+else
+  fail "commit request did not ask for the bounded page size: $MC_LAST_URL"
+fi
+
+RC=0
+MC_TABLE="$(cmd_mr_commits oelite/x/y 7 2>&1)" || RC=$?
+if [[ $RC -eq 0 && "$MC_TABLE" == *"total: 3"* && "$MC_TABLE" == *"fixture commit 1"* ]]; then
+  pass 'human table reports the merged commit count'
+else
+  fail "human table wrong (rc=$RC): $MC_TABLE"
+fi
+
+RC=0
+cmd_mr_commits oelite/x/y 7 --bogus >/dev/null 2>&1 || RC=$?
+if [[ $RC -ne 0 ]]; then
+  pass 'unknown option rejected'
+else
+  fail 'unknown option was accepted'
+fi
+
+# Overflow: 10 full pages (100 commits each) is truncated evidence and must
+# fail closed rather than return a partial list the scanner would call clean.
+MC_FULL="$(mk_commits_page 100 0)"
+api_get() { _API_STATUS=200; _API_RESPONSE="$MC_FULL"; }
+RC=0
+MC_OUT="$(cmd_mr_commits oelite/x/y 7 --raw 2>&1)" || RC=$?
+if [[ $RC -ne 0 && "$MC_OUT" == *'exceeded the 10-page bound'* ]]; then
+  pass 'page-bound overflow fails closed with a diagnostic'
+else
+  fail "overflow did not fail closed (rc=$RC): $MC_OUT"
+fi
+
+# Malformed page: an unparseable response must never be treated as an empty
+# page (that would silently drop commits from the scan).
+api_get() { _API_STATUS=200; _API_RESPONSE='not-json'; }
+RC=0
+MC_OUT="$(cmd_mr_commits oelite/x/y 7 --raw 2>&1)" || RC=$?
+if [[ $RC -ne 0 && "$MC_OUT" == *'Unparseable commit page'* ]]; then
+  pass 'malformed page fails closed'
+else
+  fail "malformed page not rejected (rc=$RC): $MC_OUT"
+fi
+
+api_get() { _API_STATUS=404; _API_RESPONSE='{"message":"404 Not found"}'; }
+RC=0
+MC_OUT="$(cmd_mr_commits oelite/x/y 7 --raw 2>&1)" || RC=$?
+if [[ $RC -ne 0 && "$MC_OUT" == *'HTTP 404'* && "$MC_OUT" == *'failing closed'* ]]; then
+  pass 'HTTP failure fails closed with the status named'
+else
+  fail "HTTP failure path wrong (rc=$RC): $MC_OUT"
+fi
+
+# The scanner's own end-to-end suite (git-range / description surfaces).
+print "\nTEST 56 (#224): closing-keyword scanner end-to-end suite"
+# $0 is this harness; do not rely on SCRIPT_DIR (sourcing the wrapper rebinds it).
+SCAN_SUITE="${0:A:h}/test-closing-keyword-scanner.sh"
+RC=0
+SCAN_SUITE_OUT="$(zsh "$SCAN_SUITE" 2>&1)" || RC=$?
+if [[ $RC -eq 0 && "$SCAN_SUITE_OUT" == *"ALL TESTS PASSED"* ]]; then
+  pass 'closing-keyword scanner suite passes (positive, negative, description-only)'
+else
+  fail "scanner suite failed (rc=$RC): $SCAN_SUITE_OUT"
+fi
+
 unset -f api_put api_get get_pat 2>/dev/null || true
 
 print ""

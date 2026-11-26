@@ -114,6 +114,69 @@ scan-session-secrets:
   # exemption: a scanner failure (exit 1) blocks the pipeline.
 
 # -----------------------------------------------------------------------------
+# Closing-keyword gate (#224): a commit message or MR description carrying a
+# closing reference ("Closes #X" / "Fixes #X" / "Resolves #X" or a localized
+# equivalent) auto-closes the referenced issue at merge as a GitLab side
+# effect — bypassing the explicit, evidence-backed
+# `oelite-gitlab.sh issue-status <project> <iid> <agent> closed` step that
+# GIT-WORKFLOW-STANDARDS and AGENTS.md HARD GATES require. This job scans every
+# non-merge commit the MR would push to the target branch
+# (CI_MERGE_REQUEST_DIFF_BASE_SHA..CI_COMMIT_SHA, the same surface GitLab's
+# auto-close consumes) and fails the pipeline when a closing reference is found.
+#
+# Offline by design: the runner holds no PAT and CI job tokens cannot read the
+# merge-request API, so the description surface is enforced by the scanner's
+# MR mode — `python3 scripts/scan-mr-closing-keywords.py --project <path>
+# --mr <iid>` — which fetches the description and commits through the wrapper
+# (`mr-show --raw` / `mr-commits --raw`) and is what reviewers/lanes run.
+#
+# Branch-pipeline residual (#224 F4): the push range
+# CI_COMMIT_BEFORE_SHA..CI_COMMIT_SHA with merge commits included covers a
+# direct push and a merge-push. A push that arrives with an absent/skipped MR
+# pipeline is still a residual, because the platform gives the job no MR
+# description; the governed merge wrapper's exact-head pipeline requirement and
+# the MR-pipeline range scan at the MR head are the primary controls. This job
+# is a backstop, not the sole control.
+# -----------------------------------------------------------------------------
+scan-mr-closing-keywords:
+  stage: security
+  image: python:3.12-alpine
+  # Serialize get_sources with all other jobs/pipelines of this project (#168).
+  resource_group: git-template-build-lock
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - |
+      set -eu
+      apk add --no-cache git >/dev/null
+      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ]; then
+        # MR pipeline: the exact commit set the merge pushes to the target branch.
+        base="$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+        python3 scripts/scan-mr-closing-keywords.py --git-range "$base..$CI_COMMIT_SHA"
+      else
+        # Branch (develop/uat/main) pipeline. GitLab's merge-push lands a merge
+        # commit at HEAD, so HEAD^..HEAD with --no-merges would scan ZERO
+        # commits (F4, Maya 134385). Use the push range and include merge commits
+        # so a squashed description embedded in a merge/squash commit is covered.
+        before="${CI_COMMIT_BEFORE_SHA:-}"
+        if [ -z "$before" ] || [ "$(printf '%s' "$before" | tr -d 0)" = "" ]; then
+          # First push / branch creation: before-SHA is absent or all zeros.
+          range="$CI_COMMIT_SHA^!"
+        else
+          range="$before..$CI_COMMIT_SHA"
+        fi
+        python3 scripts/scan-mr-closing-keywords.py --git-range "$range" --include-merges
+      fi
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+  timeout: 10m
+  interruptible: true
+  # Fail-closed: a finding (exit 1) blocks the pipeline; a fetch/transport
+  # failure inside the scanner exits 2 and also fails the job. No
+  # allow-failure exemption.
+
+# -----------------------------------------------------------------------------
 # UAT integration auth template (V2, TASK-99) — DOCUMENTED PATTERN, NON-BLOCKING
 # -----------------------------------------------------------------------------
 # This template is intentionally not referenced by any job yet: hermetic CI
@@ -211,6 +274,8 @@ scripts-regression:
     - zsh tests/regression/test_issue177_guarded_approval.zsh
     - python3 -m unittest discover -s tests/regression -p 'test_requirements_authority.py' -v
     - python3 -m unittest discover -s scripts/tests -p 'test_scan_session_secrets.py' -v
+    - python3 -m unittest discover -s scripts/tests -p 'test_scan_closing_keywords.py' -v
+    - zsh scripts/tests/test-closing-keyword-scanner.sh
     - bash infrastructure/oelite-stack/tests/test-egress-deny.sh
     - bash infrastructure/oelite-stack/scripts/tests/test-health-drift.sh
     - bash infrastructure/oelite-stack/scripts/tests/test-init-rabbitmq-fail-closed.sh
