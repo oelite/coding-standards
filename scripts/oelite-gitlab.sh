@@ -3708,9 +3708,10 @@ cmd_mr_status() {
     return 1
   fi
 
-  local mr_file approvals_file rc=0
+  local mr_file approvals_file selfv_file rc=0
   mr_file=$(mktemp)
   approvals_file=$(mktemp)
+  selfv_file=$(mktemp)
   printf '%s' "$_API_RESPONSE" > "$mr_file"
   if api_get "/projects/$encoded_path/merge_requests/$mr_iid/approvals" "$pat" && [[ "$_API_STATUS" == "200" ]]; then
     printf '%s' "$_API_RESPONSE" > "$approvals_file"
@@ -3718,8 +3719,47 @@ cmd_mr_status() {
     echo "[WARN] Approval evidence unavailable (HTTP $_API_STATUS)" >&2
     printf 'null' > "$approvals_file"
   fi
-  python3 "$SCRIPT_DIR/mr_readiness.py" status "$mr_file" "$approvals_file" || rc=$?
-  rm -f "$mr_file" "$approvals_file"
+  # #196 Condition C (Emma note 130446): surface author self-verdicts as a
+  # DEFICIT line so an operator sees them BEFORE attempting a merge. Evidence is
+  # the same MR-notes read the merge path uses; unavailable/malformed/truncated
+  # notes are reported as unknown (never rendered as "no self-verdict").
+  local notes_dir page page_file page_count sv_evidence mr_sha mr_author
+  notes_dir=$(mktemp -d)
+  sv_evidence=""
+  page=1
+  while (( page <= 10 )); do
+    page_file="$notes_dir/page-$page.json"
+    if ! api_get "/projects/$encoded_path/merge_requests/$mr_iid/notes?per_page=100&page=$page&sort=asc&order_by=created_at" "$pat" || [[ "$_API_STATUS" != "200" ]]; then
+      sv_evidence="EVIDENCE_UNAVAILABLE"
+      break
+    fi
+    printf '%s' "$_API_RESPONSE" > "$page_file"
+    page_count=$(mr_merge_verdict_gate --page-count "$page_file" 2>/dev/null) || page_count=0
+    if [[ ! "$page_count" =~ ^[0-9]+$ ]]; then
+      sv_evidence="EVIDENCE_UNAVAILABLE"
+      break
+    fi
+    if (( page_count < 100 )); then
+      break
+    fi
+    if (( page == 10 )); then
+      sv_evidence="EVIDENCE_TRUNCATED"
+      break
+    fi
+    page=$((page + 1))
+  done
+  if [[ -z "$sv_evidence" ]]; then
+    mr_sha=$(python3 -c 'import json,sys; mr=json.load(open(sys.argv[1])); print(mr.get("sha") or "")' "$mr_file" 2>/dev/null) || mr_sha=""
+    mr_author=$(python3 -c 'import json,sys; mr=json.load(open(sys.argv[1])); print(((mr.get("author") or {}).get("username") or ""))' "$mr_file" 2>/dev/null) || mr_author=""
+    sv_evidence=$(mr_merge_verdict_gate --self-verdicts-only "$mr_sha" --mr-author "$mr_author" "$notes_dir"/page-*.json 2>/dev/null) || sv_evidence="EVIDENCE_UNAVAILABLE"
+    if [[ "$sv_evidence" == REFUSE* ]]; then
+      sv_evidence="EVIDENCE_UNAVAILABLE"
+    fi
+  fi
+  printf '%s\n' "$sv_evidence" > "$selfv_file"
+  rm -rf "$notes_dir"
+  python3 "$SCRIPT_DIR/mr_readiness.py" status "$mr_file" "$approvals_file" "$selfv_file" || rc=$?
+  rm -f "$mr_file" "$approvals_file" "$selfv_file"
   return "$rc"
 }
 
@@ -5518,12 +5558,22 @@ reject_merge_deletion() {
 #     remains failed ... so no approval is cast at this head", apex !648 note
 #     129980) is commentary on CI state, not a second HOLD. A note that LEADS
 #     with a withhold phrase still withholds.
-#   * Self-author refusal (#196). A roster member who authored the MR cannot
-#     be the consenting reviewer for their own MR: their verdict statements are
-#     excluded from the reviewer verdict set (they neither clear nor withhold)
-#     and surfaced as `SELF_VERDICT <note-id> <reviewer> <token>` records. The
-#     reviewer-coverage gate (#190) independently requires distinct non-author
-#     exact-head approvals, so a self-verdict can never satisfy consent.
+#   * Self-author verdicts (#196, AC4-plus-conditions — Emma note 130446).
+#     A roster member who authored the MR cannot be the consenting reviewer for
+#     their own MR: their verdict statements are excluded from the reviewer
+#     verdict set and surfaced as `SELF_VERDICT <note-id> <reviewer> <token>`
+#     records. The reviewer-coverage gate (#190) independently requires distinct
+#     non-author exact-head approvals, so a self-verdict can never satisfy
+#     consent. Condition A: a WITHHOLDING self-verdict (HOLD / BLOCKED /
+#     CHANGES REQUESTED / CONDITIONAL, bare or explicit-label) REFUSES as
+#     `verdict_self_author_withheld` unless a LATER emma-authored override note
+#     clears that specific note at the exact reviewed head with the §1.9.4
+#     AUTHORIZATION grammar. A later clearing self-verdict from the same author
+#     supersedes an earlier withholding one (latest wins, as for any reviewer).
+#     Clearing self-verdicts (PASS / APPROVED / CLEARED / RELEASED) stay
+#     excluded-and-surfaced, non-blocking. Condition C: `--self-verdicts-only`
+#     prints the SELF_VERDICT records for `mr-status`'s DEFICIT line without
+#     evaluating verdicts.
 #   * `Superseded:` / `[superseded]` withdraw only as affirmative, line-anchored
 #     markers (B4 unchanged); `Durable: yes` / `[durable]` makes a verdict
 #     non-withdrawable by a superseded marker (W6, unchanged); a later verdict
@@ -5546,6 +5596,8 @@ reject_merge_deletion() {
 # Output: `PROCEED` (optionally followed by one `SELF_VERDICT <note-id>
 # <reviewer> <token>` line per excluded self-author verdict, #196), or
 # `REFUSE verdict <note-id> <reviewer> <verdict>` /
+# `REFUSE verdict_self_author_withheld <note-id> <reviewer> <token>`
+# (`#196` Condition A) /
 # `REFUSE verdict_ambiguous <note-id>` / `REFUSE verdict_scope_ambiguous
 # <note-id>` / `REFUSE verdict_conditional_undischarged <note-id> <reviewer>` /
 # `REFUSE verdict_unknown_reviewer <note-id> <reviewer>` /
@@ -5951,6 +6003,11 @@ def main():
     if args and args[0] == "--page-count":
         page_count(args[1])
         return
+    # Condition C (#196, Emma 130446): disclosure-only mode for `mr-status`.
+    self_verdicts_only = False
+    if args and args[0] == "--self-verdicts-only":
+        self_verdicts_only = True
+        args = args[1:]
     if len(args) < 2:
         refuse("verdict_notes_malformed")
     expected_sha = args[0].lower()
@@ -6003,6 +6060,10 @@ def main():
     # #196: roster-member MR authors' own verdict statements are excluded from
     # the reviewer verdict set and surfaced as SELF_VERDICT records so that
     # author self-approval can never clear (or block) a gate silently.
+    # Condition A (Emma 130446): a WITHHOLDING self-verdict additionally
+    # REFUSES unless a later emma-authored override note clears it at the
+    # exact reviewed head (§1.9.4 AUTHORIZATION grammar), or a later clearing
+    # self-verdict from the same author supersedes it (latest wins).
     self_verdicts = []
     for created, note_id, lines, reviewer in ordered:
         # #188: only the MR author's own withheld-phrase prose is exempt; every
@@ -6016,12 +6077,14 @@ def main():
             # #196: an author who is also on the reviewer roster cannot be the
             # consenting reviewer for their own MR (#238: grace.phanes authored
             # and cleared the same MR). Their statements neither clear nor
-            # withhold; they are reported so the attempt is visible, and the
-            # reviewer-coverage gate requires independent exact-head approvals.
+            # withhold from the consent set; they are reported so the attempt is
+            # visible, and the reviewer-coverage gate requires independent
+            # exact-head approvals.
             tokens_seen = sorted({token for token, _s, _c, _r in records if token})
-            self_verdicts.append((str(note_id) if note_id is not None else "unknown",
-                                  reviewer,
-                                  " ".join(tokens_seen) if tokens_seen else "ambiguous"))
+            withholding = any(token in WITHHOLDING for token, _s, _c, _r in records)
+            conditions = next((c for t, _s, c, _r in records if t == "CONDITIONAL" and c), None)
+            self_verdicts.append((created, note_id, reviewer,
+                                  tuple(tokens_seen), conditions, withholding))
             continue
         scopes = {sha for _t, sha, _c, _r in records}
         if len(scopes) == 1 and None not in scopes and expected_sha not in scopes:
@@ -6042,6 +6105,21 @@ def main():
             refuse("verdict_unknown_reviewer", note_id or "unknown", reviewer or "unknown")
         text = "\n".join(raw for raw, fenced in lines if not fenced)
         latest[reviewer] = (created, note_id, token, conditions, reason, text)
+
+    def emit_self_verdicts():
+        for _c, self_note, self_reviewer, self_tokens, _cond, _withholding in self_verdicts:
+            print("SELF_VERDICT",
+                  str(self_note) if self_note is not None else "unknown",
+                  self_reviewer or "unknown",
+                  " ".join(self_tokens) if self_tokens else "ambiguous")
+
+    # Condition C (#196, Emma 130446): `mr-status` asks for the disclosure
+    # records only. This mode never evaluates verdicts (an unrelated reviewer
+    # HOLD must not suppress the self-verdict disclosure), and it never refuses
+    # on Condition A (it is a report, not a merge).
+    if self_verdicts_only:
+        emit_self_verdicts()
+        return
 
     for reviewer, (created, note_id, token, conditions, reason, text) in sorted(latest.items()):
         if reason:
@@ -6068,9 +6146,47 @@ def main():
             refuse("verdict_conditional_undischarged", note_id or "unknown", reviewer)
         refuse("verdict", note_id or "unknown", reviewer, token)
 
+    # Condition A (#196, Emma 130446): a WITHHOLDING self-verdict blocks the
+    # merge unless a LATER emma-authored override note clears that specific
+    # note at the exact reviewed head. Clearing self-verdicts never block.
+    for created, self_note, self_reviewer, self_tokens, self_conditions, withholding in self_verdicts:
+        if not withholding:
+            continue
+        # Latest wins within the author's own self-verdict notes: a later
+        # clearing self-verdict supersedes an earlier withholding one, exactly
+        # as for any reviewer's notes.
+        if any(later_created > created
+               and any(t in CLEARING for t in later_tokens)
+               for later_created, _n, later_reviewer, later_tokens, _lc, _lw in self_verdicts
+               if later_reviewer == self_reviewer):
+            continue
+        cleared = False
+        untrusted = None
+        # A multi-token self-verdict note cannot be matched by the single-token
+        # AUTHORIZATION grammar; fail closed (no override can apply).
+        if len(self_tokens) == 1:
+            for auth_created, auth_id, auth_lines, auth_author in ordered:
+                if auth_created <= created:
+                    continue
+                if not any(authorization_matches(raw, self_reviewer, self_note,
+                                                 self_tokens[0], expected_sha, self_conditions)
+                           for raw, fenced in auth_lines if not fenced):
+                    continue
+                if auth_author == MERGE_AUTHORITY:
+                    cleared = True
+                    break
+                untrusted = (auth_id or "unknown", auth_author or "unknown")
+        if cleared:
+            continue
+        if untrusted is not None:
+            refuse("verdict_authorization_untrusted", *untrusted)
+        refuse("verdict_self_author_withheld",
+               str(self_note) if self_note is not None else "unknown",
+               self_reviewer or "unknown",
+               " ".join(self_tokens) if self_tokens else "ambiguous")
+
     print("PROCEED")
-    for self_note, self_reviewer, self_tokens in self_verdicts:
-        print("SELF_VERDICT", self_note, self_reviewer, self_tokens)
+    emit_self_verdicts()
 
 
 try:
@@ -6264,6 +6380,9 @@ cmd_mr_merge() {
         echo "[ERROR] MR !$mr_iid carries a verdict statement from an author outside the reviewer roster (note $blocking_id, author $blocking_reviewer); verdict provenance is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
       REFUSE\ verdict_ambiguous\ *)
         echo "[ERROR] MR !$mr_iid note $blocking_id carries a qualified, quoted, mixed or otherwise non-unambiguous verdict statement; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
+      REFUSE\ verdict_self_author_withheld\ *)
+        echo "[ERROR] MR !$mr_iid carries a WITHHOLDING self-verdict (verdict_self_author_withheld): the MR author ($blocking_reviewer) records $blocking_verdict on their own MR (note $blocking_id) at the reviewed SHA $expected_sha; the author's own objection must be PO-overridden before merge. No merge sent." >&2
+        echo "[HINT] A roster-member author's HOLD/BLOCKED/CHANGES REQUESTED/CONDITIONAL on their own MR blocks (#196 Condition A, Emma note 130446). The ONLY remedy is a later emma-authored override note that names the self-verdict note, the reviewer, the verdict token and the exact reviewed SHA: AUTHORIZATION: clears $blocking_reviewer $blocking_verdict note $blocking_id at $expected_sha (or the author posts a later clearing verdict at this head)." >&2 ;;
       REFUSE\ verdict_authorization_untrusted\ *)
         echo "[ERROR] MR !$mr_iid note $blocking_id is an authorization from an unauthorized author ($blocking_reviewer); only the withholding reviewer or emma may lift a verdict. No merge sent." >&2 ;;
       REFUSE\ verdict_notes_truncated)
@@ -6275,15 +6394,21 @@ cmd_mr_merge() {
     esac
     return 1
   fi
-  # #196: a roster-member author's own verdict statements are excluded from the
-  # consent set by the classifier; surface them explicitly so a self-clear
-  # attempt is never silent. The reviewer-coverage gate above independently
-  # requires distinct non-author approvals, so this verdict cannot satisfy
-  # consent.
+  # #196 (Emma 130446, Conditions A/B): a roster-member author's own verdict
+  # statements are excluded from the consent set by the classifier; surface them
+  # explicitly so a self-clear attempt is never silent. Withholding self-verdicts
+  # refuse inside the classifier (Condition A) and never reach this merge path —
+  # what reaches here is the CLEARING shape, which stays non-blocking. The
+  # reviewer-coverage gate above independently requires distinct non-author
+  # approvals, so this verdict cannot satisfy consent. Condition B: the marker
+  # is echoed in this output block AND recorded in a GitLab note after the merge
+  # is confirmed (see below).
+  local -a self_verdict_lines=()
   if printf '%s\n' "$verdict_verdict" | grep -q '^SELF_VERDICT '; then
     local self_line
     while IFS= read -r self_line; do
       [[ "$self_line" == SELF_VERDICT\ * ]] || continue
+      self_verdict_lines+=("$self_line")
       set -- ${=self_line}
       echo "[WARN] MR !$mr_iid carries a self-author verdict (verdict_self_author): note ${2:-unknown} by ${3:-unknown} states ${4:-ambiguous} on the author's own MR; it is NOT counted as reviewer consent (#196)." >&2
     done <<< "$verdict_verdict"
@@ -6321,6 +6446,42 @@ cmd_mr_merge() {
   echo "  State:      $state"
   echo "  Source SHA: $observed_sha"
   echo "  Source branch and local worktrees preserved."
+  if (( ${#self_verdict_lines[@]} > 0 )); then
+    # Condition B (#196, Emma 130446): the SELF_VERDICT marker is part of this
+    # merge output block, not stderr alone.
+    local sv_line self_marker_text self_notes_payload sv_note_id
+    self_marker_text=""
+    for sv_line in "${self_verdict_lines[@]}"; do
+      echo "  $sv_line"
+      self_marker_text+="$sv_line"$'\n'
+    done
+    self_marker_text="${self_marker_text%$'\n'}"
+    # Appended to the MR as a note so the marker is an auditable GitLab record
+    # (a stderr WARN is not durable evidence). The body is value-free: note ids,
+    # reviewer names and verdict tokens only.
+    self_notes_payload=$(python3 -c '
+import json, sys
+sha, markers, agent = sys.argv[1], sys.argv[2], sys.argv[3]
+body = (
+    "## Merge record — self-verdict disclosure (#196 Conditions A/B; Emma note 130446)\n\n"
+    "Merged at head `" + sha + "` by " + agent + ". The author self-verdict(s) below are excluded "
+    "from reviewer consent (#196); the reviewer-coverage gate (two or more distinct non-author "
+    "exact-head approvals, plus the security reviewer where a security-relevant path is touched) "
+    "was verified at this head before the merge PUT.\n\n"
+    "```\n" + markers + "\n```\n\n"
+    "Recorded automatically by `oelite-gitlab.sh mr-merge` — Condition B requires the SELF_VERDICT "
+    "marker in the merge record, not stderr alone."
+)
+print(json.dumps({"body": body}))
+' "$expected_sha" "$self_marker_text" "$agent" 2>/dev/null) || self_notes_payload=""
+    if [[ -n "$self_notes_payload" ]] && api_post "$endpoint/notes" "$pat" "$self_notes_payload" &&
+       [[ "$_API_STATUS" == "200" || "$_API_STATUS" == "201" ]]; then
+      sv_note_id=$(printf '%s' "$_API_RESPONSE" | json_scalar id '')
+      echo "  SELF_VERDICT:   recorded in merge note ${sv_note_id:-unknown} (#196 Condition B)"
+    else
+      echo "[WARN] MR !$mr_iid SELF_VERDICT merge note could not be recorded (HTTP ${_API_STATUS:-unknown}); the merge stands. Record the SELF_VERDICT line(s) above in the MR manually (#196 Condition B)." >&2
+    fi
+  fi
   return 0
 }
 

@@ -665,7 +665,11 @@ PY
       return 0 ;;
   esac
 }
+MERGE_NOTE_LOG="$TMPROOT/merge-note.log"
 api_put() { print -r -- "PUT:$1" >> "$MERGE_CALL_LOG"; print -r -- "$3" > "$MERGE_PAYLOAD_LOG"; _API_STATUS=200; _API_RESPONSE="{\"state\": \"merged\", \"sha\": \"$REVIEWED_SHA\", \"diff_refs\": {\"head_sha\": \"$REVIEWED_SHA\"}}"; return 0; }
+# #196 Condition B: cmd_mr_merge appends the SELF_VERDICT disclosure as an MR
+# note after a successful merge. The offline harness records that POST here.
+api_post() { print -r -- "POST:$1" >> "$MERGE_CALL_LOG"; print -r -- "${3:-}" >> "$MERGE_NOTE_LOG"; _API_STATUS="${merge_note_http:-201}"; _API_RESPONSE='{"id": 424242}'; return 0; }
 api_call() { print -r -- "unexpected:$1" >> "$MERGE_CALL_LOG"; return 99; }
 get_pat() { print -r -- 'stub-token'; }
 get_gitlab_project_path() { print -r -- oelite/test/project; }
@@ -676,6 +680,7 @@ print -r -- '[]' > "$TMPROOT/none.json"
 merge_run() {
   : > "$MERGE_CALL_LOG"
   : > "$MERGE_IDENTITY_LOG"
+  : > "$MERGE_NOTE_LOG"
   notes_page=0
   RC=0
   OUT=$(cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
@@ -1037,13 +1042,13 @@ else
   fail "B27 #196 got: $OUT27"
 fi
 
-# B28 (#196 AC4): the author's own HOLD is likewise excluded — it can neither
-# clear nor BLOCK; it is surfaced as a SELF_VERDICT so the attempt is visible.
-# Independent consent is enforced structurally by the reviewer-coverage gate.
+# B28 (#196 Condition A, Emma note 130446): a roster-author's WITHHOLDING
+# self-verdict is no longer silently ignored — it REFUSES, naming the note, the
+# author and the token, until a later emma-authored override clears it.
 F=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')")
 OUT28=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
-if [[ "$OUT28" == PROCEED* && "$OUT28" == *'SELF_VERDICT 231 grace HOLD'* ]]; then
-  pass "B28 #196 roster-author HOLD is excluded (neither clears nor blocks) and surfaced"
+if [[ "$OUT28" == 'REFUSE verdict_self_author_withheld 231 grace HOLD' ]]; then
+  pass "B28 #196 author HOLD on own MR refuses verdict_self_author_withheld"
 else
   fail "B28 #196 got: $OUT28"
 fi
@@ -1152,6 +1157,193 @@ if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
 else
   fail "B37 got rc=$RC out=$OUT"
 fi
+
+# ────────────────────────────────────────────────────────────────────
+# Part B5 — #196 AC4-plus-conditions (Emma note 130446)
+# ────────────────────────────────────────────────────────────────────
+print "\nPart B5 — #196 Conditions A–D (Emma 130446): withholding self-verdict, override, DEFICIT"
+
+# D(i) HALF — author PASS on own MR: excluded from consent, surfaced, proceeds.
+# (B27 above already pins the classifier-level shape; this pins the exact
+# trip-wire for the decision's matrix row.)
+F=$(fixture "$(note 232 2026-11-25T22:02:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'SELF_VERDICT 232 grace PASS'* ]]; then
+  pass "D-i author PASS on own MR is excluded from consent and surfaced (proceeds)"
+else
+  fail "D-i got: $OUT"
+fi
+
+# D(ii) — author HOLD on own MR refuses; every withholding token family does.
+for c1_token in HOLD BLOCKED 'CHANGES REQUESTED' CONDITIONAL; do
+  F=$(fixture "$(note 260 2026-11-25T22:05:00Z grace.phanes "## $c1_token")")
+  gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+    "REFUSE verdict_self_author_withheld 260 grace $c1_token" \
+    "D-ii author '$c1_token' on own MR refuses verdict_self_author_withheld"
+done
+
+# D(ii) — a LATER emma override with the §1.9.4 grammar clears that note at the
+# exact head (post-dating).
+F=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
+            "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA because PO accepted the residual risk")")
+OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'SELF_VERDICT 231 grace HOLD'* ]]; then
+  pass "D-ii later emma override clears the author HOLD at the exact head"
+else
+  fail "D-ii override got: $OUT"
+fi
+
+# D(ii) — an override that PREDATES the withholding note never clears.
+F=$(fixture "$(note 269 2026-11-25T21:00:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA")" \
+            "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict_self_author_withheld 231 grace HOLD' \
+  "D-ii predating override does not clear the author HOLD"
+
+# D(ii) — an override naming a different SHA never clears.
+F=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
+            "$(note 271 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $OLD_SHA")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict_self_author_withheld 231 grace HOLD' \
+  "D-ii override at a different SHA does not clear the author HOLD"
+
+# D(ii) — only emma may override; another roster reviewer cannot.
+F=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
+            "$(note 272 2026-11-25T22:30:00Z marcus.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict_authorization_untrusted 272 marcus' \
+  "D-ii non-emma override refuses as verdict_authorization_untrusted"
+
+# D(ii) — a later clearing self-verdict from the same author supersedes the
+# earlier withholding one (latest wins, as for any reviewer).
+F=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
+            "$(note 273 2026-11-25T22:40:00Z grace.phanes "## PASS at $REVIEWED_SHA")")
+OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'SELF_VERDICT 231 grace HOLD'* && "$OUT" == *'SELF_VERDICT 273 grace PASS'* ]]; then
+  pass "D-ii author HOLD then later author PASS proceeds (latest wins), both surfaced"
+else
+  fail "D-ii latest-wins got: $OUT"
+fi
+
+# D(iii) — a NON-author roster HOLD still blocks.
+F=$(fixture "$(note 277 2026-11-25T22:09:00Z maya.phanes '## HOLD')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict 277 maya HOLD' \
+  "D-iii non-author roster HOLD still blocks"
+
+# D(iv) — non-roster author unchanged: prose-only exempt, bare token still refuses.
+F=$(fixture "$(note 276 2026-11-25T22:08:00Z daniel.phanes 'No approval or merge action taken.')")
+gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  "D-iv non-roster author prose-only note is exempt (#188 unchanged)"
+F=$(fixture "$(note 275 2026-11-25T22:07:00Z daniel.phanes '## HOLD')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 275 daniel' \
+  "D-iv non-roster author bare HOLD still refuses (token-led refusal stays)"
+
+# #188 unchanged for the roster author's own withheld-PHRASE prose: status
+# reporting, not a verdict record (no refusal, no SELF_VERDICT).
+F=$(fixture "$(note 274 2026-11-25T22:06:00Z grace.phanes 'Approval withheld on CI: pipeline pending.')")
+OUT=$(gate_author "$REVIEWED_SHA" grace.phanes "$F")
+if [[ "$OUT" == 'PROCEED' ]]; then
+  pass "author withheld-phrase prose stays exempt (no verdict record, #188)"
+else
+  fail "author prose got: $OUT"
+fi
+
+# D(v) — a security-glob MR without the security reviewer is refused even when
+# the roster author self-clears: the coverage gate is the structural consent
+# boundary, not the note verdict.
+mr_author_fixture=grace.phanes
+notes_fixture=$(fixture "$(note 250 2026-11-25T22:20:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+changes_fixture='{"changes":[{"old_path":"infra/credential-store.sh","new_path":"infra/credential-store.sh"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+merge_run emma --sha "$REVIEWED_SHA"
+mr_author_fixture=""
+changes_fixture=""
+approvals_fixture=""
+if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "D-v security path without the security reviewer refuses (author PASS does not help)"
+else
+  fail "D-v got rc=$RC out=$OUT"
+fi
+
+# Condition A, command-level: author HOLD refuses before the PUT with a
+# diagnostic naming the note/author/token and the emma-override remedy.
+two_non_author='{"approvals_required": 0, "approved_by": [{"user": {"username": "olivia.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+mr_author_fixture=grace.phanes
+notes_fixture=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')")
+approvals_fixture="$two_non_author"
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'verdict_self_author_withheld'* &&
+      "$OUT" == *'AUTHORIZATION: clears grace HOLD note 231 at'* ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "A/CLI author HOLD refuses with the emma-override HINT (no PUT)"
+else
+  fail "A/CLI got rc=$RC out=$OUT"
+fi
+
+# Condition B: with the emma override present, the merge proceeds and the
+# SELF_VERDICT marker is in the output block AND recorded in an MR note (POST).
+notes_fixture=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
+                        "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA because PO accepted the residual risk")")
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
+      "$OUT" == *'SELF_VERDICT 231 grace HOLD'* &&
+      "$OUT" == *'recorded in merge note 424242'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG" &&
+   grep -q 'SELF_VERDICT 231 grace HOLD' "$MERGE_NOTE_LOG"; then
+  pass "B: override proceeds; SELF_VERDICT in the output block AND recorded as an MR note"
+else
+  fail "B got rc=$RC out=$OUT note=$(cat "$MERGE_NOTE_LOG" 2>/dev/null)"
+fi
+
+# Condition B fail-open-after-merge: a failed note write cannot unmerge; the
+# merge stands and the WARN states the manual record duty.
+merge_note_http=500
+notes_fixture=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')" \
+                        "$(note 270 2026-11-25T22:30:00Z emma.phanes "AUTHORIZATION: clears grace HOLD note 231 at $REVIEWED_SHA")")
+merge_run emma --sha "$REVIEWED_SHA"
+merge_note_http=""
+mr_author_fixture=""
+approvals_fixture=""
+if [[ $RC -eq 0 && "$OUT" == *'could not be recorded'* && "$OUT" == *'Condition B'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B: note-write failure does not undo the merge; WARN names the manual record duty"
+else
+  fail "B/fail got rc=$RC out=$OUT"
+fi
+
+# Condition C: mr-status surfaces the DEFICIT line with token and note id.
+mr_author_fixture=grace.phanes
+notes_fixture=$(fixture "$(note 231 2026-11-25T22:01:00Z grace.phanes '## HOLD')")
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: self-verdict by author grace (HOLD, note 231)'* ]]; then
+  pass "C mr-status shows the DEFICIT line for an author self-verdict"
+else
+  fail "C got: $OUT"
+fi
+
+# Condition C: no self-verdict renders no self-verdict DEFICIT line.
+notes_fixture=$(fixture "$(note 300 2026-11-25T22:12:00Z maya.phanes "Verdict: PASS at $REVIEWED_SHA")")
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+mr_author_fixture=""
+if [[ "$OUT" != *'self-verdict by author'* ]]; then
+  pass "C mr-status renders no self-verdict DEFICIT when no self-verdict exists"
+else
+  fail "C/absent got: $OUT"
+fi
+
+# Condition C: unavailable notes evidence is reported as unknown, never as
+# "no self-verdict" (fail closed).
+notes_http=500
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+notes_http=200
+if [[ "$OUT" == *'DEFICIT: self-verdict evidence unavailable'* ]]; then
+  pass "C unavailable self-verdict evidence renders unknown (fail closed)"
+else
+  fail "C/unavailable got: $OUT"
+fi
+notes_fixture="$TMPROOT/none.json"
 
 # B38 (#197): mr-undraft clears the draft flag with a draft:false PUT and no
 # head change; the response readback confirms draft=false at the same SHA.
