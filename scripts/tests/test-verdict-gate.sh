@@ -2834,6 +2834,21 @@ api_get() {
       _API_STATUS=404
       _API_RESPONSE='{"message":"404 notes not found"}'
       return 0 ;;
+    pagefail)
+      if (( page == 2 )); then
+        _API_STATUS=404
+        _API_RESPONSE='{"message":"404 notes not found"}'
+        return 0
+      fi
+      _API_RESPONSE='[]' ;;
+    midfail)
+      if (( page == 1 )); then
+        _API_RESPONSE="$(<"$NOTES_PAGE_DIR/follow-1.json")"
+      else
+        _API_STATUS=404
+        _API_RESPONSE='{"message":"404 notes not found"}'
+        return 0
+      fi ;;
     *) _API_RESPONSE='[]' ;;
   esac
   _API_STATUS=200
@@ -2979,13 +2994,15 @@ else
   fail "H9 got rc=$RC order=$h9_order pages=$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG") out_tail=${OUT[-300,-1]}"
 fi
 
-# H10 (defect 2): --all and --page N together are an explicit refusal with a
-# clear message — never a silent precedence — and no request is made.
+# H10 (defect 2 / #227 olivia !264 note 134314): --all and --page N together
+# are an explicit refusal whose assertion matches the FULL expected line —
+# never a substring of a drifted message — and no request is made.
 NOTES_SCENARIO=follow
 notes_run_mr oelite/test/project 995 emma --all --page 2
-if [[ $RC -ne 0 && "$OUT" == *'--all and --page are mutually exclusive'* ]] &&
+h10_expected='[ERROR] --all and --page are mutually exclusive: use --all for the full bounded history or --page N (1..10) for a single explicit page.'
+if [[ $RC -ne 0 && "$OUT" == "$h10_expected" ]] &&
    [[ ! -s "$NOTES_CALL_LOG" ]]; then
-  pass "H10 --all + --page is an explicit refusal before any request"
+  pass "H10 --all + --page refusal matches the full expected line, before any request"
 else
   fail "H10 got rc=$RC calls=$(cat "$NOTES_CALL_LOG" 2>/dev/null) out=$OUT"
 fi
@@ -3000,6 +3017,73 @@ if [[ $RC -ne 0 && "$OUT" == *'Failed to fetch notes for MR !994 (HTTP 404)'* ]]
   pass "H11 fetch failure restores status hint + raw response echo (diagnostics)"
 else
   fail "H11 got rc=$RC out=$OUT"
+fi
+
+# H12 (#227 olivia): an explicit --page N fetch failure carries the dedicated
+# diagnostics — the error line naming the failed page read, the status hint,
+# and the raw response echo — and renders nothing (no page footer, no notes).
+NOTES_SCENARIO=pagefail
+notes_run_mr oelite/test/project 990 emma --page 2
+if [[ $RC -ne 0 && "$OUT" == *'Failed to fetch notes for MR !990 (HTTP 404)'* ]] &&
+   [[ "$OUT" == *'[HINT] 404 usually means the resource is private/inaccessible'* ]] &&
+   [[ "$OUT" == *'{"message":"404 notes not found"}'* ]] &&
+   [[ "$OUT" != *'Notes page 2'* && "$OUT" != *'PAGE2-MARKER'* ]] &&
+   [[ "$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG")" -eq 1 ]]; then
+  pass "H12 --page 2 fetch failure: dedicated diagnostics (error line + hint + raw echo), no render"
+else
+  fail "H12 got rc=$RC calls=$(cat "$NOTES_CALL_LOG" 2>/dev/null | tr '\n' ' ') out=$OUT"
+fi
+
+# H13 (#227 olivia): a page-2 failure MID-READ (page 1 already fetched) fails
+# closed — non-zero rc, no partial render (no note bodies, no totals footer,
+# no "(no notes)" placeholder), and the restored diagnostics.
+NOTES_SCENARIO=midfail
+notes_run_mr oelite/test/project 989 emma
+if [[ $RC -ne 0 && "$OUT" == *'Failed to fetch notes for MR !989 (HTTP 404)'* ]] &&
+   [[ "$OUT" == *'[HINT] 404 usually means the resource is private/inaccessible'* ]] &&
+   [[ "$OUT" == *'{"message":"404 notes not found"}'* ]] &&
+   [[ "$OUT" != *'follow note-'* && "$OUT" != *'Notes total:'* && "$OUT" != *'(no notes)'* ]] &&
+   [[ "$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG")" -eq 2 ]]; then
+  pass "H13 mid-read page-2 failure: fail closed, no partial view, 1→2 transport"
+else
+  fail "H13 got rc=$RC calls=$(grep -c 'notes?per_page=100' "$NOTES_CALL_LOG") out=$OUT"
+fi
+
+# H14 (#227 maya !264 note 134272): a partial ordered index — a pages.txt
+# entry whose page-N.json file is absent — fails closed instead of rendering
+# a partial ordered set. Simulated by pointing mktemp -d at a staging dir
+# pre-seeded with a stale index (entries 1 and 2, no page-2.json).
+H14_DIR="$TMPROOT/h14-stale-index"
+mkdir -p "$H14_DIR"
+print -r -- '1' > "$H14_DIR/pages.txt"
+print -r -- '2' >> "$H14_DIR/pages.txt"
+mktemp() { print -r -- "$H14_DIR"; }
+NOTES_SCENARIO=single
+notes_run_mr oelite/test/project 988 emma
+unfunction mktemp
+if [[ $RC -ne 0 && "$OUT" == *'names page-2.json but the file is absent'* ]] &&
+   [[ "$OUT" == *'refusing to render a partial ordered set'* ]] &&
+   [[ "$OUT" != *'single note-'* && "$OUT" != *'Notes total:'* ]]; then
+  pass "H14 partial pages.txt (index names an absent page file) fails closed, no partial render"
+else
+  fail "H14 got rc=$RC out=$OUT"
+fi
+
+# H15 (#227 grace !264 note 134292): a failed mktemp -d (broken/unwritable
+# temp space) fails closed with a clear error BEFORE any fetch — never
+# proceeds with an empty staging directory. Shadowed with a failing mktemp
+# because BSD mktemp falls back to the system temp dir even under a broken
+# TMPDIR.
+mktemp() { return 1; }
+NOTES_SCENARIO=follow
+notes_run_mr oelite/test/project 987 emma
+unfunction mktemp
+if [[ $RC -ne 0 && "$OUT" == *'Failed to create a temporary notes staging directory for MR !987'* ]] &&
+   [[ "$OUT" == *'refusing to proceed (fail closed)'* ]] &&
+   [[ ! -s "$NOTES_CALL_LOG" && "$OUT" != *'NEWEST-MARKER'* ]]; then
+  pass "H15 failed mktemp -d fails closed before any fetch (clear error, no request)"
+else
+  fail "H15 got rc=$RC calls=$(cat "$NOTES_CALL_LOG" 2>/dev/null | tr '\n' ' ') out=$OUT"
 fi
 
 print ""

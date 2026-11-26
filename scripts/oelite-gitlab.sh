@@ -1414,6 +1414,14 @@ notes_read_and_print() {
 
   local out_dir result
   out_dir=$(mktemp -d)
+  # Grace !264 finding (note 134292, hardening): a failed `mktemp -d` under a
+  # broken or unwritable TMPDIR must fail closed with a clear error instead of
+  # proceeding with an empty staging directory (whose page writes would land
+  # on literal "/page-N.json" paths).
+  if [[ -z "$out_dir" || ! -d "$out_dir" ]]; then
+    echo "[ERROR] Failed to create a temporary notes staging directory for $subject (TMPDIR may be broken or unwritable); refusing to proceed (fail closed)." >&2
+    return 1
+  fi
   if ! result=$(notes_fetch_paginated "$base_endpoint" "$pat" "$out_dir" "$first_url" "$subject" "$project_path"); then
     # The helper already emitted the error line, api_error_hint and raw echo
     # to stderr (diagnostics restored for Grace !261 finding, minor).
@@ -1426,15 +1434,33 @@ notes_read_and_print() {
   overflow="${result[(ws: :)3]}"
   # Build the ordered file list from the explicit fetch-order index (1..N),
   # never from lexicographic glob expansion (Grace !261 critical fix).
+  # Maya !264 finding (note 134272, hardening): the ordered index is consumed
+  # only after an existence/count cross-check — every recorded page file must
+  # actually exist before concatenation, and every entry must be a valid page
+  # number within the read bound. A partial, stale or tampered index fails
+  # closed instead of rendering a partial ordered set.
   local -a page_args page_numbers
   page_args=()
-  page_numbers=("${(f)$(<"$out_dir/pages.txt")}")
-  if (( ${#page_numbers[@]} > 0 )); then
-    local p
-    for p in "${page_numbers[@]}"; do
-      page_args+=("$out_dir/page-$p.json")
-    done
+  if [[ ! -s "$out_dir/pages.txt" ]]; then
+    rm -rf "$out_dir"
+    echo "[ERROR] Notes fetch for $subject produced no ordered page index; refusing to render (fail closed)." >&2
+    return 1
   fi
+  page_numbers=("${(f)$(<"$out_dir/pages.txt")}")
+  local p
+  for p in "${page_numbers[@]}"; do
+    if [[ ! "$p" =~ ^[1-9][0-9]*$ ]] || (( p > NOTES_PAGE_CAP )); then
+      rm -rf "$out_dir"
+      echo "[ERROR] Notes page index for $subject contains an invalid entry ($p); refusing to render a partial ordered set (fail closed)." >&2
+      return 1
+    fi
+    if [[ ! -f "$out_dir/page-$p.json" ]]; then
+      rm -rf "$out_dir"
+      echo "[ERROR] Notes page index for $subject names page-$p.json but the file is absent; refusing to render a partial ordered set (fail closed)." >&2
+      return 1
+    fi
+    page_args+=("$out_dir/page-$p.json")
+  done
   local combined
   if ! combined=$(notes_concat_pages "${page_args[@]}"); then
     rm -rf "$out_dir"
