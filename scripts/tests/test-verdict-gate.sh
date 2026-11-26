@@ -1296,6 +1296,25 @@ gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
   'REFUSE verdict_self_author_withheld 294 grace CONDITIONAL' \
   "E4 one-of-two-conditions override cannot clear a CONDITIONAL self-verdict"
 
+# E5 (#214, Grace 131827 residual): a self-verdict note mixing a BARE
+# `## CONDITIONAL` (no condition list) with a conditioned `## CONDITIONAL: list A`
+# must fail closed. The self path previously dropped the bare (None) record
+# before the ambiguity comparison, so an emma override discharging list A
+# cleared the note; the non-author path compares every record's condition value
+# (None included) and refuses verdict_ambiguous.
+F=$(fixture \
+  "$(note 296 2026-11-25T23:15:00Z grace.phanes $'## CONDITIONAL\n\n## CONDITIONAL: list A')" \
+  "$(note 297 2026-11-25T23:16:00Z emma.phanes "AUTHORIZATION: clears grace CONDITIONAL note 296 at $REVIEWED_SHA; discharge list A => done")")
+gate_refuses "$(gate_author "$REVIEWED_SHA" grace.phanes "$F")" \
+  'REFUSE verdict_ambiguous 296' \
+  "E5 mixed bare/conditioned CONDITIONAL self-verdict refuses; a one-list override cannot clear it"
+
+# E5b (parity guard): the identical mixed shape from a NON-author reviewer
+# refuses the same way — no divergence between the two paths remains.
+F=$(fixture "$(note 298 2026-11-25T23:17:00Z maya.phanes $'## CONDITIONAL\n\n## CONDITIONAL: list A')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 298' \
+  "E5b non-author mixed bare/conditioned CONDITIONAL refuses verdict_ambiguous (parity)"
+
 # C7 (#188 unchanged): the author's withheld-PHRASE prose is status reporting,
 # not a verdict record — no refusal, no SELF_VERDICT marker.
 F=$(fixture "$(note 274 2026-11-25T22:06:00Z grace.phanes 'Approval withheld on CI: pipeline pending.')")
