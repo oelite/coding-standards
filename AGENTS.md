@@ -474,6 +474,7 @@ MANDATORY: Read .oe-scope in your worktree to restore full task context after co
 - ✅ No `as any`, `@ts-ignore`, `@ts-expect-error`
 - ✅ Build + test + health check before "done"
 - ✅ **Merge verification**: After reviewer approves, the reviewer (or Emma) MUST verify the MR status is `merged` in GitLab (via `mr-status` CLI) before transitioning the linked issue to `Done`
+- ✅ **Approval-to-merge freeze window**: from the first exact-head approval or clearing verdict until the merge completes, the MR author freezes the branch (no commits, pushes, rebases or force-pushes); a justified head move requires a delta note plus explicit re-review at the new head (consent does not carry). See GIT-WORKFLOW-STANDARDS.md §1.9.12.
 - ✅ **Issue closure enforcement**: Every merged MR's linked issue MUST be closed in GitLab via `issue-status closed` — not just labeled `Done`. Closure happens in the same session as merge verification.
 - ✅ **Post-merge issue audit**: Isabella (or designated reviewer) MUST run `issue-audit <project>` periodically to catch any issues left open after their linked MRs were merged.
 - ✅ **Worktree cleanup enforcement**: Run clean checkout hygiene after merge or closure. Delete a local branch only with the exact worktree ID, MR IID and reviewed SHA after merge; closed is not merge evidence. See GIT-WORKFLOW-STANDARDS.md §1.8.
