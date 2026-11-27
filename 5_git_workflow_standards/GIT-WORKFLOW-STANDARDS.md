@@ -194,6 +194,8 @@ SHA binding (#166) and the exact-head approval check (#165) prove **identity**; 
 
 **Enforcement status (rollout note).** The gate first shipped opt-in (`--verdict-gate`, MR !208). Governance acceptance on #173 (Emma) conditioned promotion to enforced on making evaluation unconditional — Marcus's blocker 125836 — and on this written standard. The successor MR !211 merged the mandatory gate: **evaluation is unconditional on the governed merge path; `--verdict-gate` is accepted solely as a compatibility no-op and omission of the flag can never bypass the gate.** There is no opt-in and no opt-out. Two rollout residuals remain: the notes read and the merge PUT are not atomic (a verdict recorded in that window is invisible to the read), so **manual consent verification remains in force during rollout** (Emma's pre-PUT authorization note pattern); and the limitations in §1.9.7 are open follow-ups.
 
+`oelite/coding-standards` enforces `only_allow_merge_if_pipeline_succeeds=on` server-side (aligned with `oelite/uranus/origin-auth`, `#234`): merges require a green head pipeline, and the sole override is the authorized infrastructure-only path (`mr-merge --expect-sha <sha> --i-understand-failed-pipeline`) with the §1.9 verdict gate still in force.
+
 ### 1.9.1 The verdict grammar (exact shapes)
 
 Detection is anchored, not prose NLP. A verdict is stated ONLY by one of these forms (case-insensitive; leading markdown decoration — headings, blockquotes, list markers, bold — is stripped before classification):
