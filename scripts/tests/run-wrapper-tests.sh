@@ -2272,7 +2272,161 @@ else
   fail "scanner suite failed (rc=$RC): $SCAN_SUITE_OUT"
 fi
 
+print "\nTEST 57 (#230): issue-audit authoritative linkage, pagination, message precision"
+
+# Open issues: #10 ref-linked, #11 Done-label, #12 close-linked, #13 refs + prose fix.
+AUDIT_OPEN_ISSUES='[{"iid":10,"title":"Ten","labels":[]},{"iid":11,"title":"Eleven","labels":["Done"]},{"iid":12,"title":"Twelve","labels":[]},{"iid":13,"title":"Thirteen","labels":[]}]'
+# Page 1: exactly 100 filler merged MRs with NO link to an open issue (forces a 2nd page).
+AUDIT_MRS_PAGE1="$(python3 -c 'import json
+print(json.dumps([{"iid": n, "title": "chore: filler %d" % n, "description": "", "source_branch": "feature/chore-abc"} for n in range(1, 101)]))')"
+# Page 2: the only linking MRs. #12 is a real closing keyword (authoritative
+# closes_issues); #10 and #13 are explicit Refs. #13 also carries a prose "fix"
+# that must NOT be mistaken for a close relation.
+AUDIT_MRS_PAGE2='[{"iid":9001,"title":"work on ten","description":"Refs #10","source_branch":"feature/ten-work"},{"iid":9002,"title":"twelve done","description":"Closes #12","source_branch":"feature/twelve"},{"iid":9003,"title":"thirteen notes","description":"Refs #13. The fix is described below.","source_branch":"feature/thirteen"}]'
+AUDIT_CLOSES_9002='[{"iid":12}]'
+AUDIT_CLOSES_CALLS="$TMPROOT/audit-closes-calls.txt"
+: > "$AUDIT_CLOSES_CALLS"
+
+api_get() {
+  _API_HEADERS=""
+  case "${1:-}" in
+    *closes_issues*)
+      print -r -- "$1" >> "$AUDIT_CLOSES_CALLS"
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_CLOSES_9002" ;;
+    *issues*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES" ;;
+    *merge_requests*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_PAGE1" ;;
+    *merge_requests*page=2)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_PAGE2" ;;
+    *)
+      _API_STATUS=404; _API_RESPONSE='{}' ;;
+  esac
+}
+
+RC=0
+AUDIT_OUT="$(cmd_issue_audit oelite/x/y 2>&1)" || RC=$?
+
+if [[ ${RC:-0} -eq 0 ]]; then
+  pass 'issue-audit completes successfully against the paginated fixture'
+else
+  fail "issue-audit failed (rc=$RC): $AUDIT_OUT"
+fi
+if [[ "$AUDIT_OUT" == *'Merged MRs: 103 (complete; 2 page(s))'* ]]; then
+  pass 'merged-MR scan paginates to completion (103 MRs across 2 pages)'
+else
+  fail "merged-MR pagination/completeness line wrong: $AUDIT_OUT"
+fi
+if [[ "$AUDIT_OUT" == *'!9001'* && "$AUDIT_OUT" == *'!9003'* && "$AUDIT_OUT" == *'!9002'* ]]; then
+  pass 'page-2 MRs are scanned (issue only present beyond the first 100 MRs)'
+else
+  fail "page-2 linkage was missed (pagination broken): $AUDIT_OUT"
+fi
+if [[ "$AUDIT_OUT" == *'[ACTION] 1 issue(s) CLOSED BY a merged MR'* && "$AUDIT_OUT" == *'Twelve'* ]]; then
+  pass 'authoritative closes_issues flags the close-linked open issue'
+else
+  fail "authoritative close linkage not reported: $AUDIT_OUT"
+fi
+if [[ "$AUDIT_OUT" == *'authoritative, 1 MR(s) cross-checked'* ]]; then
+  pass 'only closing-keyword MRs are cross-checked via closes_issues'
+else
+  fail "closes_issues cross-check scope wrong: $AUDIT_OUT"
+fi
+if [[ "$(wc -l < "$AUDIT_CLOSES_CALLS" | tr -d ' ')" == '1' && "$(cat "$AUDIT_CLOSES_CALLS")" == *'/merge_requests/9002/closes_issues'* ]]; then
+  pass 'prose "fix" near a reference is NOT treated as a close (no extra closes_issues call)'
+else
+  fail "prose fix induced a false closes_issues call: $(cat "$AUDIT_CLOSES_CALLS")"
+fi
+if [[ "$AUDIT_OUT" == *'[REVIEW] 2 issue(s) REFERENCE-linked'* && "$AUDIT_OUT" == *'Ten'* && "$AUDIT_OUT" == *'Thirteen'* ]]; then
+  pass 'Refs/branch-only linkage is reported under REVIEW, not as a close'
+else
+  fail "reference linkage mislabeled: $AUDIT_OUT"
+fi
+if [[ "$AUDIT_OUT" == *'with Done label but still OPEN'* && "$AUDIT_OUT" == *'Eleven'* ]]; then
+  pass 'Done-label-but-open branch is preserved and keyword-independent'
+else
+  fail "Done-label branch missing: $AUDIT_OUT"
+fi
+if [[ "$AUDIT_OUT" != *'all linked MRs have their issues closed'* && "$AUDIT_OUT" == *'no per_page window'* && "$AUDIT_OUT" == *'2 issue(s) should be closed now'* ]]; then
+  pass 'message states exactly what was checked; no overstated all-clear'
+else
+  fail "message precision regression: $AUDIT_OUT"
+fi
+
+# ── #230 defect-1 pins: authoritative closes_issues EXTENDS the text scan ──
+
+# Case 1: comma-form "Closes #1, #2" (GitLab's documented multi-close syntax),
+# both issues open. Both must be reported under [ACTION], not just the first.
+AUDIT_OPEN_ISSUES_DF1='[{"iid":1,"title":"One","labels":[]},{"iid":2,"title":"Two","labels":[]}]'
+AUDIT_MRS_DF1='[{"iid":7001,"title":"comma close","description":"Closes #1, #2","source_branch":"feature/comma"}]'
+AUDIT_CLOSES_DF1='[{"iid":1},{"iid":2}]'
+AUDIT_CLOSES_CALLS_DF1="$TMPROOT/audit-closes-df1.txt"; : > "$AUDIT_CLOSES_CALLS_DF1"
+api_get() {
+  _API_HEADERS=""
+  case "${1:-}" in
+    *closes_issues*)
+      print -r -- "$1" >> "$AUDIT_CLOSES_CALLS_DF1"
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_CLOSES_DF1" ;;
+    *issues*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES_DF1" ;;
+    *merge_requests*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_DF1" ;;
+    *)
+      _API_STATUS=404; _API_RESPONSE='{}' ;;
+  esac
+}
+RC=0
+AUDIT_OUT_DF1="$(cmd_issue_audit oelite/x/y 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && "$AUDIT_OUT_DF1" == *'[ACTION] 2 issue(s) CLOSED BY a merged MR'* && "$AUDIT_OUT_DF1" == *'One'* && "$AUDIT_OUT_DF1" == *'Two'* ]]; then
+  pass 'comma-form "Closes #1, #2": both open issues reported (authoritative extends text scan)'
+else
+  fail "comma-form both-open not both reported (rc=$RC): $AUDIT_OUT_DF1"
+fi
+
+# Case 2: same comma form, but #1 is already closed (#2 open). The open issue
+# must still be reported; the MR is still a candidate because of the closing kw.
+AUDIT_OPEN_ISSUES_DF2='[{"iid":2,"title":"Two","labels":[]}]'
+AUDIT_MRS_DF2='[{"iid":7002,"title":"comma close","description":"Closes #1, #2","source_branch":"feature/comma"}]'
+AUDIT_CLOSES_DF2='[{"iid":1},{"iid":2}]'
+AUDIT_CLOSES_CALLS_DF2="$TMPROOT/audit-closes-df2.txt"; : > "$AUDIT_CLOSES_CALLS_DF2"
+api_get() {
+  _API_HEADERS=""
+  case "${1:-}" in
+    *closes_issues*)
+      print -r -- "$1" >> "$AUDIT_CLOSES_CALLS_DF2"
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_CLOSES_DF2" ;;
+    *issues*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES_DF2" ;;
+    *merge_requests*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_DF2" ;;
+    *)
+      _API_STATUS=404; _API_RESPONSE='{}' ;;
+  esac
+}
+RC=0
+AUDIT_OUT_DF2="$(cmd_issue_audit oelite/x/y 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && "$AUDIT_OUT_DF2" == *'[ACTION] 1 issue(s) CLOSED BY a merged MR'* && "$AUDIT_OUT_DF2" == *'Two'* && "$AUDIT_OUT_DF2" != *'One'* ]]; then
+  pass 'comma-form with one closed: open issue still reported (authoritative extends)'
+else
+  fail "comma-form one-closed case wrong (rc=$RC): $AUDIT_OUT_DF2"
+fi
+
+# ── #230 defect-2 pin: fetch failure propagates an accurate status + non-zero rc ──
+api_get() {
+  _API_HEADERS=""
+  _API_STATUS=404
+  _API_RESPONSE='{"message":"404 Not found"}'
+}
+RC=0
+AUDIT_OUT_DF3="$(cmd_issue_audit oelite/x/y 2>&1)" || RC=$?
+if [[ ${RC:-0} -ne 0 && "$AUDIT_OUT_DF3" == *'Failed to fetch open issues (HTTP 404)'* && "$AUDIT_OUT_DF3" != *'AUDIT_FETCH_ERROR'* && "$AUDIT_OUT_DF3" != *'(HTTP unknown)'* ]]; then
+  pass 'fetch failure: accurate HTTP status in message, non-zero rc, no partial report'
+else
+  fail "fetch-failure propagation broken (rc=$RC): $AUDIT_OUT_DF3"
+fi
+
 unset -f api_put api_get get_pat 2>/dev/null || true
+
 
 print ""
 print "════════════════════════════════════"

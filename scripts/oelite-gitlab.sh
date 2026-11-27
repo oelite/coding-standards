@@ -8030,6 +8030,102 @@ cmd_mr_close() {
   fi
 }
 
+# ── #230: issue-audit linkage + pagination ──────────────────────────────────
+# The post-merge issue audit must detect an OPEN issue whose linked merge
+# request was MERGED. Two defects made it unreliable (#230):
+#   1. close linkage was a keyword regex ('Closes #N') only — GitLab's own
+#      close relation (GET .../merge_requests/:iid/closes_issues) and the
+#      Refs/Part-of/branch reference forms were ignored; and
+#   2. the merged-MR scan was a single per_page=100 request (truncated).
+# This implementation paginates BOTH the open-issue and merged-MR scans to
+# completion (hard ceiling + loud [AUDIT-OVERFLOW], never a silent partial).
+# Linkage is resolved from two sources and reported separately:
+#   * closes  — the authoritative GitLab close relation (closes_issues),
+#               cross-checked for MRs that carry a closing keyword;
+#   * refs    — explicit reference phrasing (Refs/References/Part-of/Related-to),
+#               issue URLs, and the <family>/<iid>-slug branch convention.
+# Bare in-prose '#N' mentions are deliberately NOT treated as linkage: they
+# usually mark a parent/tracking issue rather than a merge of that issue's work.
+# The Done-label branch is kept: it is keyword-independent and complete.
+AUDIT_PAGE_SIZE=100
+AUDIT_PAGE_CAP=1000
+
+# Element count of one JSON-array page; -1 when the body is malformed or is not
+# a JSON array.
+audit_page_count() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    data = None
+print(len(data) if isinstance(data, list) else -1)
+'
+}
+
+# Fetch a project collection page by page into "$3/page-N.json", following
+# offset pagination until a short page is returned. On success echoes
+# "<pages> <total> <overflow>": overflow=1 when the AUDIT_PAGE_CAP ceiling was
+# reached with a full final page (truncated evidence — the caller fails closed).
+# On any transport/HTTP/malformed failure echoes "ERR <status|malformed>" and
+# returns non-zero. The status travels in the RESULT STRING, not a shell
+# variable: the caller invokes this inside $( ... ), so variables set here
+# never reach the parent shell (#230 defect 2) and the caller parses the status
+# out of the captured value instead.
+audit_fetch_paginated() {
+  local base_endpoint="$1" pat="$2" out_dir="$3"
+  local page=1 total=0 pages=0 count overflow=0
+  while (( page <= AUDIT_PAGE_CAP )); do
+    if ! api_get "$base_endpoint&per_page=$AUDIT_PAGE_SIZE&page=$page" "$pat"; then
+      print -r -- "ERR ${_API_STATUS:-000}"
+      return 1
+    fi
+    if [[ "$_API_STATUS" != "200" ]]; then
+      print -r -- "ERR $_API_STATUS"
+      return 1
+    fi
+    printf '%s' "$_API_RESPONSE" > "$out_dir/page-$page.json"
+    # Count every page actually fetched, so an empty collection reports the
+    # one request it made instead of "0 page(s)".
+    pages=$(( pages + 1 ))
+    count=$(audit_page_count "$_API_RESPONSE")
+    if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+      print -r -- "ERR malformed"
+      return 1
+    fi
+    total=$(( total + count ))
+    if (( count < AUDIT_PAGE_SIZE )); then
+      break
+    fi
+    if (( page == AUDIT_PAGE_CAP )); then
+      # Ceiling reached with a full final page: the collection may continue and
+      # cannot be read completely. Fail closed rather than report a partial scan.
+      overflow=1
+      break
+    fi
+    page=$(( page + 1 ))
+  done
+  print -r -- "$pages $total $overflow"
+}
+
+# Concatenate audit page-N.json files (in page order) into one JSON array.
+audit_concat_pages() {
+  python3 -c '
+import json, sys
+merged = []
+for path in sys.argv[1:]:
+    try:
+        with open(path) as handle:
+            page = json.load(handle)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(page, list):
+        sys.exit(1)
+    merged.extend(page)
+print(json.dumps(merged))
+' "$@"
+}
+
 cmd_issue_audit() {
   local project_path="${1:-}"
 
@@ -8041,120 +8137,380 @@ cmd_issue_audit() {
   local pat
   pat=$(get_pat "emma")
 
-  # Fetch all open issues
-  api_get "/projects/$encoded_path/issues?state=opened&per_page=100" "$pat"
+  local work_dir issues_dir mrs_dir
+  work_dir=$(mktemp -d)
+  issues_dir="$work_dir/issues"
+  mrs_dir="$work_dir/mrs"
+  mkdir -p "$issues_dir" "$mrs_dir"
+  local open_json="$work_dir/open_issues.json"
+  local merged_json="$work_dir/merged_mrs.json"
+  local candidates_file="$work_dir/candidates.txt"
+  local closes_file="$work_dir/closes.txt"
 
-  if [[ "$_API_STATUS" != "200" ]]; then
-    echo "[ERROR] Failed to fetch issues (HTTP $_API_STATUS)" >&2
-    api_error_hint "$_API_STATUS" "$project_path"
-    echo "$_API_RESPONSE" >&2
+  # ── Open issues: paginate to completion ──
+  local issues_result issues_rc=0 issues_pages issues_total issues_overflow fetch_status
+  # The fetch status travels inside the captured result ("ERR <status>"), never
+  # through a variable set inside the $( ... ) subshell (#230 defect 2).
+  issues_result=$(audit_fetch_paginated "/projects/$encoded_path/issues?scope=all&state=opened" "$pat" "$issues_dir") || issues_rc=$?
+  if (( issues_rc != 0 )); then
+    fetch_status="${issues_result#ERR }"
+    if [[ "$fetch_status" == "$issues_result" || -z "$fetch_status" ]]; then
+      fetch_status="unknown"
+    fi
+    rm -rf "$work_dir"
+    echo "[ERROR] Failed to fetch open issues (HTTP $fetch_status)" >&2
+    api_error_hint "$fetch_status" "$project_path"
+    return 1
+  fi
+  issues_pages="${issues_result[(ws: :)1]}"
+  issues_total="${issues_result[(ws: :)2]}"
+  issues_overflow="${issues_result[(ws: :)3]}"
+  if (( issues_overflow == 1 )); then
+    rm -rf "$work_dir"
+    echo "[AUDIT-OVERFLOW] Open-issue scan hit the $AUDIT_PAGE_CAP-page safety ceiling ($issues_total read): evidence is incomplete and cannot be trusted (fail closed)." >&2
+    return 1
+  fi
+  if ! audit_concat_pages "$issues_dir"/page-*.json > "$open_json"; then
+    rm -rf "$work_dir"
+    echo "[ERROR] Open-issue response was malformed; refusing a partial audit (fail closed)." >&2
     return 1
   fi
 
-  local open_issues_response="$_API_RESPONSE"
-
-  # Fetch all merged MRs
-  api_get "/projects/$encoded_path/merge_requests?state=merged&per_page=100" "$pat"
-
-  if [[ "$_API_STATUS" != "200" ]]; then
-    echo "[ERROR] Failed to fetch merged MRs (HTTP $_API_STATUS)" >&2
-    api_error_hint "$_API_STATUS" "$project_path"
-    echo "$_API_RESPONSE" >&2
+  # ── Merged MRs: paginate to completion ──
+  local mrs_result mrs_rc=0 mrs_pages mrs_total mrs_overflow
+  mrs_result=$(audit_fetch_paginated "/projects/$encoded_path/merge_requests?scope=all&state=merged" "$pat" "$mrs_dir") || mrs_rc=$?
+  if (( mrs_rc != 0 )); then
+    fetch_status="${mrs_result#ERR }"
+    if [[ "$fetch_status" == "$mrs_result" || -z "$fetch_status" ]]; then
+      fetch_status="unknown"
+    fi
+    rm -rf "$work_dir"
+    echo "[ERROR] Failed to fetch merged MRs (HTTP $fetch_status)" >&2
+    api_error_hint "$fetch_status" "$project_path"
+    return 1
+  fi
+  mrs_pages="${mrs_result[(ws: :)1]}"
+  mrs_total="${mrs_result[(ws: :)2]}"
+  mrs_overflow="${mrs_result[(ws: :)3]}"
+  if (( mrs_overflow == 1 )); then
+    rm -rf "$work_dir"
+    echo "[AUDIT-OVERFLOW] Merged-MR scan hit the $AUDIT_PAGE_CAP-page safety ceiling ($mrs_total read): evidence is incomplete and cannot be trusted (fail closed)." >&2
+    return 1
+  fi
+  if ! audit_concat_pages "$mrs_dir"/page-*.json > "$merged_json"; then
+    rm -rf "$work_dir"
+    echo "[ERROR] Merged-MR response was malformed; refusing a partial audit (fail closed)." >&2
     return 1
   fi
 
-  local merged_mrs_response="$_API_RESPONSE"
+  # ── Pass 1: candidate merged MRs for the authoritative cross-check ──
+  # Emits 'mr_iid <closing_flag>' per linkage candidate. closing_flag=1 means
+  # the text carries a closing keyword: the authoritative closes_issues relation
+  # is queried for that MR even when the text only names closed issues, because
+  # the relation can name an OPEN issue the text scan did not produce (e.g. the
+  # comma form Closes #1, #2). Refs-only MRs naming an open issue are candidates
+  # with flag 0 (no query needed).
+  if ! python3 -c '
+import json, re, sys
+open_path, merged_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(open_path) as handle:
+        open_issues = json.load(handle)
+    with open(merged_path) as handle:
+        merged_mrs = json.load(handle)
+except Exception:
+    sys.exit(3)
+if not isinstance(open_issues, list) or not isinstance(merged_mrs, list):
+    sys.exit(3)
+open_iids = {i.get("iid") for i in open_issues
+             if isinstance(i, dict) and isinstance(i.get("iid"), int)}
 
-  local tmp_issues tmp_mrs
-  tmp_issues=$(mktemp)
-  tmp_mrs=$(mktemp)
-  printf '%s' "$open_issues_response" > "$tmp_issues"
-  printf '%s' "$merged_mrs_response" > "$tmp_mrs"
+# A closing keyword is authoritative only when the issue reference is its direct
+# object (the GitLab closing syntax, e.g. Closes #12 or Fixes #12). A keyword
+# word that merely appears near a reference elsewhere in the sentence is NOT a
+# close relation.
+CLOSING_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|closing|fix(?:e[sd])?|fixing|resolve[sd]?|resolving|"
+    r"implement(?:s|ed|ing)?)\s*:?\s+(?:#(\d+)\b|https?://\S*/issues/(\d+)\b)")
+REF_KEYWORD_RE = re.compile(r"(?i)\b(?:references?|refs?|part\s+of|related\s+to)\b")
+ISSUE_RE = re.compile(r"(?:#(\d+)\b|/issues/(\d+)\b)")
+URL_RE = re.compile(r"/issues/(\d+)\b")
+BRANCH_RE = re.compile(r"(?:^|[/_])(\d+)(?:[-_/]|$)")
 
-  python3 -c "
+def scan_mr(mr):
+    closing = set()
+    linked = set()
+    for text in (mr.get("title") or "", mr.get("description") or ""):
+        for line in text.splitlines():
+            for match in CLOSING_RE.finditer(line):
+                iid = int(match.group(1) or match.group(2))
+                linked.add(iid)
+                closing.add(iid)
+            keyword = REF_KEYWORD_RE.search(line)
+            if keyword:
+                for match in ISSUE_RE.finditer(line[keyword.end():]):
+                    linked.add(int(match.group(1) or match.group(2)))
+            for match in URL_RE.finditer(line):
+                linked.add(int(match.group(1)))
+    branch = mr.get("source_branch") or ""
+    for match in BRANCH_RE.finditer(branch):
+        linked.add(int(match.group(1)))
+    # Return the RAW sets: the caller applies the open_iids filter, so a
+    # closing-keyword match on an already-closed issue can still trigger the
+    # closes_issues query (#230 defect 1: the authoritative relation must be
+    # able to EXTEND the text scan, e.g. the comma form Closes #1, #2).
+    return closing, linked
+
+try:
+    with open(out_path, "w") as handle:
+        for mr in merged_mrs:
+            if not isinstance(mr, dict):
+                continue
+            iid = mr.get("iid")
+            if not isinstance(iid, int):
+                continue
+            closing, refs = scan_mr(mr)
+            # Candidacy: ANY closing-keyword match (regardless of issue state,
+            # because closes_issues may still name an OPEN issue the text scan
+            # did not produce) OR any explicit reference to an open issue.
+            open_refs = (refs | closing) & open_iids
+            if closing or open_refs:
+                handle.write("%d %d\n" % (iid, 1 if closing else 0))
+except Exception:
+    sys.exit(3)
+' "$open_json" "$merged_json" "$candidates_file"; then
+    rm -rf "$work_dir"
+    echo "[ERROR] Audit linkage scan failed; refusing a partial audit (fail closed)." >&2
+    return 1
+  fi
+
+  # ── Authoritative close linkage for closing-keyword candidates only ──
+  local candidate_count checked_count
+  candidate_count=$(wc -l < "$candidates_file" | tr -d ' ')
+  checked_count=0
+  : > "$closes_file"
+  local cid flag ids
+  while read -r cid flag; do
+    if [[ -z "$cid" ]]; then
+      continue
+    fi
+    if [[ "$flag" != "1" ]]; then
+      printf '%s \n' "$cid" >> "$closes_file"
+      continue
+    fi
+    if ! api_get "/projects/$encoded_path/merge_requests/$cid/closes_issues?per_page=100" "$pat"; then
+      rm -rf "$work_dir"
+      echo "[ERROR] Failed to fetch closes_issues for MR !$cid (HTTP ${_API_STATUS:-unknown}); refusing a partial audit (fail closed)." >&2
+      return 1
+    fi
+    if [[ "$_API_STATUS" != "200" ]]; then
+      rm -rf "$work_dir"
+      echo "[ERROR] closes_issues for MR !$cid returned HTTP $_API_STATUS; refusing a partial audit (fail closed)." >&2
+      return 1
+    fi
+    if [[ -n "$(api_header x-next-page)" ]]; then
+      rm -rf "$work_dir"
+      echo "[ERROR] closes_issues for MR !$cid is paginated; refusing to treat a partial close relation as complete (fail closed)." >&2
+      return 1
+    fi
+    if ! ids=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, list):
+    sys.exit(1)
+print(",".join(str(i.get("iid")) for i in data
+               if isinstance(i, dict) and isinstance(i.get("iid"), int)))
+'); then
+      rm -rf "$work_dir"
+      echo "[ERROR] closes_issues response for MR !$cid was malformed; refusing a partial audit (fail closed)." >&2
+      return 1
+    fi
+    checked_count=$(( checked_count + 1 ))
+    printf '%s %s\n' "$cid" "$ids" >> "$closes_file"
+  done < "$candidates_file"
+
+  # ── Pass 2: report ──
+  if ! python3 -c '
 import json, re, sys
 
-with open('$tmp_issues') as f:
-    open_issues = json.load(f)
-with open('$tmp_mrs') as f:
-    merged_mrs = json.load(f)
+open_path, merged_path, closes_path = sys.argv[1], sys.argv[2], sys.argv[3]
+project = sys.argv[4]
+issues_pages = sys.argv[5]
+mrs_pages = sys.argv[6]
+candidate_count = sys.argv[7]
+checked_count = sys.argv[8]
 
-# Build a set of issue IIDs that were closed by merged MRs
-# GitLab MRs store closing issue references in 'description' (Closes #NNN) and
-# the API also provides 'closed_by' (issues) but we work from MR side here.
-closed_by_mr = set()
-mr_titles = {}
+try:
+    with open(open_path) as handle:
+        open_issues = json.load(handle)
+    with open(merged_path) as handle:
+        merged_mrs = json.load(handle)
+except Exception:
+    sys.exit(3)
+if not isinstance(open_issues, list) or not isinstance(merged_mrs, list):
+    sys.exit(3)
 
-for mr in merged_mrs:
-    desc = mr.get('description', '') or ''
-    iid = mr.get('iid', '')
-    title = mr.get('title', '')
-    # Find 'Closes #NNN' patterns
-    matches = re.findall(r'[Cc]loses\s+#?(\d+)', desc)
-    for m in matches:
-        closed_by_mr.add(int(m))
-        mr_titles[int(m)] = f'!{iid} {title}'
+closes_map = {}
+try:
+    with open(closes_path) as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            mr_part, _, ids_part = line.partition(" ")
+            try:
+                mr_iid = int(mr_part)
+            except ValueError:
+                sys.exit(4)
+            ids = set()
+            if ids_part:
+                for piece in ids_part.split(","):
+                    piece = piece.strip()
+                    if piece:
+                        ids.add(int(piece))
+            closes_map[mr_iid] = ids
+except Exception:
+    sys.exit(4)
 
-# Also check MR title for 'Closes #NNN'
-    matches2 = re.findall(r'[Cc]loses\s+#?(\d+)', title)
-    for m in matches2:
-        closed_by_mr.add(int(m))
-        mr_titles[int(m)] = f'!{iid} {title}'
-
-# Find open issues that should have been closed
-orphans = []
-done_label_issues = []
-
+open_by_iid = {}
 for issue in open_issues:
-    iid = issue.get('iid', 0)
-    title = issue.get('title', '')
-    labels = issue.get('labels', [])
-    state = issue.get('state', '')
+    if isinstance(issue, dict) and isinstance(issue.get("iid"), int):
+        open_by_iid[issue["iid"]] = issue
+open_iids = set(open_by_iid)
 
-    if iid in closed_by_mr:
-        orphans.append((iid, title, labels, mr_titles.get(iid, '')))
-    elif 'Done' in labels:
-        done_label_issues.append((iid, title, labels))
+# A closing keyword is authoritative only when the issue reference is its direct
+# object (the GitLab closing syntax, e.g. Closes #12 or Fixes #12). A keyword
+# word that merely appears near a reference elsewhere in the sentence is NOT a
+# close relation.
+CLOSING_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|closing|fix(?:e[sd])?|fixing|resolve[sd]?|resolving|"
+    r"implement(?:s|ed|ing)?)\s*:?\s+(?:#(\d+)\b|https?://\S*/issues/(\d+)\b)")
+REF_KEYWORD_RE = re.compile(r"(?i)\b(?:references?|refs?|part\s+of|related\s+to)\b")
+ISSUE_RE = re.compile(r"(?:#(\d+)\b|/issues/(\d+)\b)")
+URL_RE = re.compile(r"/issues/(\d+)\b")
+BRANCH_RE = re.compile(r"(?:^|[/_])(\d+)(?:[-_/]|$)")
 
-print('=== Post-Merge Issue Audit ===')
-print(f'Project: $project_path')
-print(f'Open issues: {len(open_issues)}')
-print(f'Merged MRs: {len(merged_mrs)}')
+def scan_mr(mr):
+    closing = set()
+    linked = set()
+    for text in (mr.get("title") or "", mr.get("description") or ""):
+        for line in text.splitlines():
+            for match in CLOSING_RE.finditer(line):
+                iid = int(match.group(1) or match.group(2))
+                linked.add(iid)
+                closing.add(iid)
+            keyword = REF_KEYWORD_RE.search(line)
+            if keyword:
+                for match in ISSUE_RE.finditer(line[keyword.end():]):
+                    linked.add(int(match.group(1) or match.group(2)))
+            for match in URL_RE.finditer(line):
+                linked.add(int(match.group(1)))
+    branch = mr.get("source_branch") or ""
+    for match in BRANCH_RE.finditer(branch):
+        linked.add(int(match.group(1)))
+    # Return the RAW sets: the caller applies the open_iids filter, so a
+    # closing-keyword match on an already-closed issue can still trigger the
+    # closes_issues query (#230 defect 1: the authoritative relation must be
+    # able to EXTEND the text scan, e.g. the comma form Closes #1, #2).
+    return closing, linked
+
+# issue_iid -> (set of merged MR iids, is_authoritative_close)
+linked = {}
+for mr in merged_mrs:
+    if not isinstance(mr, dict):
+        continue
+    mr_iid = mr.get("iid")
+    if not isinstance(mr_iid, int):
+        continue
+    closing, refs = scan_mr(mr)
+    authoritative = closes_map.get(mr_iid, set())
+    # UNION, never intersect: an API-confirmed close must always reach the
+    # report even when the text regex missed the id (#230 defect 1).
+    linked_ids = ((refs | closing) & open_iids) | (authoritative & open_iids)
+    for iid in linked_ids:
+        mrs, was_closing = linked.get(iid, (set(), False))
+        mrs.add(mr_iid)
+        linked[iid] = (mrs, was_closing or (iid in authoritative))
+
+def fmt_mrs(iids):
+    return ",".join("!%d" % iid for iid in sorted(iids))
+
+closed_linked = []
+ref_linked = []
+done_label = []
+for iid in sorted(open_by_iid):
+    issue = open_by_iid[iid]
+    title = issue.get("title") or ""
+    labels = issue.get("labels") or []
+    if iid in linked:
+        mrs, authoritative = linked[iid]
+        entry = (iid, title, labels, fmt_mrs(mrs))
+        if authoritative:
+            closed_linked.append(entry)
+        else:
+            ref_linked.append(entry)
+    elif "Done" in labels:
+        done_label.append((iid, title, labels))
+
+print("=== Post-Merge Issue Audit ===")
+print("Project: %s" % project)
+print("Open issues: %d (complete; %s page(s))" % (len(open_issues), issues_pages))
+print("Merged MRs: %d (complete; %s page(s))" % (len(merged_mrs), mrs_pages))
+print("Linkage sources: GitLab closes_issues (authoritative, %s MR(s) cross-checked) + explicit" % checked_count)
+print("                 Refs/References/Part-of/Related-to, issue URLs, and branch IIDs")
+print("Linked MR candidates: %s merged MR(s) reference an open issue" % candidate_count)
 print()
 
-if orphans:
-    print(f'[ACTION] {len(orphans)} issue(s) still OPEN but linked MR was MERGED — close them:')
-    print(f'{\"IID\":<6} | {\"Title\":<45} | {\"Labels\":<25} | Closed By MR')
-    print('-' * 110)
-    for iid, title, labels, mr_info in orphans:
-        label_str = ','.join(labels)[:25]
-        print(f'{iid:<6} | {title[:45]:<45} | {label_str:<25} | {mr_info}')
+if closed_linked:
+    print("[ACTION] %d issue(s) CLOSED BY a merged MR (authoritative) but still OPEN — close them:" % len(closed_linked))
+    print("%-6s | %-40s | %-20s | %s" % ("IID", "Title", "Labels", "Merged MR(s)"))
+    print("-" * 112)
+    for iid, title, labels, mrs in closed_linked:
+        print("%-6d | %-40s | %-20s | %s" % (iid, title[:40], ",".join(labels)[:20], mrs))
     print()
+
+if ref_linked:
+    print("[REVIEW] %d issue(s) REFERENCE-linked to a merged MR (Refs/Part-of/branch) — verify the" % len(ref_linked))
+    print("         work is complete, then close if landed. These are NOT proven close relations:")
+    print("%-6s | %-40s | %-20s | %s" % ("IID", "Title", "Labels", "Merged MR(s)"))
+    print("-" * 112)
+    for iid, title, labels, mrs in ref_linked:
+        print("%-6d | %-40s | %-20s | %s" % (iid, title[:40], ",".join(labels)[:20], mrs))
+    print()
+
+if done_label:
+    print("[ACTION] %d issue(s) with Done label but still OPEN — close them:" % len(done_label))
+    print("%-6s | %-45s | %s" % ("IID", "Title", "Labels"))
+    print("-" * 85)
+    for iid, title, labels in done_label:
+        print("%-6d | %-45s | %s" % (iid, title[:45], ",".join(labels)[:25]))
+    print()
+
+definitive = len(closed_linked) + len(done_label)
+if definitive > 0:
+    print("[SUMMARY] %d issue(s) should be closed now:" % definitive)
+    for iid, _, _, _ in closed_linked:
+        print("  oelite-gitlab.sh issue-status %s %d emma closed" % (project, iid))
+    for iid, _, _ in done_label:
+        print("  oelite-gitlab.sh issue-status %s %d emma closed" % (project, iid))
 else:
-    print('[OK] No orphaned open issues found (all linked MRs have their issues closed).')
-    print()
+    print("[SUMMARY] No issue is proven closed-by-merged-MR and no open issue carries the Done label.")
+if ref_linked:
+    print("          %d reference-linked issue(s) above need manual verification before closure." % len(ref_linked))
+print()
+print("[SCOPE] Checked every open issue against every merged MR in this project: no per_page window,")
+print("        no keyword-only Closes filter. closes = GitLab closes_issues (extends the text scan);")
+print("        refs = explicit reference phrasing (Refs/Part-of/issue URLs/branch IIDs).")
+' "$open_json" "$merged_json" "$closes_file" "$project_path" "$issues_pages" "$mrs_pages" "$candidate_count" "$checked_count"; then
+    rm -rf "$work_dir"
+    echo "[ERROR] Audit report generation failed." >&2
+    return 1
+  fi
 
-if done_label_issues:
-    print(f'[ACTION] {len(done_label_issues)} issue(s) with Done label but still OPEN — close them:')
-    print(f'{\"IID\":<6} | {\"Title\":<45} | {\"Labels\":<25}')
-    print('-' * 85)
-    for iid, title, labels in done_label_issues:
-        label_str = ','.join(labels)[:25]
-        print(f'{iid:<6} | {title[:45]:<45} | {label_str:<25}')
-    print()
-
-total_action = len(orphans) + len(done_label_issues)
-if total_action > 0:
-    print(f'[SUMMARY] {total_action} issue(s) need closure. Run:')
-    for iid, _, _, _ in orphans:
-        print(f'  oelite-gitlab.sh issue-status $project_path {iid} emma closed')
-    for iid, _, _ in done_label_issues:
-        print(f'  oelite-gitlab.sh issue-status $project_path {iid} emma closed')
-else:
-    print('[SUMMARY] All clear — no action needed.')
-"
-
-  rm -f "$tmp_issues" "$tmp_mrs"
+  rm -rf "$work_dir"
 }
 
 cmd_sync() {
@@ -10349,8 +10705,13 @@ COMMANDS:
     Example: oelite-gitlab.sh mr-close uranus/origin-auth 15 emma
 
   issue-audit <project-path>
-    List issues still open whose linked MRs were merged.
-    Used for post-merge audit to catch orphaned open issues.
+    List issues still open whose linked MRs were merged (#230).
+    Paginates the open-issue and merged-MR scans to completion (no per_page
+    window; loud [AUDIT-OVERFLOW] and a nonzero exit if ever capped). Linkage
+    uses GitLab closes_issues (authoritative) plus explicit Refs/Part-of/issue-URL
+    and branch-IID references; closings are [ACTION], reference-only links are
+    [REVIEW]. Bare in-prose #N mentions are not treated as linkage. Also flags
+    open issues carrying the Done label. Used for post-merge audit.
     Example: oelite-gitlab.sh issue-audit oelite/uranus/origin-auth
 
   mr-check-eligible <project-path>
