@@ -3010,9 +3010,16 @@ cmd_mr_comment() {
     # vocabulary the merge gate will classify it as an out-of-roster verdict and
     # refuse `verdict_unknown_reviewer` until the note is edited. Warn here, at
     # the cheapest moment to correct, but do NOT block — engineering
-    # assessments must remain postable. The scan reuses the gate's own grammar
-    # (`mr_merge_verdict_gate --scan-body`), so the token set can never drift.
-    if [[ " grace maya olivia marcus emma felix " != *" $agent "* ]]; then
+    # assessments must remain postable. BOTH inputs are read from the gate
+    # itself, so neither can drift from the merge gate: roster membership via
+    # `--is-roster` (the Python ROSTER set is the single source of truth; there
+    # is NO shell copy of the reviewer names here) and the token grammar via
+    # `--scan-body`. The guard is best-effort and non-blocking: a probe failure
+    # (python missing, script path wrong, odd identity) degrades to
+    # out-of-roster/warn-or-silence, never an error that aborts the post.
+    local is_roster_member
+    is_roster_member=$(mr_merge_verdict_gate --is-roster "$agent" 2>/dev/null) || is_roster_member=""
+    if [[ "$is_roster_member" != "1" ]]; then
       local scan_file scan_tokens scan_tokens_inline
       scan_file=$(mktemp) || scan_file=""
       if [[ -n "$scan_file" ]]; then
@@ -3021,7 +3028,7 @@ cmd_mr_comment() {
         rm -f "$scan_file"
         if [[ -n "$scan_tokens" ]]; then
           scan_tokens_inline=$(printf '%s' "$scan_tokens" | tr '\n' '/' | sed 's:/$::')
-          echo "[WARN] Note $note_id was posted by '$agent', who is NOT on the verdict reviewer roster (grace/maya/olivia/marcus/emma/felix), but the body carries verdict vocabulary ($scan_tokens_inline). The merge gate will classify it as an out-of-roster verdict and refuse the merge with verdict_unknown_reviewer (fail closed) until the note is edited. The post was NOT blocked. Remedy (keep the engineering assessment, remove only the verdict statement): oelite-gitlab.sh mr-note-edit <project-path> $mr_iid $agent $note_id '<body without the verdict statement>' — no note deletion, no history rewrite; the roster verdicts then govern." >&2
+          echo "[WARN] Note $note_id was posted by '$agent', who is NOT on the §1.9.5 verdict reviewer roster (membership is resolved from the merge gate itself, not a shell copy of the names). The body carries verdict vocabulary ($scan_tokens_inline), so the merge gate will classify it as an out-of-roster verdict and refuse the merge with verdict_unknown_reviewer (fail closed) until the note is edited. The post was NOT blocked. Remedy (keep the engineering assessment, remove only the verdict statement): oelite-gitlab.sh mr-note-edit <project-path> $mr_iid $agent $note_id '<body without the verdict statement>' — no note deletion, no history rewrite; the roster verdicts then govern." >&2
         fi
       fi
     fi
@@ -6768,7 +6775,11 @@ reject_merge_deletion() {
 # (#235) is a read-only preflight used by the `mr-comment` post-time warning: it
 # prints the distinct verdict token(s) the SAME grammar would classify a body as,
 # or nothing for a body with no verdict vocabulary. It never refuses and never
-# evaluates consent.
+# evaluates consent. `--is-roster <agent>` (#235, Grace !273 136696) is the
+# companion read-only probe: it prints `1` when the normalised identity is in the
+# gate's own ROSTER and `0` otherwise (empty/unknown included), always exits 0,
+# so the warning's roster decision is derived from the single source above rather
+# than a second shell copy of the names. Both probes are best-effort.
 #
 # Output: `PROCEED` (optionally followed by one `SELF_VERDICT <note-id>
 # <reviewer> <token>` line per excluded self-author verdict, #196), or
@@ -7246,6 +7257,18 @@ def scan_body(path):
         print(token)
 
 
+def is_roster(agent):
+    """#235 roster single-source probe (Grace !273 136696). Prints `1` when the
+    normalised identity is a member of the authoritative ROSTER, `0` otherwise --
+    including an empty, unknown or unresolvable value. Always exits 0: this is a
+    read-only membership probe for the `mr-comment` post-time warning, so a
+    missing or odd value must degrade the guard (warn if the body carries
+    vocabulary), never abort the caller's post. It reads no notes and mutates no
+    state, and it introduces no second copy of the roster -- ROSTER above is the
+    only list of reviewer names."""
+    print("1" if normalize_username(agent) in ROSTER else "0")
+
+
 def main():
     args = sys.argv[1:]
     if args and args[0] == "--page-count":
@@ -7253,6 +7276,9 @@ def main():
         return
     if args and args[0] == "--scan-body":
         scan_body(args[1])
+        return
+    if args and args[0] == "--is-roster":
+        is_roster(args[1] if len(args) > 1 else "")
         return
     # Condition C (#196, Emma 130446): disclosure-only mode for `mr-status`.
     self_verdicts_only = False

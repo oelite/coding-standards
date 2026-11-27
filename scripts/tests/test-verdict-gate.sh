@@ -3363,6 +3363,59 @@ else
   fail "E235-6 got rc=$E235_RC out=$E235_OUT"
 fi
 
+# E235-5b: another roster member (felix) with verdict vocabulary also stays silent.
+# This sub-case is the one the ROSTER mutation below flips, proving the warning
+# follows the Python roster and not a shell copy.
+E235_RC=0
+E235_OUT=$(cmd_mr_comment oelite/test/project 999 felix $'Peer review complete.\n\n## PASS' 2>&1) || E235_RC=$?
+if [[ $E235_RC -eq 0 && "$E235_OUT" == *"[OK] Comment posted"* && "$E235_OUT" != *"[WARN]"* ]]; then
+  pass "E235-5b roster member felix with verdict token does NOT warn"
+else
+  fail "E235-5b got rc=$E235_RC out=$E235_OUT"
+fi
+
+# E235-7 (#235, Grace !273 136696): the read-only --is-roster probe is the single
+# source of roster membership. It returns 1 for roster identities (role or
+# username form) and 0 for non-roster / empty / unknown values, and always exits 0
+# (best-effort; never aborts a caller).
+E235_ISROSTER_RC=0
+E235_ISROSTER=$(mr_merge_verdict_gate --is-roster grace 2>/dev/null) || E235_ISROSTER_RC=$?
+E235_ISROSTER_FELIX=$(mr_merge_verdict_gate --is-roster felix 2>/dev/null) || E235_ISROSTER_RC=$?
+E235_ISROSTER_USER=$(mr_merge_verdict_gate --is-roster grace.phanes 2>/dev/null) || E235_ISROSTER_RC=$?
+E235_ISROSTER_OUT=$(mr_merge_verdict_gate --is-roster sophia 2>/dev/null) || E235_ISROSTER_RC=$?
+E235_ISROSTER_EMPTY=$(mr_merge_verdict_gate --is-roster "" 2>/dev/null) || E235_ISROSTER_RC=$?
+if [[ $E235_ISROSTER_RC -eq 0 && "$E235_ISROSTER" == "1" && "$E235_ISROSTER_FELIX" == "1" &&
+      "$E235_ISROSTER_USER" == "1" && "$E235_ISROSTER_OUT" == "0" && "$E235_ISROSTER_EMPTY" == "0" ]]; then
+  pass "E235-7 --is-roster probe: roster members=1 (grace/felix/grace.phanes), non-roster/empty=0, exit 0"
+else
+  fail "E235-7 --is-roster rc=$E235_ISROSTER_RC grace=$E235_ISROSTER felix=$E235_ISROSTER_FELIX user=$E235_ISROSTER_USER sophia=$E235_ISROSTER_OUT empty=$E235_ISROSTER_EMPTY"
+fi
+
+# E235-8 (#235, Grace !273 136696): the post-time warning derives roster
+# membership from the gate (no second shell copy of the reviewer names). A
+# reintroduced literal — e.g. `[[ " grace maya ... felix " != *" $agent "* ]]` or
+# any name enumeration inside cmd_mr_comment — fails this static check.
+E235_FN=$(awk '/^cmd_mr_comment\(\) \{/{flag=1} flag{print} flag && /^\}$/{exit}' "$WRAPPER")
+if [[ -n "$E235_FN" ]] && grep -q -- '--is-roster' <<< "$E235_FN" &&
+   ! grep -qE '\b(grace|maya|olivia|marcus|emma|felix)\b' <<< "$E235_FN"; then
+  pass "E235-8 cmd_mr_comment has NO shell roster literal; membership comes from --is-roster"
+else
+  fail "E235-8 shell roster copy present or --is-roster missing in cmd_mr_comment"
+fi
+
+# E235-9 (#235, Grace !273 136696): the guard is best-effort and non-blocking. If
+# the gate probe fails (python missing, path wrong), the post still succeeds and
+# the warning degrades to silence — never an error that aborts mr-comment.
+mr_merge_verdict_gate() { return 1; }
+E235_RC=0
+E235_OUT=$(cmd_mr_comment oelite/test/project 999 sophia $'Peer review complete.\n\n## PASS' 2>&1) || E235_RC=$?
+unfunction mr_merge_verdict_gate
+if [[ $E235_RC -eq 0 && "$E235_OUT" == *"[OK] Comment posted"* && "$E235_OUT" != *"[WARN]"* ]]; then
+  pass "E235-9 gate probe failure degrades to silence; post succeeds (not blocked)"
+else
+  fail "E235-9 got rc=$E235_RC out=$E235_OUT"
+fi
+
 print ""
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
