@@ -2427,6 +2427,111 @@ fi
 
 unset -f api_put api_get get_pat 2>/dev/null || true
 
+# ────────────────────────────────────────────────────────────────────
+print "\nTEST 58 (#220): feature-branch upstream and push policy fail closed"
+# The #220 incident: a feature branch tracking develop plus an ambient
+# push.default=tracking routed bare `git push` (and even `git push -u origin
+# <branch>` on a local-tracking upstream) to the protected develop branch.
+# Pins:
+#   1. worktree-create leaves a NEW feature branch with NO upstream at all
+#      (never origin/develop), even with branch.autoSetupMerge=always.
+#   2. The worktree-scoped push.default=nothing overrides an ambient
+#      push.default=tracking; the repository-level config is untouched.
+#   3. A bare `git push` in the worktree fails closed; develop is unchanged.
+#   4. The documented explicit flow (`git push origin <branch>`) still works.
+#   5. A poisoned local-tracking upstream (what `git worktree add -b` records
+#      under autoSetupMerge=always) is re-pointed by -u to origin/<branch>,
+#      never origin/develop, under the worktree-scoped nothing policy.
+#   6. A pre-existing branch that already tracks origin/develop is refused
+#      fail-closed at creation; its configuration is preserved untouched.
+fixture220="$TMPROOT/upstream220"
+mkdir -p "$fixture220"
+git init -q -b develop "$fixture220/origin"
+git -C "$fixture220/origin" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm base --allow-empty
+git clone -q --local "$fixture220/origin" "$fixture220/checkout"
+# Mirror the real-world ambient state that made #220 dangerous.
+git -C "$fixture220/checkout" config push.default tracking
+git -C "$fixture220/checkout" config branch.autoSetupMerge always
+branch220=feature/220-upstream
+wt220="$fixture220/checkout/.worktrees/ethan-220"
+origin220="$fixture220/origin"
+create_fixture220() { (cd "$fixture220/checkout" && cmd_worktree_create ethan "$1" --issue "$2"); }
+
+RC=0; OUT220=$(create_fixture220 "$branch220" 220 2>&1) || RC=$?
+if [[ $RC == 0 && -d "$wt220" ]]; then
+  pass 'worktree-create succeeds under ambient push.default=tracking'
+else
+  fail "worktree-create under ambient tracking failed (rc=$RC): $OUT220"
+fi
+
+if [[ -z "$(git -C "$wt220" rev-parse --abbrev-ref "$branch220@{upstream}" 2>/dev/null)" &&
+      -z "$(git -C "$wt220" config --get "branch.$branch220.merge" 2>/dev/null)" &&
+      -z "$(git -C "$wt220" config --get "branch.$branch220.remote" 2>/dev/null)" ]]; then
+  pass 'new feature branch has NO upstream (never origin/develop)'
+else
+  fail "new branch inherited an upstream: merge=$(git -C "$wt220" config --get "branch.$branch220.merge" 2>/dev/null || echo none)"
+fi
+
+if [[ "$(git -C "$wt220" config --worktree --get push.default 2>/dev/null)" == nothing &&
+      "$(git -C "$wt220" config --get push.default 2>/dev/null)" == nothing &&
+      "$(git -C "$fixture220/checkout" config --get push.default 2>/dev/null)" == tracking ]]; then
+  pass 'worktree-scoped push.default=nothing overrides ambient tracking; repository config untouched'
+else
+  fail "push.default policy wrong (worktree=$(git -C "$wt220" config --worktree --get push.default 2>/dev/null || echo none), effective=$(git -C "$wt220" config --get push.default 2>/dev/null || echo none), repo=$(git -C "$fixture220/checkout" config --get push.default 2>/dev/null || echo none))"
+fi
+
+dev_sha_before220=$(git -C "$origin220" rev-parse refs/heads/develop)
+RC=0; OUT220=$(git -C "$wt220" push 2>&1) || RC=$?
+if [[ $RC != 0 && "$OUT220" == *'push.default is "nothing"'* &&
+      "$(git -C "$origin220" rev-parse refs/heads/develop)" == "$dev_sha_before220" ]]; then
+  pass 'bare push in the worktree fails closed; develop is unchanged'
+else
+  fail "bare push did not fail closed (rc=$RC, out=$OUT220)"
+fi
+
+RC=0; OUT220=$(git -C "$wt220" push origin "$branch220" 2>&1) || RC=$?
+if [[ $RC == 0 && "$OUT220" == *"[new branch]"*"$branch220"* ]] &&
+   git -C "$origin220" show-ref --verify --quiet "refs/heads/$branch220" &&
+   [[ "$(git -C "$origin220" rev-parse refs/heads/develop)" == "$dev_sha_before220" ]]; then
+  pass 'explicit git push origin <branch> publishes the feature branch; develop untouched'
+else
+  fail "explicit feature push broken (rc=$RC): $OUT220"
+fi
+
+# Poisoned-upstream defusal: `git worktree add -b` under autoSetupMerge=always
+# records a LOCAL-tracking upstream (remote=., merge=refs/heads/develop). With
+# an ambient push.default=tracking, `git push -u origin <branch>` re-pointed
+# that upstream at origin/develop (#220). Under the worktree-scoped nothing
+# policy, -u must resolve to origin/<branch> instead.
+git -C "$fixture220/checkout" config extensions.worktreeConfig true 2>/dev/null || true
+git -C "$fixture220/checkout" worktree add -q -b feature/220-poisoned "$fixture220/checkout/.worktrees/ethan-220b" 2>/dev/null || true
+wt220b="$fixture220/checkout/.worktrees/ethan-220b"
+if [[ "$(git -C "$wt220b" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)" == develop ]]; then
+  pass 'poisoning fixture reproduces the local-tracking develop upstream'
+else
+  fail "poisoned-upstream fixture missing (upstream=$(git -C "$wt220b" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null || echo none))"
+fi
+git -C "$wt220b" config --worktree push.default nothing 2>/dev/null || true
+RC=0; OUT220=$(git -C "$wt220b" push -u origin feature/220-poisoned 2>&1) || RC=$?
+if [[ "$(git -C "$fixture220/checkout" config --get branch.feature/220-poisoned.remote 2>/dev/null)" == origin &&
+      "$(git -C "$fixture220/checkout" config --get branch.feature/220-poisoned.merge 2>/dev/null)" == refs/heads/feature/220-poisoned ]]; then
+  pass '-u re-points a poisoned local-tracking upstream to origin/<branch>, never origin/develop'
+else
+  fail "poisoned -u misresolved (remote=$(git -C "$fixture220/checkout" config --get branch.feature/220-poisoned.remote 2>/dev/null || echo none), merge=$(git -C "$fixture220/checkout" config --get branch.feature/220-poisoned.merge 2>/dev/null || echo none), rc=$RC): $OUT220"
+fi
+
+# A pre-existing branch already tracking origin/develop (the legacy #220 shape)
+# must be refused at creation, with its configuration preserved untouched.
+git -C "$fixture220/checkout" branch --track feature/220-legacy origin/develop 2>/dev/null || true
+wt220l="$fixture220/checkout/.worktrees/ethan-222"
+RC=0; OUT220=$(create_fixture220 feature/220-legacy 222 2>&1) || RC=$?
+if [[ $RC == 1 && "$OUT220" == *'expected exactly one origin/feature/220-legacy tracking pair'* &&
+      "$OUT220" == *'[INCOMPLETE]'*"$wt220l"* &&
+      "$(git -C "$fixture220/checkout" config --get branch.feature/220-legacy.merge 2>/dev/null)" == refs/heads/develop ]]; then
+  pass 'legacy develop-tracking branch is refused fail-closed and preserved for reconciliation'
+else
+  fail "legacy develop-tracking branch not refused (rc=$RC): $OUT220"
+fi
 
 print ""
 print "════════════════════════════════════"

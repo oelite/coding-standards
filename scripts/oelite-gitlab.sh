@@ -2066,6 +2066,21 @@ cmd_worktree_create() {
     return 1
   fi
 
+  # #220: pin the push policy to the worktree itself. A bare `git push` in an
+  # agent worktree must fail closed instead of resolving through an inherited or
+  # later-poisoned upstream. `branch.autoSetupMerge=always` makes `git worktree
+  # add -b` / `git checkout -b` record a local-tracking upstream (remote=.,
+  # merge=refs/heads/develop); with an ambient push.default=tracking,
+  # `git push -u origin <branch>` then re-points that upstream at origin/develop
+  # (the #220 misroute). push.default=nothing resolves -u to origin/<branch>,
+  # keeps every push destination explicit (`git push origin <branch>` and
+  # `git push -u origin <branch>` still work), and never rewrites the
+  # repository- or user-level configuration.
+  if ! git -C "$wt_path" config --worktree push.default nothing; then
+    report_incomplete_worktree_setup "$wt_path" "could not set worktree-scoped push.default=nothing" "$branch"
+    return 1
+  fi
+
   local owner_name owner_email
   if ! owner_name=$(get_agent_name "$owner") || ! owner_email=$(get_agent_email "$owner") ||
      [[ -z "$owner_name" || -z "$owner_email" ]] ||
@@ -2144,7 +2159,7 @@ CREATED_AT=$created_at"
   # A tracked `.git-worktree-owner` is repository content the wrapper must not
   # overwrite, so it is excluded from the equality check; the worktree-scoped
   # owner identity below is verified in both cases.
-  local identity_name identity_email owner_metadata_verified=true
+  local identity_name identity_email owner_metadata_verified=true push_mode
   if [[ "$owner_metadata_tracked" != true ]]; then
     if [[ -L "$wt_path/.git-worktree-owner" || ! -f "$wt_path/.git-worktree-owner" ]] ||
        ! cmp -s "$wt_path/.git-worktree-owner" <(print -r -- "$owner"); then
@@ -2156,6 +2171,7 @@ CREATED_AT=$created_at"
      ! cmp -s "$wt_path/.oe-scope" <(print -r -- "$scope_content") ||
      ! identity_name=$(git -C "$wt_path" config -z --get user.name) || [[ "$identity_name" != "$owner_name"$'\0' ]] ||
      ! identity_email=$(git -C "$wt_path" config -z --get user.email) || [[ "$identity_email" != "$owner_email"$'\0' ]] ||
+     ! push_mode=$(git -C "$wt_path" config -z --get push.default) || [[ "$push_mode" != nothing$'\0' ]] ||
      ! grep -Fxq '.oe-scope' "$wt_path/.gitignore"; then
     report_incomplete_worktree_setup "$wt_path" "final metadata verification failed" "$branch"
     return 1
