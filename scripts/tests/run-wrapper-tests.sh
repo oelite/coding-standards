@@ -2452,7 +2452,7 @@ git clone -q --local "$fixture220/origin" "$fixture220/checkout"
 # Mirror the real-world ambient state that made #220 dangerous.
 git -C "$fixture220/checkout" config push.default tracking
 git -C "$fixture220/checkout" config branch.autoSetupMerge always
-branch220=feature/220-no-develop-upstream
+branch220=feature/220-upstream
 wt220="$fixture220/checkout/.worktrees/ethan-220"
 origin220="$fixture220/origin"
 create_fixture220() { (cd "$fixture220/checkout" && cmd_worktree_create ethan "$1" --issue "$2"); }
