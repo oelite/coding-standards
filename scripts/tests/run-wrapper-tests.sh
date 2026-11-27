@@ -2353,7 +2353,80 @@ else
   fail "message precision regression: $AUDIT_OUT"
 fi
 
+# ── #230 defect-1 pins: authoritative closes_issues EXTENDS the text scan ──
+
+# Case 1: comma-form "Closes #1, #2" (GitLab's documented multi-close syntax),
+# both issues open. Both must be reported under [ACTION], not just the first.
+AUDIT_OPEN_ISSUES_DF1='[{"iid":1,"title":"One","labels":[]},{"iid":2,"title":"Two","labels":[]}]'
+AUDIT_MRS_DF1='[{"iid":7001,"title":"comma close","description":"Closes #1, #2","source_branch":"feature/comma"}]'
+AUDIT_CLOSES_DF1='[{"iid":1},{"iid":2}]'
+AUDIT_CLOSES_CALLS_DF1="$TMPROOT/audit-closes-df1.txt"; : > "$AUDIT_CLOSES_CALLS_DF1"
+api_get() {
+  _API_HEADERS=""
+  case "${1:-}" in
+    *closes_issues*)
+      print -r -- "$1" >> "$AUDIT_CLOSES_CALLS_DF1"
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_CLOSES_DF1" ;;
+    *issues*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES_DF1" ;;
+    *merge_requests*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_DF1" ;;
+    *)
+      _API_STATUS=404; _API_RESPONSE='{}' ;;
+  esac
+}
+RC=0
+AUDIT_OUT_DF1="$(cmd_issue_audit oelite/x/y 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && "$AUDIT_OUT_DF1" == *'[ACTION] 2 issue(s) CLOSED BY a merged MR'* && "$AUDIT_OUT_DF1" == *'One'* && "$AUDIT_OUT_DF1" == *'Two'* ]]; then
+  pass 'comma-form "Closes #1, #2": both open issues reported (authoritative extends text scan)'
+else
+  fail "comma-form both-open not both reported (rc=$RC): $AUDIT_OUT_DF1"
+fi
+
+# Case 2: same comma form, but #1 is already closed (#2 open). The open issue
+# must still be reported; the MR is still a candidate because of the closing kw.
+AUDIT_OPEN_ISSUES_DF2='[{"iid":2,"title":"Two","labels":[]}]'
+AUDIT_MRS_DF2='[{"iid":7002,"title":"comma close","description":"Closes #1, #2","source_branch":"feature/comma"}]'
+AUDIT_CLOSES_DF2='[{"iid":1},{"iid":2}]'
+AUDIT_CLOSES_CALLS_DF2="$TMPROOT/audit-closes-df2.txt"; : > "$AUDIT_CLOSES_CALLS_DF2"
+api_get() {
+  _API_HEADERS=""
+  case "${1:-}" in
+    *closes_issues*)
+      print -r -- "$1" >> "$AUDIT_CLOSES_CALLS_DF2"
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_CLOSES_DF2" ;;
+    *issues*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES_DF2" ;;
+    *merge_requests*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_DF2" ;;
+    *)
+      _API_STATUS=404; _API_RESPONSE='{}' ;;
+  esac
+}
+RC=0
+AUDIT_OUT_DF2="$(cmd_issue_audit oelite/x/y 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && "$AUDIT_OUT_DF2" == *'[ACTION] 1 issue(s) CLOSED BY a merged MR'* && "$AUDIT_OUT_DF2" == *'Two'* && "$AUDIT_OUT_DF2" != *'One'* ]]; then
+  pass 'comma-form with one closed: open issue still reported (authoritative extends)'
+else
+  fail "comma-form one-closed case wrong (rc=$RC): $AUDIT_OUT_DF2"
+fi
+
+# ── #230 defect-2 pin: fetch failure propagates an accurate status + non-zero rc ──
+api_get() {
+  _API_HEADERS=""
+  _API_STATUS=404
+  _API_RESPONSE='{"message":"404 Not found"}'
+}
+RC=0
+AUDIT_OUT_DF3="$(cmd_issue_audit oelite/x/y 2>&1)" || RC=$?
+if [[ ${RC:-0} -ne 0 && "$AUDIT_OUT_DF3" == *'Failed to fetch open issues (HTTP 404)'* && "$AUDIT_OUT_DF3" != *'AUDIT_FETCH_ERROR'* && "$AUDIT_OUT_DF3" != *'(HTTP unknown)'* ]]; then
+  pass 'fetch failure: accurate HTTP status in message, non-zero rc, no partial report'
+else
+  fail "fetch-failure propagation broken (rc=$RC): $AUDIT_OUT_DF3"
+fi
+
 unset -f api_put api_get get_pat 2>/dev/null || true
+
 
 print ""
 print "════════════════════════════════════"

@@ -8064,31 +8064,34 @@ print(len(data) if isinstance(data, list) else -1)
 }
 
 # Fetch a project collection page by page into "$3/page-N.json", following
-# offset pagination until a short page is returned. Echoes "<pages> <total>
-# <overflow>": overflow=1 when the AUDIT_PAGE_CAP ceiling was reached with a
-# full final page (truncated evidence — the caller fails closed). Returns
-# non-zero on any transport/HTTP/malformed failure, setting AUDIT_FETCH_ERROR.
+# offset pagination until a short page is returned. On success echoes
+# "<pages> <total> <overflow>": overflow=1 when the AUDIT_PAGE_CAP ceiling was
+# reached with a full final page (truncated evidence — the caller fails closed).
+# On any transport/HTTP/malformed failure echoes "ERR <status|malformed>" and
+# returns non-zero. The status travels in the RESULT STRING, not a shell
+# variable: the caller invokes this inside $( ... ), so variables set here
+# never reach the parent shell (#230 defect 2) and the caller parses the status
+# out of the captured value instead.
 audit_fetch_paginated() {
   local base_endpoint="$1" pat="$2" out_dir="$3"
   local page=1 total=0 pages=0 count overflow=0
-  AUDIT_FETCH_ERROR=""
   while (( page <= AUDIT_PAGE_CAP )); do
     if ! api_get "$base_endpoint&per_page=$AUDIT_PAGE_SIZE&page=$page" "$pat"; then
-      AUDIT_FETCH_ERROR="$_API_STATUS"
+      print -r -- "ERR ${_API_STATUS:-000}"
       return 1
     fi
     if [[ "$_API_STATUS" != "200" ]]; then
-      AUDIT_FETCH_ERROR="$_API_STATUS"
+      print -r -- "ERR $_API_STATUS"
       return 1
     fi
     printf '%s' "$_API_RESPONSE" > "$out_dir/page-$page.json"
+    # Count every page actually fetched, so an empty collection reports the
+    # one request it made instead of "0 page(s)".
+    pages=$(( pages + 1 ))
     count=$(audit_page_count "$_API_RESPONSE")
     if [[ ! "$count" =~ ^[0-9]+$ ]]; then
-      AUDIT_FETCH_ERROR="malformed"
+      print -r -- "ERR malformed"
       return 1
-    fi
-    if (( count > 0 )); then
-      pages=$(( pages + 1 ))
     fi
     total=$(( total + count ))
     if (( count < AUDIT_PAGE_SIZE )); then
@@ -8145,11 +8148,18 @@ cmd_issue_audit() {
   local closes_file="$work_dir/closes.txt"
 
   # ── Open issues: paginate to completion ──
-  local issues_result issues_pages issues_total issues_overflow
-  if ! issues_result=$(audit_fetch_paginated "/projects/$encoded_path/issues?scope=all&state=opened" "$pat" "$issues_dir"); then
+  local issues_result issues_rc=0 issues_pages issues_total issues_overflow fetch_status
+  # The fetch status travels inside the captured result ("ERR <status>"), never
+  # through a variable set inside the $( ... ) subshell (#230 defect 2).
+  issues_result=$(audit_fetch_paginated "/projects/$encoded_path/issues?scope=all&state=opened" "$pat" "$issues_dir") || issues_rc=$?
+  if (( issues_rc != 0 )); then
+    fetch_status="${issues_result#ERR }"
+    if [[ "$fetch_status" == "$issues_result" || -z "$fetch_status" ]]; then
+      fetch_status="unknown"
+    fi
     rm -rf "$work_dir"
-    echo "[ERROR] Failed to fetch open issues (HTTP ${AUDIT_FETCH_ERROR:-unknown})" >&2
-    api_error_hint "$AUDIT_FETCH_ERROR" "$project_path"
+    echo "[ERROR] Failed to fetch open issues (HTTP $fetch_status)" >&2
+    api_error_hint "$fetch_status" "$project_path"
     return 1
   fi
   issues_pages="${issues_result[(ws: :)1]}"
@@ -8167,11 +8177,16 @@ cmd_issue_audit() {
   fi
 
   # ── Merged MRs: paginate to completion ──
-  local mrs_result mrs_pages mrs_total mrs_overflow
-  if ! mrs_result=$(audit_fetch_paginated "/projects/$encoded_path/merge_requests?scope=all&state=merged" "$pat" "$mrs_dir"); then
+  local mrs_result mrs_rc=0 mrs_pages mrs_total mrs_overflow
+  mrs_result=$(audit_fetch_paginated "/projects/$encoded_path/merge_requests?scope=all&state=merged" "$pat" "$mrs_dir") || mrs_rc=$?
+  if (( mrs_rc != 0 )); then
+    fetch_status="${mrs_result#ERR }"
+    if [[ "$fetch_status" == "$mrs_result" || -z "$fetch_status" ]]; then
+      fetch_status="unknown"
+    fi
     rm -rf "$work_dir"
-    echo "[ERROR] Failed to fetch merged MRs (HTTP ${AUDIT_FETCH_ERROR:-unknown})" >&2
-    api_error_hint "$AUDIT_FETCH_ERROR" "$project_path"
+    echo "[ERROR] Failed to fetch merged MRs (HTTP $fetch_status)" >&2
+    api_error_hint "$fetch_status" "$project_path"
     return 1
   fi
   mrs_pages="${mrs_result[(ws: :)1]}"
@@ -8188,11 +8203,13 @@ cmd_issue_audit() {
     return 1
   fi
 
-  # ── Pass 1: candidate merged MRs (explicitly link an open issue) ──
-  # Emits 'mr_iid <closing_flag>' per merged MR that links an open issue.
-  # closing_flag=1 means a closing keyword referenced an open issue, so the
-  # authoritative closes_issues relation is cross-checked for that MR only.
-  # This bounds the API calls to MRs that can actually carry a close relation.
+  # ── Pass 1: candidate merged MRs for the authoritative cross-check ──
+  # Emits 'mr_iid <closing_flag>' per linkage candidate. closing_flag=1 means
+  # the text carries a closing keyword: the authoritative closes_issues relation
+  # is queried for that MR even when the text only names closed issues, because
+  # the relation can name an OPEN issue the text scan did not produce (e.g. the
+  # comma form Closes #1, #2). Refs-only MRs naming an open issue are candidates
+  # with flag 0 (no query needed).
   if ! python3 -c '
 import json, re, sys
 open_path, merged_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -8238,8 +8255,10 @@ def scan_mr(mr):
     branch = mr.get("source_branch") or ""
     for match in BRANCH_RE.finditer(branch):
         linked.add(int(match.group(1)))
-    closing &= open_iids
-    linked = (linked & open_iids) | closing
+    # Return the RAW sets: the caller applies the open_iids filter, so a
+    # closing-keyword match on an already-closed issue can still trigger the
+    # closes_issues query (#230 defect 1: the authoritative relation must be
+    # able to EXTEND the text scan, e.g. the comma form Closes #1, #2).
     return closing, linked
 
 try:
@@ -8250,8 +8269,12 @@ try:
             iid = mr.get("iid")
             if not isinstance(iid, int):
                 continue
-            closing, linked = scan_mr(mr)
-            if linked:
+            closing, refs = scan_mr(mr)
+            # Candidacy: ANY closing-keyword match (regardless of issue state,
+            # because closes_issues may still name an OPEN issue the text scan
+            # did not produce) OR any explicit reference to an open issue.
+            open_refs = (refs | closing) & open_iids
+            if closing or open_refs:
                 handle.write("%d %d\n" % (iid, 1 if closing else 0))
 except Exception:
     sys.exit(3)
@@ -8388,8 +8411,10 @@ def scan_mr(mr):
     branch = mr.get("source_branch") or ""
     for match in BRANCH_RE.finditer(branch):
         linked.add(int(match.group(1)))
-    closing &= open_iids
-    linked = (linked & open_iids) | closing
+    # Return the RAW sets: the caller applies the open_iids filter, so a
+    # closing-keyword match on an already-closed issue can still trigger the
+    # closes_issues query (#230 defect 1: the authoritative relation must be
+    # able to EXTEND the text scan, e.g. the comma form Closes #1, #2).
     return closing, linked
 
 # issue_iid -> (set of merged MR iids, is_authoritative_close)
@@ -8402,7 +8427,10 @@ for mr in merged_mrs:
         continue
     closing, refs = scan_mr(mr)
     authoritative = closes_map.get(mr_iid, set())
-    for iid in refs:
+    # UNION, never intersect: an API-confirmed close must always reach the
+    # report even when the text regex missed the id (#230 defect 1).
+    linked_ids = ((refs | closing) & open_iids) | (authoritative & open_iids)
+    for iid in linked_ids:
         mrs, was_closing = linked.get(iid, (set(), False))
         mrs.add(mr_iid)
         linked[iid] = (mrs, was_closing or (iid in authoritative))
@@ -8474,7 +8502,8 @@ if ref_linked:
     print("          %d reference-linked issue(s) above need manual verification before closure." % len(ref_linked))
 print()
 print("[SCOPE] Checked every open issue against every merged MR in this project: no per_page window,")
-print("        no keyword-only Closes filter. closes = GitLab closes_issues; refs = explicit reference.")
+print("        no keyword-only Closes filter. closes = GitLab closes_issues (extends the text scan);")
+print("        refs = explicit reference phrasing (Refs/Part-of/issue URLs/branch IIDs).")
 ' "$open_json" "$merged_json" "$closes_file" "$project_path" "$issues_pages" "$mrs_pages" "$candidate_count" "$checked_count"; then
     rm -rf "$work_dir"
     echo "[ERROR] Audit report generation failed." >&2
