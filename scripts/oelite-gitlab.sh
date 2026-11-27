@@ -6686,9 +6686,24 @@ reject_merge_deletion() {
 #     exempts ONLY the WITHHELD_PHRASE prose branch: a bare HOLD/BLOCKED/
 #     CHANGES REQUESTED/CONDITIONAL line, a `Verdict:` statement, or any
 #     scoped verdict from the MR author still classifies and fails closed, and
-#     every other author is classified exactly as before. Without the flag
+#     every other author is classified exactly as before, with the #219
+#     non-roster prose exemption below. Without the flag
 #     (or with an unparseable author) the exemption is inert: the strict
 #     pre-#188 classification applies.
+#   * Non-roster technical prose (#219, precision fix): the WITHHELD_PHRASE
+#     prose branch ALSO yields no record for a note author who resolves, is
+#     NOT the MR author (a resolvable --mr-author is required, so the merge
+#     path always supplies one; inert without it) and sits outside the
+#     reviewer roster. "No approval, merge, or state change performed."
+#     (orion !307 note 130054) is ordinary implementer commentary, not
+#     reviewer consent: it can neither withhold nor consent and never refuses
+#     verdict_unknown_reviewer, and — creating no record — the evaluation
+#     automatically spans the author's whole note set (Emma #219 132318).
+#     The exemption is prose-only and mirrors #188: a leading-token line, a
+#     `Verdict:` statement (including a label whose tail is withheld prose)
+#     or any scoped verdict from a non-roster author still fails closed
+#     (verdict_unknown_reviewer), and a roster reviewer's prose still
+#     withholds (#222).
 #   * Latest note wins per reviewer (created_at, note-id tie-break); a mixed
 #     note (several distinct verdict tokens, or several records with
 #     inconsistent conditions/scope) is ambiguous and fails closed. Per-note
@@ -6965,7 +6980,7 @@ def pipeline_scoped_withhold(text):
     return False
 
 
-def verdicts_in(lines, author_is_mr_author=False):
+def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False):
     """Yield (token, sha, conditions, refusal) per verdict statement found in
     the note's (line, fenced) pairs. Bare `Verdict` labels consume the next
     non-empty line as the statement; inline code spans are masked with a
@@ -6975,6 +6990,14 @@ def verdicts_in(lines, author_is_mr_author=False):
     #188: when `author_is_mr_author` is set, the WITHHELD_PHRASE prose branch
     yields no record (the MR author's own status prose is not reviewer
     consent). Every other branch is unchanged.
+
+    #219: when `author_prose_exempt` is set, the same prose branch yields no
+    record for a NON-roster author who is not the MR author either — ordinary
+    technical commentary ("No approval, merge, or state change performed.",
+    orion !307 note 130054) is not reviewer consent and never refuses
+    verdict_unknown_reviewer. Explicit verdict forms (leading token,
+    `Verdict:` label, scope clause) are unaffected and still fail closed; a
+    roster reviewer's prose still withholds (#222).
 
     #190a (line anchoring): a CLEARING token only opens a verdict at the
     statement-leading position. Once a note has produced an explicit clean
@@ -7059,10 +7082,15 @@ def verdicts_in(lines, author_is_mr_author=False):
             # #188: the MR author's own status prose ("No approval or merge
             # action taken.") is NOT a consent record — an author cannot
             # approve their own MR, so nothing consent-bearing is lost by
-            # skipping this prose-only branch for that author. Any token-led
-            # or scoped verdict from the author still reaches the classifier
-            # and refuses exactly as before.
-            if not author_is_mr_author:
+            # skipping this prose-only branch for that author.
+            # #219: the same holds for a NON-roster author who is not the MR
+            # author — ordinary technical commentary ("No approval, merge, or
+            # state change performed.", orion !307 note 130054) is not
+            # reviewer consent. Token-led or scoped verdicts from either still
+            # reach the classifier and refuse exactly as before (the
+            # `Verdict:` label path below is exempted for the MR author only,
+            # #188), and a roster reviewer's prose still withholds (#222).
+            if not author_prose_exempt:
                 yield "HOLD", None, None, None
                 explicit_seen = True
             continue
@@ -7296,7 +7324,20 @@ def main():
         # other author (including a note author that cannot be resolved) is
         # classified strictly.
         author_is_mr_author = mr_author is not None and reviewer == mr_author
-        records = list(verdicts_in(lines, author_is_mr_author))
+        # #219: a NON-roster note author who is not the MR author gets the same
+        # prose-only exemption — implementer-role commentary ("No approval,
+        # merge, or state change performed.", orion !307 note 130054) is not
+        # consent evidence and never refuses verdict_unknown_reviewer.
+        # Provenance-guarded like #188: both the MR author and the note author
+        # must resolve (an unresolvable author leaves the exemption inert and
+        # classification strict), the note author must differ from the MR
+        # author, and must sit outside ROSTER — a roster reviewer's prose
+        # always classifies (#222). Explicit verdict forms (leading token,
+        # `Verdict:` label, scope clause) never reach this flag.
+        author_prose_exempt = author_is_mr_author or (
+            mr_author is not None and reviewer is not None
+            and reviewer not in ROSTER)
+        records = list(verdicts_in(lines, author_is_mr_author, author_prose_exempt))
         if not records:
             continue
         if author_is_mr_author and reviewer in ROSTER:
