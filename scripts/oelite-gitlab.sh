@@ -7152,6 +7152,29 @@ def durable(body):
     return False
 
 
+def withdrawal_after(ordered, reviewer, created, note_id):
+    """#233: True when a LATER note by the SAME author carries a valid §1.9.3
+    withdrawal marker (same strict `withdrawn()` grammar: line-anchored,
+    negation-free, retention-free, naming the retired token or whole-line
+    `[superseded]`).
+
+    Used ONLY for out-of-roster authors, whose LATEST STATE (not merely their
+    latest verdict-bearing note) governs the provenance refusal: a valid
+    withdrawal note retires the author's earlier verdict. Roster reviewers keep
+    the §1.9.3 same-note rule byte-for-byte — their consent records are never
+    retired by a separate note."""
+    this_key = (created, note_id if isinstance(note_id, int) else 0)
+    for later_created, later_id, later_lines, later_author in ordered:
+        if later_author != reviewer:
+            continue
+        if (later_created, later_id if isinstance(later_id, int) else 0) <= this_key:
+            continue
+        body = "\n".join(raw for raw, fenced in later_lines if not fenced)
+        if withdrawn(body):
+            return True
+    return False
+
+
 def normalize_username(username):
     """GitLab username -> role name (grace.phanes / grace@phanes.ltd -> grace).
     Used for note authors AND for the --mr-author input, so both sides of the
@@ -7237,6 +7260,13 @@ def main():
     ordered.sort(key=lambda item: (item[0], item[1] if isinstance(item[1], int) else 0))
 
     latest = {}
+    # #233: latest verdict state per OUT-OF-ROSTER author. The provenance
+    # refusal (`verdict_unknown_reviewer`) is evaluated only after latest-state
+    # classification (withdrawal inertness first), so a validly withdrawn
+    # out-of-roster verdict statement is inert and never refuses — mirroring
+    # the latest-state semantics roster reviewers already get. These authors
+    # never add consent (a withdrawal never supplies consent, #209).
+    out_of_roster = {}
     # #196: roster-member MR authors' own verdict statements are excluded from
     # the reviewer verdict set and surfaced as SELF_VERDICT records so that
     # author self-approval can never clear (or block) a gate silently.
@@ -7317,7 +7347,18 @@ def main():
         elif any(other != conditions for _, _, other, _ in records):
             reason = "verdict_ambiguous"
         if reviewer not in ROSTER:
-            refuse("verdict_unknown_reviewer", note_id or "unknown", reviewer or "unknown")
+            # #233: do NOT refuse here. The provenance refusal must fire only
+            # after the author's LATEST verdict state is classified (§1.9.3
+            # withdrawal inertness), so a validly withdrawn out-of-roster
+            # verdict statement — same-note line-anchored negation-free
+            # `Superseded:`/`[superseded]` marker, `Durable: yes`/`[durable]`
+            # still blocking withdrawal — renders the verdict inert instead of
+            # leaving an unmergeable tombstone (orion !361 note 135411). The
+            # refusal itself is evaluated in the phase below, ONLY for an
+            # ACTIVE out-of-roster verdict statement.
+            text = "\n".join(raw for raw, fenced in lines if not fenced)
+            out_of_roster[reviewer] = (created, note_id, token, conditions, reason, text, "explicit-token")
+            continue
         text = "\n".join(raw for raw, fenced in lines if not fenced)
         # Determine cause: prose-only-withhold when no explicit verdict form
         # (leading token, `Verdict:` label, or bare `Verdict` label) is present
@@ -7349,6 +7390,28 @@ def main():
     if self_verdicts_only:
         emit_self_verdicts()
         return
+
+    # #233: latest-state classification precedes the provenance refusal. The
+    # out-of-roster authors' LATEST verdict state is evaluated FIRST, in the
+    # same order the collection loop observed (created_at, then note-id), so
+    # the refusal precedence is unchanged (an out-of-roster refusal still
+    # fires before any roster-evaluation refusal, exactly as the pre-#233
+    # collection-time refusal did).
+    #
+    # A valid §1.9.3 withdrawal (same-note line-anchored, negation-free,
+    # retention-free `Superseded:` marker naming the retired token, or a
+    # whole-line `[superseded]`) makes the verdict INERT: it neither refuses
+    # nor consents. `Durable: yes`/`[durable]` still blocks withdrawal (W6).
+    # A later verdict note from the same author replaces the state (latest
+    # wins) and re-activates the classification, so a re-posted verdict after
+    # a withdrawal refuses exactly as an original active verdict does. Only
+    # an ACTIVE out-of-roster verdict statement reaches the provenance
+    # refusal; a withdrawn one is not an unmergeable tombstone.
+    for reviewer, (created, note_id, token, conditions, reason, text, cause) in sorted(out_of_roster.items()):
+        retired = withdrawn(text) or withdrawal_after(ordered, reviewer, created, note_id)
+        if retired and not durable(text):
+            continue
+        refuse("verdict_unknown_reviewer", note_id or "unknown", reviewer or "unknown")
 
     # #209: consent is positive evidence. While applying the pre-existing
     # refusals unchanged, track which roster reviewers demonstrably consent at
