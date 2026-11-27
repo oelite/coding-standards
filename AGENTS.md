@@ -557,7 +557,8 @@ The wrapper is the only supported interface for issues, worktrees, MRs, comments
 | `worktree-owner <worktree-id> [new-owner]` | View or update worktree owner DNA (commit attribution) |
 | `mr-create <project> <agent> <src> <tgt> <title> [desc]` | Create MR as agent |
 | `mr-list <project>` | List open MRs |
-| `mr-comment <project> <iid> <agent> <msg>` | Comment on MR as agent |
+| `mr-comment <project> <iid> <agent> <msg>` | Comment on MR as agent. **#235 warn-only guard:** when `<agent>` is outside the §1.9.5 verdict roster and `<msg>` carries verdict vocabulary (the same strict token set the merge gate classifies), a `[WARN]` is printed after the post stating the MR will be unmergeable (`verdict_unknown_reviewer`) until the note is edited via `mr-note-edit`. Roster membership and the token set are both read from the merge gate itself (`--is-roster` / `--scan-body`), so the warning cannot drift from the gate. The post is never blocked — engineering assessments remain postable. |
+| `mr-note-edit <project> <iid> <agent> <note-id> <msg>` | Author-only note edit (PUT replaces the body; cross-author edits refused client-side). The sanctioned correction for an out-of-roster verdict statement (#235) or any note-body fix: the note's own author removes ONLY the verdict statement, keeping the assessment — no note deletion, no history rewrite. Identity-bound (`GET /user` probe) and fail-closed. |
 | `mr-approve <project> <iid> <agent>` | Approve MR as agent |
 | `mr-unapprove <project> <iid> <agent>` | Revoke the caller's own approval on an MR (self-revocation only — GitLab does not allow revoking another user's approval) |
 | `mr-update <project> <iid> <agent> <title> [desc] [target-branch]` | Update title, description, or a verifiably non-protected, existing target; protected, qualified-ref, cross-project, nonexistent, or unverifiable targets fail closed. |

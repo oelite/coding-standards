@@ -3021,6 +3021,33 @@ cmd_mr_comment() {
     local note_id
     note_id=$(printf '%s' "$_API_RESPONSE" | json_get "id" "")
     echo "[OK] Comment posted on MR !$mr_iid by $agent (note_id: $note_id)"
+    # #235 prevention (warn-only, never blocks). An identity outside the §1.9.5
+    # verdict roster cannot supply consent: if this note's body carries verdict
+    # vocabulary the merge gate will classify it as an out-of-roster verdict and
+    # refuse `verdict_unknown_reviewer` until the note is edited. Warn here, at
+    # the cheapest moment to correct, but do NOT block — engineering
+    # assessments must remain postable. BOTH inputs are read from the gate
+    # itself, so neither can drift from the merge gate: roster membership via
+    # `--is-roster` (the Python ROSTER set is the single source of truth; there
+    # is NO shell copy of the reviewer names here) and the token grammar via
+    # `--scan-body`. The guard is best-effort and non-blocking: a probe failure
+    # (python missing, script path wrong, odd identity) degrades to
+    # out-of-roster/warn-or-silence, never an error that aborts the post.
+    local is_roster_member
+    is_roster_member=$(mr_merge_verdict_gate --is-roster "$agent" 2>/dev/null) || is_roster_member=""
+    if [[ "$is_roster_member" != "1" ]]; then
+      local scan_file scan_tokens scan_tokens_inline
+      scan_file=$(mktemp) || scan_file=""
+      if [[ -n "$scan_file" ]]; then
+        print -r -- "$message" > "$scan_file"
+        scan_tokens=$(mr_merge_verdict_gate --scan-body "$scan_file" 2>/dev/null) || scan_tokens=""
+        rm -f "$scan_file"
+        if [[ -n "$scan_tokens" ]]; then
+          scan_tokens_inline=$(printf '%s' "$scan_tokens" | tr '\n' '/' | sed 's:/$::')
+          echo "[WARN] Note $note_id was posted by '$agent', who is NOT on the §1.9.5 verdict reviewer roster (membership is resolved from the merge gate itself, not a shell copy of the names). The body carries verdict vocabulary ($scan_tokens_inline), so the merge gate will classify it as an out-of-roster verdict and refuse the merge with verdict_unknown_reviewer (fail closed) until the note is edited. The post was NOT blocked. Remedy (keep the engineering assessment, remove only the verdict statement): oelite-gitlab.sh mr-note-edit <project-path> $mr_iid $agent $note_id '<body without the verdict statement>' — no note deletion, no history rewrite; the roster verdicts then govern." >&2
+        fi
+      fi
+    fi
   else
     echo "[ERROR] Failed to post comment (HTTP $_API_STATUS)" >&2
     api_error_hint "$_API_STATUS" "$project_path"
@@ -6775,6 +6802,15 @@ reject_merge_deletion() {
 # Inputs: `mr_merge_verdict_gate <expected-40-hex-sha> [--mr-author <username>]
 # <page1.json> [page2.json ...]`. `--mr-author` is the MR's API-reported author
 # username (the merge path already fetched it); see the #188 bullet above.
+# `--page-count <page.json>` prints the note count. `--scan-body <body-file>`
+# (#235) is a read-only preflight used by the `mr-comment` post-time warning: it
+# prints the distinct verdict token(s) the SAME grammar would classify a body as,
+# or nothing for a body with no verdict vocabulary. It never refuses and never
+# evaluates consent. `--is-roster <agent>` (#235, Grace !273 136696) is the
+# companion read-only probe: it prints `1` when the normalised identity is in the
+# gate's own ROSTER and `0` otherwise (empty/unknown included), always exits 0,
+# so the warning's roster decision is derived from the single source above rather
+# than a second shell copy of the names. Both probes are best-effort.
 #
 # Output: `PROCEED` (optionally followed by one `SELF_VERDICT <note-id>
 # <reviewer> <token>` line per excluded self-author verdict, #196), or
@@ -7245,10 +7281,48 @@ def page_count(path):
     print(len(notes))
 
 
+def scan_body(path):
+    """#235 warn-only preflight. Report the distinct verdict tokens a single note
+    body would classify as under the SAME grammar `verdicts_in` uses for the
+    merge gate — so the post-time warning can never drift from the token set the
+    gate actually enforces. Prints one token per line (e.g. PASS, HOLD) and
+    nothing at all for a body with no verdict vocabulary. This mode is read-only:
+    it never evaluates consent, never refuses, and never touches merge state."""
+    try:
+        with open(path) as handle:
+            body = handle.read()
+    except Exception:
+        refuse("verdict_notes_malformed")
+    seen = []
+    for token, _sha, _conditions, _refusal in verdicts_in(note_lines(body)):
+        if token and token not in seen:
+            seen.append(token)
+    for token in seen:
+        print(token)
+
+
+def is_roster(agent):
+    """#235 roster single-source probe (Grace !273 136696). Prints `1` when the
+    normalised identity is a member of the authoritative ROSTER, `0` otherwise --
+    including an empty, unknown or unresolvable value. Always exits 0: this is a
+    read-only membership probe for the `mr-comment` post-time warning, so a
+    missing or odd value must degrade the guard (warn if the body carries
+    vocabulary), never abort the caller's post. It reads no notes and mutates no
+    state, and it introduces no second copy of the roster -- ROSTER above is the
+    only list of reviewer names."""
+    print("1" if normalize_username(agent) in ROSTER else "0")
+
+
 def main():
     args = sys.argv[1:]
     if args and args[0] == "--page-count":
         page_count(args[1])
+        return
+    if args and args[0] == "--scan-body":
+        scan_body(args[1])
+        return
+    if args and args[0] == "--is-roster":
+        is_roster(args[1] if len(args) > 1 else "")
         return
     # Condition C (#196, Emma 130446): disclosure-only mode for `mr-status`.
     self_verdicts_only = False
@@ -7894,7 +7968,8 @@ cmd_mr_merge() {
       REFUSE\ verdict_scope_ambiguous\ *)
         echo "[ERROR] MR !$mr_iid note $blocking_id declares more than one reviewed SHA (or a non-full-length SHA) via the verdict scope clause; the verdict scope is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
       REFUSE\ verdict_unknown_reviewer\ *)
-        echo "[ERROR] MR !$mr_iid carries a verdict statement from an author outside the reviewer roster (note $blocking_id, author $blocking_reviewer); verdict provenance is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
+        echo "[ERROR] MR !$mr_iid carries a verdict statement from an author outside the reviewer roster (note $blocking_id, author $blocking_reviewer); verdict provenance is ambiguous and the merge is refused (fail closed). No merge sent." >&2
+        echo "[HINT] The remedy is an edit by the note's own author: oelite-gitlab.sh mr-note-edit <project-path> $mr_iid $blocking_reviewer $blocking_id '<body without the verdict statement>' — keep the engineering assessment, remove only the verdict statement (no note deletion, no history rewrite). The post was never blocked, and the verdict roster then governs. The same remedy is printed as a [WARN] at post time by mr-comment (#235)." >&2 ;;
       REFUSE\ verdict_ambiguous\ *)
         echo "[ERROR] MR !$mr_iid note $blocking_id carries a qualified, quoted, mixed or otherwise non-unambiguous verdict statement; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
       REFUSE\ verdict_prose_only_withhold\ *)

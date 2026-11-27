@@ -3382,6 +3382,149 @@ gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "E222-5 inert no-verdict-content note does not displace the prior scoped PASS"
 
 print ""
+print "Part E235 — #235: unknown-reviewer remedy HINT + post-time warn-only guard"
+
+# E235-1/2: the shared verdict scanner used by the post-time warning mirrors the
+# gate grammar exactly (`mr_merge_verdict_gate --scan-body`). A verdict-token
+# body yields its token(s); a plain-prose body yields nothing.
+E235_VERDICT_BODY="$TMPROOT/e235-verdict-body.md"
+E235_PROSE_BODY="$TMPROOT/e235-prose-body.md"
+print -r -- 'Peer assessment: the change is sound. One naming nit, otherwise fine.
+
+## PASS' > "$E235_VERDICT_BODY"
+print -r -- 'Peer assessment: the change is sound. One naming nit, otherwise fine. No blockers.' > "$E235_PROSE_BODY"
+E235_SCAN=$(mr_merge_verdict_gate --scan-body "$E235_VERDICT_BODY" 2>/dev/null || true)
+if [[ "$E235_SCAN" == "PASS" ]]; then
+  pass "E235-1 --scan-body detects the verdict token (PASS) in a body"
+else
+  fail "E235-1 --scan-body got '$E235_SCAN'"
+fi
+E235_SCAN=$(mr_merge_verdict_gate --scan-body "$E235_PROSE_BODY" 2>/dev/null || true)
+if [[ -z "$E235_SCAN" ]]; then
+  pass "E235-2 --scan-body reports no token for a plain-prose body"
+else
+  fail "E235-2 --scan-body got '$E235_SCAN' for plain prose"
+fi
+
+# E235-3 (command-level): the verdict_unknown_reviewer refusal prints the
+# mr-note-edit remedy as a [HINT], names the note and author, and sends no PUT.
+E235_CALL_LOG="$TMPROOT/e235-calls.log"
+: > "$E235_CALL_LOG"
+E235_NOTES=$(fixture "$(note 9001 2026-11-26T09:00:00Z sophia.phanes '## PASS')")
+api_get() {
+  if [[ "$1" == "/user" ]]; then
+    _API_STATUS=200; _API_RESPONSE='{"username":"emma.phanes","id":7}'; return 0
+  fi
+  print -r -- "GET:$1" >> "$E235_CALL_LOG"
+  case "$1" in
+    */approvals) _API_STATUS=200; _API_RESPONSE='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'; return 0 ;;
+    */changes) _API_STATUS=200; _API_RESPONSE='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}'; return 0 ;;
+    */notes*) _API_STATUS=200; _API_RESPONSE="$(<"$E235_NOTES")"; return 0 ;;
+    *) _API_STATUS=200; _API_RESPONSE="{\"sha\": \"$REVIEWED_SHA\", \"head_pipeline\": {\"status\": \"success\", \"sha\": \"$REVIEWED_SHA\", \"created_at\": \"2026-11-24T12:00:00Z\"}, \"author\": {\"username\": \"daniel.phanes\"}, \"diff_refs\": {\"head_sha\": \"$REVIEWED_SHA\"}}"; return 0 ;;
+  esac
+}
+api_put() { print -r -- "PUT:$1" >> "$E235_CALL_LOG"; _API_STATUS=200; _API_RESPONSE='{"state":"merged"}'; return 0; }
+get_pat() { print -r -- 'stub-token'; }
+get_gitlab_project_path() { print -r -- oelite/test/project; }
+E235_RC=0
+E235_OUT=$(cmd_mr_merge oelite/test/project 999 emma --sha "$REVIEWED_SHA" 2>&1) || E235_RC=$?
+if [[ $E235_RC -ne 0 && "$E235_OUT" == *"outside the reviewer roster (note 9001, author sophia)"* &&
+      "$E235_OUT" == *"[HINT]"* && "$E235_OUT" == *"mr-note-edit"* && "$E235_OUT" == *"9001"* ]] &&
+   ! grep -q 'PUT:' "$E235_CALL_LOG"; then
+  pass "E235-3 verdict_unknown_reviewer refusal prints the mr-note-edit [HINT] (no PUT)"
+else
+  fail "E235-3 got rc=$E235_RC out=$E235_OUT"
+fi
+
+# E235-4/5/6: the post-time warn-only guard in cmd_mr_comment. The post is NEVER
+# blocked; the warning fires only for an out-of-roster identity AND verdict
+# vocabulary in the body.
+E235_POST_LOG="$TMPROOT/e235-post.log"
+api_post() { print -r -- "POST:$1" >> "$E235_POST_LOG"; _API_STATUS=201; _API_RESPONSE='{"id": 777001}'; return 0; }
+get_pat() { print -r -- 'stub-token'; }
+
+: > "$E235_POST_LOG"
+E235_RC=0
+E235_OUT=$(cmd_mr_comment oelite/test/project 999 sophia $'Peer review complete.\n\n## PASS' 2>&1) || E235_RC=$?
+if [[ $E235_RC -eq 0 && "$E235_OUT" == *"[OK] Comment posted on MR !999 by sophia"* &&
+      "$E235_OUT" == *"[WARN]"* && "$E235_OUT" == *"verdict_unknown_reviewer"* &&
+      "$E235_OUT" == *"mr-note-edit"* && "$E235_OUT" == *"777001"* ]] &&
+   grep -q 'POST:' "$E235_POST_LOG"; then
+  pass "E235-4 non-roster + verdict token warns (post not blocked; remedy names mr-note-edit)"
+else
+  fail "E235-4 got rc=$E235_RC out=$E235_OUT"
+fi
+
+E235_RC=0
+E235_OUT=$(cmd_mr_comment oelite/test/project 999 grace $'Peer review complete.\n\n## PASS' 2>&1) || E235_RC=$?
+if [[ $E235_RC -eq 0 && "$E235_OUT" == *"[OK] Comment posted"* && "$E235_OUT" != *"[WARN]"* ]]; then
+  pass "E235-5 roster identity with verdict token does NOT warn"
+else
+  fail "E235-5 got rc=$E235_RC out=$E235_OUT"
+fi
+
+E235_RC=0
+E235_OUT=$(cmd_mr_comment oelite/test/project 999 sophia 'Peer review complete: one naming nit, no blockers.' 2>&1) || E235_RC=$?
+if [[ $E235_RC -eq 0 && "$E235_OUT" == *"[OK] Comment posted"* && "$E235_OUT" != *"[WARN]"* ]]; then
+  pass "E235-6 non-roster identity without verdict vocabulary does NOT warn"
+else
+  fail "E235-6 got rc=$E235_RC out=$E235_OUT"
+fi
+
+# E235-5b: another roster member (felix) with verdict vocabulary also stays silent.
+# This sub-case is the one the ROSTER mutation below flips, proving the warning
+# follows the Python roster and not a shell copy.
+E235_RC=0
+E235_OUT=$(cmd_mr_comment oelite/test/project 999 felix $'Peer review complete.\n\n## PASS' 2>&1) || E235_RC=$?
+if [[ $E235_RC -eq 0 && "$E235_OUT" == *"[OK] Comment posted"* && "$E235_OUT" != *"[WARN]"* ]]; then
+  pass "E235-5b roster member felix with verdict token does NOT warn"
+else
+  fail "E235-5b got rc=$E235_RC out=$E235_OUT"
+fi
+
+# E235-7 (#235, Grace !273 136696): the read-only --is-roster probe is the single
+# source of roster membership. It returns 1 for roster identities (role or
+# username form) and 0 for non-roster / empty / unknown values, and always exits 0
+# (best-effort; never aborts a caller).
+E235_ISROSTER_RC=0
+E235_ISROSTER=$(mr_merge_verdict_gate --is-roster grace 2>/dev/null) || E235_ISROSTER_RC=$?
+E235_ISROSTER_FELIX=$(mr_merge_verdict_gate --is-roster felix 2>/dev/null) || E235_ISROSTER_RC=$?
+E235_ISROSTER_USER=$(mr_merge_verdict_gate --is-roster grace.phanes 2>/dev/null) || E235_ISROSTER_RC=$?
+E235_ISROSTER_OUT=$(mr_merge_verdict_gate --is-roster sophia 2>/dev/null) || E235_ISROSTER_RC=$?
+E235_ISROSTER_EMPTY=$(mr_merge_verdict_gate --is-roster "" 2>/dev/null) || E235_ISROSTER_RC=$?
+if [[ $E235_ISROSTER_RC -eq 0 && "$E235_ISROSTER" == "1" && "$E235_ISROSTER_FELIX" == "1" &&
+      "$E235_ISROSTER_USER" == "1" && "$E235_ISROSTER_OUT" == "0" && "$E235_ISROSTER_EMPTY" == "0" ]]; then
+  pass "E235-7 --is-roster probe: roster members=1 (grace/felix/grace.phanes), non-roster/empty=0, exit 0"
+else
+  fail "E235-7 --is-roster rc=$E235_ISROSTER_RC grace=$E235_ISROSTER felix=$E235_ISROSTER_FELIX user=$E235_ISROSTER_USER sophia=$E235_ISROSTER_OUT empty=$E235_ISROSTER_EMPTY"
+fi
+
+# E235-8 (#235, Grace !273 136696): the post-time warning derives roster
+# membership from the gate (no second shell copy of the reviewer names). A
+# reintroduced literal — e.g. `[[ " grace maya ... felix " != *" $agent "* ]]` or
+# any name enumeration inside cmd_mr_comment — fails this static check.
+E235_FN=$(awk '/^cmd_mr_comment\(\) \{/{flag=1} flag{print} flag && /^\}$/{exit}' "$WRAPPER")
+if [[ -n "$E235_FN" ]] && grep -q -- '--is-roster' <<< "$E235_FN" &&
+   ! grep -qE '\b(grace|maya|olivia|marcus|emma|felix)\b' <<< "$E235_FN"; then
+  pass "E235-8 cmd_mr_comment has NO shell roster literal; membership comes from --is-roster"
+else
+  fail "E235-8 shell roster copy present or --is-roster missing in cmd_mr_comment"
+fi
+
+# E235-9 (#235, Grace !273 136696): the guard is best-effort and non-blocking. If
+# the gate probe fails (python missing, path wrong), the post still succeeds and
+# the warning degrades to silence — never an error that aborts mr-comment.
+mr_merge_verdict_gate() { return 1; }
+E235_RC=0
+E235_OUT=$(cmd_mr_comment oelite/test/project 999 sophia $'Peer review complete.\n\n## PASS' 2>&1) || E235_RC=$?
+unfunction mr_merge_verdict_gate
+if [[ $E235_RC -eq 0 && "$E235_OUT" == *"[OK] Comment posted"* && "$E235_OUT" != *"[WARN]"* ]]; then
+  pass "E235-9 gate probe failure degrades to silence; post succeeds (not blocked)"
+else
+  fail "E235-9 got rc=$E235_RC out=$E235_OUT"
+fi
+
+print ""
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
   exit 1
