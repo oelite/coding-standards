@@ -590,6 +590,86 @@ gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
   "A29b non-author 'Verdict: no approval given' still refuses"
 
 # ────────────────────────────────────────────────────────────────────
+print "\nPart A11b — #219: non-roster, non-author withheld-phrase prose is not a verdict record"
+
+# The orion !307 shape (note 130054): a backend-fix author outside the
+# reviewer roster and not the MR author posts ordinary technical commentary
+# ending "No approval, merge, or state change performed." WITHHELD_PHRASE used
+# to classify it HOLD and refuse verdict_unknown_reviewer, blocking the merge
+# on prose that carries no consent. The #219 exemption mirrors #188 exactly:
+# prose-only, and only for a note author who resolves, is NOT the MR author,
+# and is off-roster (victor is the canonical non-roster non-author, A23/A24).
+
+# N1 (AC1): non-roster non-author withheld-phrase prose + a roster PASS at
+# head proceeds — no verdict record, no provenance refusal (live !307 shape).
+F=$(fixture \
+  "$(note 1700 2026-11-24T10:00:00Z victor.phanes 'Rebased and re-ran the suite. No approval, merge, or state change performed.')" \
+  "$(note 1701 2026-11-24T11:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  "N1 non-roster non-author withheld-phrase prose proceeds (no verdict record)"
+
+# N2 (AC1b): the same prose note ALONE creates no record — consent is absent,
+# so absence fails closed as verdict_absent, never as verdict_unknown_reviewer.
+F=$(fixture "$(note 1702 2026-11-24T10:00:00Z victor.phanes 'Documentation refreshed. No approval given.')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  "REFUSE verdict_absent $REVIEWED_SHA" \
+  "N2 non-roster prose alone → verdict_absent (no record, no provenance refusal)"
+
+# N3 (AC2): a non-roster non-author's leading-token line STILL refuses
+# fail-closed — the exemption is prose-only.
+F=$(fixture "$(note 1703 2026-11-24T10:00:00Z victor.phanes '## HOLD: regression in payout flow')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 1703 victor' \
+  "N3 non-roster non-author leading-token HOLD still refuses"
+
+# N4 (AC2b): a non-roster non-author's Verdict:-label token statement still
+# refuses.
+F=$(fixture "$(note 1704 2026-11-24T10:00:00Z victor.phanes 'Verdict: BLOCKED')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 1704 victor' \
+  "N4 non-roster non-author 'Verdict: BLOCKED' still refuses"
+
+# N5 (AC2c): the `Verdict:`-label path is NOT exempted for non-roster authors
+# even when the label tail is withheld prose — an explicit verdict form stays
+# strict (the A29b shape with --mr-author set).
+F=$(fixture "$(note 1705 2026-11-24T10:00:00Z victor.phanes 'Verdict: no approval given')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_unknown_reviewer 1705 victor' \
+  "N5 non-roster non-author 'Verdict: no approval given' (label path) still refuses"
+
+# N6 (AC3): a roster reviewer's withheld-phrase prose STILL withholds — no
+# weakening for real reviewers (#222 prose-only-withhold cause preserved).
+F=$(fixture "$(note 1706 2026-11-24T10:00:00Z grace.phanes 'Docs refreshed; no approval cast.')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict_prose_only_withhold 1706 grace' \
+  "N6 roster reviewer withheld-phrase prose still refuses (prose-only-withhold)"
+
+# N7 (AC3b): a roster reviewer's bare token still refuses as a verdict HOLD
+# (scope-less binding rule preserved).
+F=$(fixture "$(note 1707 2026-11-24T10:00:00Z grace.phanes '## HOLD')")
+gate_refuses "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  'REFUSE verdict 1707 grace HOLD' \
+  "N7 roster reviewer bare HOLD still refuses as verdict"
+
+# N8 (AC1c, Emma #219 note 132318): the exemption spans the author's whole
+# note set — an early withheld-phrase note plus a LATER clean technical note
+# by the same non-roster author does not refuse (pre-fix the early note was an
+# unmergeable tombstone with no rehabilitation path).
+F=$(fixture \
+  "$(note 1708 2026-11-24T10:00:00Z victor.phanes 'First pass done. No approval recorded.')" \
+  "$(note 1709 2026-11-24T11:00:00Z victor.phanes 'Clean-up note: fixtures moved, suite green.')" \
+  "$(note 1710 2026-11-24T12:00:00Z maya.phanes "Verdict: PASS at $REVIEWED_SHA")")
+gate_allows "$(gate_author "$REVIEWED_SHA" daniel.phanes "$F")" \
+  "N8 early prose + later clean note by same non-roster author proceeds"
+
+# N9 (guard): without --mr-author the #219 exemption is inert — strict
+# classification preserved (the N1 shape under `gate`, mirroring A21).
+F=$(fixture "$(note 1711 2026-11-24T10:00:00Z victor.phanes 'No approval, merge, or state change performed.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+  'REFUSE verdict_unknown_reviewer 1711 victor' \
+  "N9 #219 exemption inert without --mr-author (strict classification preserved)"
+
+# ────────────────────────────────────────────────────────────────────
 print "\nPart A12 — #191: frontend reviewer roster (felix) + exact Orion !302 lines"
 
 # #191: felix (frontend reviewer) was missing from the hard-coded roster, so his
@@ -1267,6 +1347,34 @@ if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
   pass "B18b withdrawn out-of-roster verdict does not block the merge PUT"
 else
   fail "B18b got rc=$RC out=$OUT"
+fi
+
+# B18c (#219): the orion !307 shape end-to-end — a NON-roster, non-MR-author
+# technical note whose ONLY verdict property is withheld-phrase prose ("No
+# approval, merge, or state change performed.") creates no verdict record, so
+# the roster PASS carries consent and the merge PUT is sent. Pre-fix this
+# refused verdict_unknown_reviewer before any PUT.
+notes_fixture=$(fixture \
+  "$(note 1712 2026-11-25T01:00:00Z victor.phanes 'Rebased, re-ran the suite. No approval, merge, or state change performed.')" \
+  "$(note 1713 2026-11-25T01:20:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
+   grep -q 'PUT:/projects/oelite%2Ftest%2Fproject/merge_requests/999/merge' "$MERGE_CALL_LOG"; then
+  pass "B18c (#219) non-roster non-author withheld-phrase prose does not block the merge PUT"
+else
+  fail "B18c got rc=$RC out=$OUT"
+fi
+
+# B18d (#219): a non-roster non-author's EXPLICIT verdict still refuses
+# end-to-end (the exemption is prose-only; mirrors B17 with the label form).
+notes_fixture=$(fixture "$(note 1714 2026-11-25T01:00:00Z victor.phanes 'Verdict: BLOCKED')")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'outside the reviewer roster (note 1714, author victor)'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B18d non-roster non-author 'Verdict: BLOCKED' still refuses before the merge PUT"
+else
+  fail "B18d got rc=$RC out=$OUT"
 fi
 
 # B19/B20 (#192): a verdict line prefixed by a leading Unicode format/invisible
