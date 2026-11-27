@@ -719,6 +719,135 @@ Superseded: PASS retired, re-scoped after a new push')")
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
   "A45 withdrawn clearing verdict is not consent (verdict_absent)"
 
+# ────────────────────────────────────────────────────────────────────
+print "\nPart A13 — #233: latest-state-per-author precedes the provenance refusal"
+
+# The provenance refusal (`verdict_unknown_reviewer`) used to fire at collection
+# time on ANY out-of-roster note carrying a verdict statement — even one whose
+# §1.9.3 withdrawal was valid (orion !361 note 135411 + the withdrawn tombstone
+# it left unmergeable). The gate now classifies the author's LATEST state first:
+# a valid withdrawal (same-note, or a LATER note by the same author carrying the
+# strict line-anchored negation-free marker) makes the verdict INERT for any
+# author; only an ACTIVE out-of-roster verdict statement refuses on provenance.
+# Grammar is unchanged: quoted/negated forms never withdraw, `Durable: yes` /
+# `[durable]` still blocks withdrawal, and a later verdict note from the same
+# author re-activates the classification (latest wins).
+
+# A47 (a): a withdrawn out-of-roster verdict does NOT refuse on provenance —
+# the verdict is inert, so with no other consent the head is verdict_absent.
+F=$(fixture "$(note 601 2026-11-24T10:00:00Z sophia.phanes '## HOLD
+Superseded: HOLD retired, out-of-roster statement')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A47 withdrawn out-of-roster verdict is inert (verdict_absent, no provenance refusal)"
+# A47b (a): the same inertness lets the merge proceed on in-roster evidence.
+F=$(fixture \
+  "$(note 601 2026-11-24T10:00:00Z sophia.phanes '## HOLD
+Superseded: HOLD retired, out-of-roster statement')" \
+  "$(note 602 2026-11-24T11:00:00Z maya.phanes '## PASS')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A47b withdrawn out-of-roster verdict + roster clear proceeds (no provenance refusal)"
+# A47c (a, cross-note): a LATER note by the same out-of-roster author carrying a
+# valid §1.9.3 marker retires the earlier verdict (latest-state-per-author).
+F=$(fixture \
+  "$(note 603 2026-11-24T10:00:00Z sophia.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 604 2026-11-24T11:00:00Z sophia.phanes 'Superseded: PASS')" \
+  "$(note 605 2026-11-24T12:00:00Z maya.phanes '## PASS')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A47c later out-of-roster withdrawal note retires the earlier verdict (proceeds)"
+
+# A48 (b): an ACTIVE out-of-roster verdict still refuses fail-closed.
+F=$(fixture "$(note 606 2026-11-24T10:00:00Z sophia.phanes '## HOLD')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 606 sophia' \
+  "A48 active out-of-roster verdict still refuses (fail closed)"
+# A48b (b): the active out-of-roster PASS shape from orion !361 (a verdict note
+# without any withdrawal) refuses on provenance exactly as before.
+F=$(fixture "$(note 607 2026-11-24T10:00:00Z sophia.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 608 2026-11-24T11:00:00Z marcus.phanes "Verdict: PASS at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 607 sophia' \
+  "A48b active out-of-roster PASS alongside a roster PASS still refuses"
+
+# A49 (c): quoted/negated withdrawal forms do NOT withdraw — the verdict stays
+# active and refuses on provenance (grammar preserved; §1.9.3).
+F=$(fixture "$(note 609 2026-11-24T10:00:00Z sophia.phanes '## HOLD
+Superseded: rejected — this HOLD still stands')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 609 sophia' \
+  "A49 negated withdrawal marker does not withdraw (active verdict refuses)"
+F=$(fixture "$(note 610 2026-11-24T10:00:00Z sophia.phanes '## HOLD
+> Superseded: HOLD retired')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 610 sophia' \
+  "A49b blockquoted withdrawal marker does not withdraw (active verdict refuses)"
+F=$(fixture "$(note 611 2026-11-24T10:00:00Z sophia.phanes '## HOLD
+`Superseded: HOLD retired`')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 611 sophia' \
+  "A49c inline-code withdrawal marker does not withdraw (active verdict refuses)"
+# A49d (c, cross-note): a negated LATER marker leaves the verdict active too.
+F=$(fixture \
+  "$(note 612 2026-11-24T10:00:00Z sophia.phanes '## HOLD')" \
+  "$(note 613 2026-11-24T11:00:00Z sophia.phanes 'Superseded: rejected — this HOLD still stands')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 612 sophia' \
+  "A49d negated later marker does not withdraw (active verdict refuses)"
+# A49e (c, cross-note): a LATER note by a DIFFERENT author never retires the
+# verdict — the withdrawal must come from the verdict's own author.
+F=$(fixture \
+  "$(note 614 2026-11-24T10:00:00Z sophia.phanes '## HOLD')" \
+  "$(note 615 2026-11-24T11:00:00Z maya.phanes 'Superseded: HOLD retired, re-scoped')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 614 sophia' \
+  "A49e a different author's withdrawal note never retires the verdict"
+
+# A50 (d): a DURABLE out-of-roster verdict cannot be withdrawn by a superseded
+# marker (same-note or cross-note) — it stays active and refuses (W6 preserved).
+F=$(fixture "$(note 616 2026-11-24T10:00:00Z sophia.phanes '## HOLD
+Durable: yes
+Superseded: HOLD retired')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 616 sophia' \
+  "A50 durable out-of-roster verdict ignores same-note superseded marker"
+F=$(fixture \
+  "$(note 617 2026-11-24T10:00:00Z sophia.phanes '## HOLD
+Durable: yes')" \
+  "$(note 618 2026-11-24T11:00:00Z sophia.phanes 'Superseded: HOLD retired')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 617 sophia' \
+  "A50b durable out-of-roster verdict ignores a later superseded marker"
+
+# A51 (e): a re-posted verdict by the same out-of-roster author re-activates the
+# provenance refusal — withdrawal inertness does not survive a new statement.
+F=$(fixture \
+  "$(note 619 2026-11-24T10:00:00Z sophia.phanes '## HOLD
+Superseded: HOLD retired')" \
+  "$(note 620 2026-11-24T11:00:00Z sophia.phanes '## PASS')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 620 sophia' \
+  "A51 re-posted out-of-roster verdict re-activates the provenance refusal"
+# A51b (e, cross-note shape): withdrawal note, then a fresh verdict note.
+F=$(fixture \
+  "$(note 621 2026-11-24T10:00:00Z sophia.phanes '## HOLD')" \
+  "$(note 622 2026-11-24T11:00:00Z sophia.phanes 'Superseded: HOLD retired')" \
+  "$(note 623 2026-11-24T12:00:00Z sophia.phanes '## PASS')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_unknown_reviewer 623 sophia' \
+  "A51b re-posted verdict after a later withdrawal re-activates the refusal"
+
+# A52 (f): in-roster regression — the same withdrawal shapes keep their
+# pre-#233 behavior byte-for-byte (consent accounting, absence refusals).
+F=$(fixture "$(note 624 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Superseded: HOLD retired')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A52f in-roster withdrawn HOLD still lands on verdict_absent (unchanged)"
+F=$(fixture \
+  "$(note 625 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Superseded: HOLD retired')" \
+  "$(note 626 2026-11-24T11:00:00Z grace.phanes '## PASS')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "A52f in-roster withdrawn HOLD + roster clear proceeds (A16b unchanged)"
+F=$(fixture "$(note 627 2026-11-24T10:00:00Z maya.phanes '## HOLD
+Durable: yes
+Superseded: HOLD retired')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 627 maya HOLD' \
+  "A52f in-roster durable HOLD ignores the superseded marker (A18 unchanged)"
+# A52f: a withdrawn out-of-roster verdict is never consent — only the roster
+# clearing verdict satisfies the absence check (#209 preserved).
+F=$(fixture "$(note 628 2026-11-24T10:00:00Z sophia.phanes '## PASS
+Superseded: PASS retired, out-of-roster statement')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "A52f withdrawn out-of-roster PASS supplies no consent (verdict_absent)"
+
 print "\nPart B — command integration (cmd_mr_merge, stubbed transport, no network)"
 
 MERGE_CALL_LOG="$TMPROOT/calls.log"
@@ -1121,6 +1250,23 @@ if [[ $RC -ne 0 && "$OUT" == *'outside the reviewer roster (note 161, author dan
   pass "B18 MR author bare HOLD still refuses end-to-end (prose-only exemption)"
 else
   fail "B18 got rc=$RC out=$OUT"
+fi
+
+# B18b (#233): a WITHDRAWN out-of-roster verdict no longer refuses end-to-end —
+# the verdict is inert, the roster clear carries consent, and the merge PUT is
+# sent (latest-state precedes the provenance refusal). The default notes slate
+# (api_get) carries the roster grace PASS at the reviewed head.
+notes_fixture=$(fixture \
+  "$(note 162 2026-11-25T01:10:00Z sophia.phanes '## HOLD
+Superseded: HOLD retired, out-of-roster statement')" \
+  "$(note 163 2026-11-25T01:20:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")")
+notes_page2=""; notes_full=0
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
+   grep -q 'PUT:/projects/oelite%2Ftest%2Fproject/merge_requests/999/merge' "$MERGE_CALL_LOG"; then
+  pass "B18b withdrawn out-of-roster verdict does not block the merge PUT"
+else
+  fail "B18b got rc=$RC out=$OUT"
 fi
 
 # B19/B20 (#192): a verdict line prefixed by a leading Unicode format/invisible
