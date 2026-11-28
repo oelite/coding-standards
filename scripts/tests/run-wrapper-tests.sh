@@ -2165,6 +2165,194 @@ else
 fi
 rm -f "$T50"
 
+# ────────────────────────────────────────────────────────────────────
+# #237: issue-update --title — additive title support on the #178 verb.
+# The legacy positional form stays description-only (a title-first positional
+# would silently reinterpret every existing call), so title changes travel as
+# --title. Pinned here, anchored on the failure mode a reviewer would miss:
+# an empty --title must PRESERVE the title (never send an empty/absent title
+# key), and a preserved description must be VERIFIED unchanged rather than
+# assumed. All offline: api_put/api_get/get_pat stubbed; calls are made
+# directly (not inside $(...)) so the stub GET counter survives.
+# ────────────────────────────────────────────────────────────────────
+print "\nTEST 54b (#237): issue-update --title preserves omitted fields"
+IU2_PUT_DATA="$TMPROOT/iu2-put-data.txt"
+IU2_PUT_CALLS="$TMPROOT/iu2-put-calls.txt"
+IU2_GET_N=0
+IU2_OLD_TITLE='Original closure title'
+IU2_OLD_BODY=$'## Goal\noriginal body with "quotes"'
+iu2_json() { python3 -c 'import json,sys; print(json.dumps({"iid":919,"title":sys.argv[1],"description":sys.argv[2]}))' "$1" "$2"; }
+iu2_reset() { : > "$IU2_PUT_CALLS"; : > "$IU2_PUT_DATA"; IU2_GET_N=0; }
+iu2_payload_has() { python3 -c 'import json,sys
+try:
+    d = json.loads(open(sys.argv[1]).read() or "{}")
+except ValueError:
+    sys.exit(2)
+print("yes" if sys.argv[2] in d else "no")' "$IU2_PUT_DATA" "$1"; }
+iu2_payload_value() { python3 -c 'import json,sys
+d = json.loads(open(sys.argv[1]).read() or "{}")
+sys.stdout.write(d.get(sys.argv[2], ""))' "$IU2_PUT_DATA" "$1"; }
+get_pat() { print "iu2-fixture-token"; }
+api_put() { print -r -- "PUT $1" >> "$IU2_PUT_CALLS"; print -r -- "$3" > "$IU2_PUT_DATA"; _API_STATUS=200; _API_RESPONSE='{"iid":919}'; }
+
+# (a) Empty --title with a description: the title key MUST be absent.
+iu2_reset
+api_get() { IU2_GET_N=$((IU2_GET_N + 1)); _API_STATUS=200; _API_RESPONSE="$(iu2_json "$IU2_OLD_TITLE" "amended body #237")"; }
+T=$(mktemp)
+RC=0; cmd_issue_update oelite/x/y 919 ethan "amended body #237" --title "" >"$T" 2>&1 || RC=$?
+IU2_OUT="$(<"$T")"
+if [[ $RC -eq 0 && "$(iu2_payload_has title)" == "no" && "$(iu2_payload_value description)" == "amended body #237" ]]; then
+  pass 'empty --title sends no title key (title preserved, never cleared)'
+else
+  fail "empty --title changed the payload (rc=$RC): $(cat "$IU2_PUT_DATA")"
+fi
+if [[ "$IU2_OUT" == *'[OK] Issue #919 description updated by ethan (verified by read-back)'* &&
+      "$IU2_OUT" == *"Preserved: title"* && "$IU2_OUT" == *"Title:     $IU2_OLD_TITLE"* ]]; then
+  pass 'legacy OK line kept; output names the preserved field and resulting title'
+else
+  fail "legacy output contract drifted: $IU2_OUT"
+fi
+
+# (b) Title only: description key MUST be absent and the read-back must show
+#     the preserved description unchanged from the pre-read.
+iu2_reset
+api_get() {
+  IU2_GET_N=$((IU2_GET_N + 1))
+  _API_STATUS=200
+  if (( IU2_GET_N == 1 )); then
+    _API_RESPONSE="$(iu2_json "$IU2_OLD_TITLE" "$IU2_OLD_BODY")"
+  else
+    _API_RESPONSE="$(iu2_json 'Corrected closure title' "$IU2_OLD_BODY")"
+  fi
+}
+RC=0; cmd_issue_update oelite/x/y 919 ethan --title "Corrected closure title" >"$T" 2>&1 || RC=$?
+IU2_OUT="$(<"$T")"
+if [[ $RC -eq 0 && "$(iu2_payload_has description)" == "no" && "$(iu2_payload_value title)" == 'Corrected closure title' ]]; then
+  pass '--title only sends the title key (description preserved, never cleared)'
+else
+  fail "title-only payload wrong (rc=$RC): $(cat "$IU2_PUT_DATA")"
+fi
+if [[ "$IU2_OUT" == *'[OK] Issue #919 title updated by ethan (verified by read-back)'* &&
+      "$IU2_OUT" == *'Preserved: description (verified unchanged)'* &&
+      "$IU2_OUT" == *'Title:     Corrected closure title'* ]]; then
+  pass 'title-only output names the verified-preserved description and resulting title'
+else
+  fail "title-only output wrong: $IU2_OUT"
+fi
+if [[ $IU2_GET_N -eq 2 && "$(grep -c '^PUT ' "$IU2_PUT_CALLS" 2>/dev/null || print 0)" == "1" ]]; then
+  pass 'title-only performs one pre-read, one PUT, one read-back'
+else
+  fail "title-only request sequence wrong (gets=$IU2_GET_N, puts=$(wc -l < "$IU2_PUT_CALLS"))"
+fi
+
+# (c) Both fields replaced.
+iu2_reset
+api_get() {
+  IU2_GET_N=$((IU2_GET_N + 1))
+  _API_STATUS=200
+  if (( IU2_GET_N == 1 )); then
+    _API_RESPONSE="$(iu2_json "$IU2_OLD_TITLE" "$IU2_OLD_BODY")"
+  else
+    _API_RESPONSE="$(iu2_json 'Corrected closure title' 'corrected body')"
+  fi
+}
+RC=0; cmd_issue_update oelite/x/y 919 ethan "corrected body" --title "Corrected closure title" >"$T" 2>&1 || RC=$?
+IU2_OUT="$(<"$T")"
+if [[ $RC -eq 0 && "$(iu2_payload_value title)" == 'Corrected closure title' &&
+      "$(iu2_payload_value description)" == 'corrected body' ]]; then
+  pass 'title+description sends both fields'
+else
+  fail "both-fields payload wrong (rc=$RC): $(cat "$IU2_PUT_DATA")"
+fi
+if [[ "$IU2_OUT" == *'title and description updated by ethan (verified by read-back)'* &&
+      "$IU2_OUT" == *'Replaced:  title, description'* ]]; then
+  pass 'both-fields output names both replaced fields'
+else
+  fail "both-fields output wrong: $IU2_OUT"
+fi
+
+# (d) Nothing to update: empty --title without a description mutates nothing.
+iu2_reset
+api_get() { IU2_GET_N=$((IU2_GET_N + 1)); _API_STATUS=200; _API_RESPONSE="$(iu2_json "$IU2_OLD_TITLE" "$IU2_OLD_BODY")"; }
+RC=0; cmd_issue_update oelite/x/y 919 ethan --title "" >"$T" 2>&1 || RC=$?
+IU2_OUT="$(<"$T")"
+if [[ $RC -ne 0 && "$IU2_OUT" == *'nothing to update'* && $IU2_GET_N -eq 0 &&
+      ! -s "$IU2_PUT_CALLS" ]]; then
+  pass 'empty --title with no description refused before any API call (fail closed)'
+else
+  fail "empty update not refused (rc=$RC, gets=$IU2_GET_N): $IU2_OUT"
+fi
+RC=0; cmd_issue_update oelite/x/y 919 ethan --title >"$T" 2>&1 || RC=$?
+IU2_OUT="$(<"$T")"
+if [[ $RC -ne 0 && "$IU2_OUT" == *'--title requires a value'* && ! -s "$IU2_PUT_CALLS" ]]; then
+  pass 'dangling --title refused with a usage diagnostic'
+else
+  fail "dangling --title not refused (rc=$RC): $IU2_OUT"
+fi
+
+# (e) Title read-back mismatch fails closed.
+iu2_reset
+api_get() {
+  IU2_GET_N=$((IU2_GET_N + 1))
+  _API_STATUS=200
+  if (( IU2_GET_N == 1 )); then
+    _API_RESPONSE="$(iu2_json "$IU2_OLD_TITLE" "$IU2_OLD_BODY")"
+  else
+    _API_RESPONSE="$(iu2_json 'server drifted the title' "$IU2_OLD_BODY")"
+  fi
+}
+RC=0; cmd_issue_update oelite/x/y 919 ethan --title "Corrected closure title" >"$T" 2>&1 || RC=$?
+IU2_OUT="$(<"$T")"
+if [[ $RC -ne 0 && "$IU2_OUT" == *'read-back mismatch — the persisted title'* && "$IU2_OUT" != *'[OK]'* ]]; then
+  pass 'title read-back mismatch refuses to claim success (fail closed)'
+else
+  fail "title mismatch not fail-closed (rc=$RC): $IU2_OUT"
+fi
+
+# (f) Pre-read failure refuses BEFORE the PUT (no blind title overwrite).
+iu2_reset
+api_get() { IU2_GET_N=$((IU2_GET_N + 1)); _API_STATUS=500; _API_RESPONSE='{"message":"boom"}'; }
+RC=0; cmd_issue_update oelite/x/y 919 ethan --title "Corrected closure title" >"$T" 2>&1 || RC=$?
+IU2_OUT="$(<"$T")"
+if [[ $RC -ne 0 && "$IU2_OUT" == *'could not read the current issue before a title change'* &&
+      ! -s "$IU2_PUT_CALLS" ]]; then
+  pass 'failed pre-read refuses before any write (fail closed)'
+else
+  fail "pre-read failure not fail-closed (rc=$RC, puts=$(wc -l < "$IU2_PUT_CALLS" 2>/dev/null || print 0)): $IU2_OUT"
+fi
+
+# (g) A preserved field that drifts server-side is a mismatch, not a success.
+iu2_reset
+api_get() {
+  IU2_GET_N=$((IU2_GET_N + 1))
+  _API_STATUS=200
+  if (( IU2_GET_N == 1 )); then
+    _API_RESPONSE="$(iu2_json "$IU2_OLD_TITLE" "$IU2_OLD_BODY")"
+  else
+    _API_RESPONSE="$(iu2_json 'Corrected closure title' 'body was silently dropped')"
+  fi
+}
+RC=0; cmd_issue_update oelite/x/y 919 ethan --title "Corrected closure title" >"$T" 2>&1 || RC=$?
+IU2_OUT="$(<"$T")"
+if [[ $RC -ne 0 && "$IU2_OUT" == *'no description was sent but the persisted description changed'* &&
+      "$IU2_OUT" != *'[OK]'* ]]; then
+  pass 'preserved-description drift fails closed instead of claiming success'
+else
+  fail "preserved drift not detected (rc=$RC): $IU2_OUT"
+fi
+
+# (h) A body that starts with '---' is still a description (front-matter is a
+#     real issue-body shape), not an unknown option.
+iu2_reset
+api_get() { IU2_GET_N=$((IU2_GET_N + 1)); _API_STATUS=200; _API_RESPONSE="$(iu2_json "$IU2_OLD_TITLE" $'---\nkey: value\n---')"; }
+RC=0; cmd_issue_update oelite/x/y 919 ethan $'---\nkey: value\n---' >"$T" 2>&1 || RC=$?
+if [[ $RC -eq 0 && "$(iu2_payload_value description)" == $'---\nkey: value\n---' ]]; then
+  pass 'leading --- body is accepted as a description (no option misparse)'
+else
+  fail "front-matter body rejected or mangled (rc=$RC): $(cat "$IU2_PUT_DATA")"
+fi
+rm -f "$T"
+
 print "\nTEST 55 (#224): mr-commits merges pages and fails closed on truncated/malformed evidence"
 
 # Stub API transport: serve canned commit pages keyed by the page query param.
