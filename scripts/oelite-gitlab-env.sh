@@ -37,9 +37,20 @@ fi
 # Toggle PAT validation. Skipping is faster but lets stale tokens through.
 _validate_pats="${OELITE_VALIDATE_PATS:-true}"
 
+# Numeric guard for the PAT cache (#240). The cache TTL/age feed `-gt`, `-lt`
+# and `$(( ))`; a non-numeric value (e.g. OELITE_PAT_CACHE_TTL=300s) would
+# otherwise surface a bare "bad math expression" / "parameter not set" shell
+# error. Treat empty/non-numeric as absent and re-derive, never do arithmetic
+# on it.
+_is_uint() { [[ -n "${1:-}" && "$1" == <-> ]] }
+
 # PAT validity cache TTL in seconds (default: 300 = 5 minutes)
 # Set OELITE_PAT_CACHE_TTL=0 to disable caching.
 _pat_cache_ttl="${OELITE_PAT_CACHE_TTL:-300}"
+if ! _is_uint "$_pat_cache_ttl"; then
+  echo "[WARN] OELITE_PAT_CACHE_TTL='$_pat_cache_ttl' is not a non-negative integer; using default 300s (#240)." >&2
+  _pat_cache_ttl=300
+fi
 _pat_cache_file="${TMPDIR:-/tmp}/oelite-pat-validity-$(id -u)"
 
 _agents=(emma marcus daniel sophia jonathan olivia ethan maya victor grace felix isabella)
@@ -52,9 +63,16 @@ _revalidated=0  # number of agents re-validated live (subset or all of cache hit
 _pat_cache_age() {
   local file="$1"
   if [[ -f "$file" ]]; then
-    local mtime
-    mtime=$(stat -f %m "$file" 2>/dev/null || echo 0)
-    echo $(( $(date +%s) - mtime ))
+    local mtime now
+    mtime=$(stat -f %m "$file" 2>/dev/null || stat -c %Y "$file" 2>/dev/null || echo 0)
+    now=$(date +%s 2>/dev/null || echo 0)
+    # Guard before arithmetic: non-numeric or empty -> treat as missing (no
+    # bare "bad math expression") (#240).
+    if ! _is_uint "$mtime" || ! _is_uint "$now"; then
+      echo -1
+      return 0
+    fi
+    echo $(( now - mtime ))
   else
     echo -1
   fi
@@ -70,7 +88,7 @@ _cache_fresh=false
 if [[ "$_validate_pats" == "true" && "$_pat_cache_ttl" -gt 0 ]]; then
   local _cache_age
   _cache_age=$(_pat_cache_age "$_pat_cache_file")
-  if [[ "$_cache_age" -ge 0 && "$_cache_age" -lt "$_pat_cache_ttl" ]]; then
+  if _is_uint "$_cache_age" && [[ "$_cache_age" -ge 0 && "$_cache_age" -lt "$_pat_cache_ttl" ]]; then
     _cache_fresh=true
   fi
 fi
@@ -275,3 +293,4 @@ else
 fi
 
 unset _agents _loaded _invalid _missing _revalidated _validate_pats _pat_cache_ttl _pat_cache_file _cache_age _cache_fresh _cache_entries _pats _pids _revalidate_pids _revalidate_agents _tmpdir _valid_entries _status agent var_name alias_name pat cached
+unfunction _is_uint _pat_cache_age _pat_cache_get 2>/dev/null || true

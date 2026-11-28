@@ -425,6 +425,31 @@ validate_agent() {
   fi
 }
 
+# ── Fail-closed primitives (#240) ──────────────────────────────────────────
+# Integer validation WITHOUT the `=~` operator. `=~` loads the zsh/regex
+# module on first use; on a host where that module is unavailable the
+# conditional can abort the enclosing function and leave a subcommand exiting
+# 0 with no output — a silent fail-OPEN. The numeric-range glob below is core
+# zsh and needs no extra module, so numeric-ID validation cannot depend on
+# regex availability.
+is_uint() { [[ -n "${1:-}" && "$1" == <-> ]] }   # non-negative integer (digits only)
+
+# Fail closed, naming the missing helper, when a required external command is
+# unavailable. A subcommand must never proceed — and never exit 0 — when one of
+# its helpers is missing (#240): the caller reads exit 0 as "nothing wrong".
+require_cmd() {
+  local dep="${1:-}" purpose="${2:-}"
+  if [[ -z "$dep" ]]; then
+    echo "[ERROR] require_cmd called without a dependency name (internal bug; fail closed)." >&2
+    return 1
+  fi
+  if ! command -v "$dep" >/dev/null 2>&1; then
+    echo "[ERROR] Missing required dependency: $dep${purpose:+ — $purpose}. Refusing to continue (fail closed, #240)." >&2
+    return 1
+  fi
+  return 0
+}
+
 api_call() {
   local method="$1"
   local endpoint="$2"
@@ -4670,13 +4695,23 @@ cmd_pipeline_jobs() {
   local pipeline_id="${2:-}"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$pipeline_id" || ! "$pipeline_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric pipeline ID required" >&2; return 1; }
+  # Numeric-ID validation must not depend on zsh/regex (#240): use is_uint.
+  { [[ -z "$pipeline_id" ]] || ! is_uint "$pipeline_id"; } && { echo "[ERROR] Numeric pipeline ID required" >&2; return 1; }
+
+  # Fail closed if a helper this verb needs is missing — never exit 0 silently.
+  require_cmd curl "GitLab API transport" || return 1
+  require_cmd python3 "pipeline-jobs JSON renderer" || return 1
 
   local encoded_path pat
   encoded_path=$(url_encode_path "$project_path")
   pat=$(get_pat "emma")
-  api_get "/projects/$encoded_path/pipelines/$pipeline_id/jobs?per_page=100" "$pat"
+  api_get "/projects/$encoded_path/pipelines/$pipeline_id/jobs?per_page=100" "$pat" || return 1
 
+  if [[ "$_API_STATUS" == "404" ]]; then
+    echo "[ERROR] Pipeline $pipeline_id not found in $project_path (HTTP 404)." >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
   if [[ "$_API_STATUS" != "200" ]]; then
     echo "[ERROR] Failed to fetch jobs for pipeline $pipeline_id (HTTP $_API_STATUS)" >&2
     api_error_hint "$_API_STATUS" "$project_path"
@@ -4684,26 +4719,44 @@ cmd_pipeline_jobs() {
     return 1
   fi
 
-  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+  # Render explicitly so a python3/parse failure is reported as a named helper
+  # failure with a non-zero exit, not a bare shell error or empty output (#240).
+  if ! printf '%s\n' "$_API_RESPONSE" | python3 -c '
 import json, sys
 
-jobs = json.load(sys.stdin)
+try:
+    jobs = json.load(sys.stdin)
+except Exception as exc:
+    print("[ERROR] pipeline-jobs: malformed jobs response (JSON parse failed: %s)" % exc, file=sys.stderr)
+    raise SystemExit(1)
 if not isinstance(jobs, list):
-    raise SystemExit("unexpected jobs response")
+    print("[ERROR] pipeline-jobs: unexpected jobs response shape (expected a JSON array)", file=sys.stderr)
+    raise SystemExit(1)
 if not jobs:
     print("No jobs found for pipeline.")
     raise SystemExit(0)
 
 print("ID     | STAGE        | STATUS     | NAME                           | QUEUED (UTC)       | FAILURE REASON")
 print("-" * 135)
+failed = []
 for job in jobs:
     queued = (job.get("queued_at", "") or job.get("created_at", "") or "")
     queued = queued.replace("T", " ")[:16] if queued else "-"
     print("{:<6} | {:<12} | {:<10} | {:<30} | {:<18} | {}".format(
         job.get("id", ""), job.get("stage", ""), job.get("status", ""),
         job.get("name", ""), queued, job.get("failure_reason") or "-"))
+    if job.get("status") == "failed":
+        failed.append(str(job.get("id", "")))
+
+if failed:
+    print("\nFAILED JOB IDS: " + ", ".join(failed))
+else:
+    print("\nFAILED JOB IDS: (none)")
 print("\nJob trace may contain sensitive build output; fetch it only when needed.")
-'
+'; then
+    echo "[ERROR] pipeline-jobs: JSON renderer (python3) failed; refusing to report a green pipeline (fail closed, #240)." >&2
+    return 1
+  fi
 }
 
 cmd_ci_vars() {
@@ -5231,7 +5284,7 @@ cmd_registry_tag() {
   local tag="${3:-}"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$repository_id" || ! "$repository_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric repository ID required" >&2; return 1; }
+  { [[ -z "$repository_id" ]] || ! is_uint "$repository_id"; } && { echo "[ERROR] Numeric repository ID required" >&2; return 1; }
   [[ -z "$tag" ]] && { echo "[ERROR] Tag name required" >&2; return 1; }
 
   local encoded_path pat encoded_tag
@@ -5268,7 +5321,7 @@ cmd_pipeline_job_trace() {
   local job_id="${2:-}"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$job_id" || ! "$job_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
+  { [[ -z "$job_id" ]] || ! is_uint "$job_id"; } && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
 
   local encoded_path pat
   encoded_path=$(url_encode_path "$project_path")
@@ -5292,7 +5345,7 @@ validate_job_artifact_args() {
   local project_path="$1" job_id="$2" artifact_path="$3"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$job_id" || ! "$job_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
+  { [[ -z "$job_id" ]] || ! is_uint "$job_id"; } && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
   [[ -z "$artifact_path" ]] && { echo "[ERROR] Artifact path required" >&2; return 1; }
   # Reject traversal and URL-hostile characters before any request is made.
   [[ "$artifact_path" == /* ]] && { echo "[ERROR] Artifact path must be relative (no leading '/')" >&2; return 1; }
@@ -5489,7 +5542,7 @@ cmd_pipeline_job_retry() {
   local agent="${3:-emma}"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$job_id" || ! "$job_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
+  { [[ -z "$job_id" ]] || ! is_uint "$job_id"; } && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
 
   validate_agent "$agent" || return 1
 
@@ -5624,7 +5677,7 @@ cmd_pipeline_cancel() {
   local agent="${3:-emma}"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$pipeline_id" || ! "$pipeline_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric pipeline ID required" >&2; return 1; }
+  { [[ -z "$pipeline_id" ]] || ! is_uint "$pipeline_id"; } && { echo "[ERROR] Numeric pipeline ID required" >&2; return 1; }
 
   validate_agent "$agent" || return 1
 
@@ -5685,7 +5738,7 @@ cmd_pipeline_retry() {
   local agent="${3:-emma}"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$pipeline_id" || ! "$pipeline_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric pipeline ID required" >&2; return 1; }
+  { [[ -z "$pipeline_id" ]] || ! is_uint "$pipeline_id"; } && { echo "[ERROR] Numeric pipeline ID required" >&2; return 1; }
 
   validate_agent "$agent" || return 1
 
@@ -5721,7 +5774,7 @@ cmd_pipeline_job_play() {
   local agent="${3:-emma}"
 
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
-  [[ -z "$job_id" || ! "$job_id" =~ ^[0-9]+$ ]] && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
+  { [[ -z "$job_id" ]] || ! is_uint "$job_id"; } && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
 
   validate_agent "$agent" || return 1
 
