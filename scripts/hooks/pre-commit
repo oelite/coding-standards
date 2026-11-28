@@ -11,6 +11,10 @@
 #   5. Runs scripts/check-requirements-authority.py --staged when factual
 #      requirements documents changed (blocks delivery-state injection into
 #      BRD/SRS/rulebook/user stories; see 6_documentation_standards/REQUIREMENTS-AUTHORITY.md)
+#   6. Refuses a commit when the worktree's git identity (user.email) drifts
+#      from its owner DNA (.git-worktree-owner, else .worktrees/<agent>[-<iid>]),
+#      so a reused/foreign/hand-created worktree can never silently attribute
+#      commits to the wrong agent (issue #241; see WORKTREE-OWNER-DNA.md).
 #
 # Human bypass: OELITE_HUMAN=1 or `git commit --no-verify` (discouraged for agents).
 #
@@ -92,6 +96,102 @@ EOF
     exit 1
     ;;
 esac
+
+# ── Check 2b: Worktree git identity matches owner DNA (prevent attribution drift) ──
+# Issue #241: the worktree-scoped identity lives in <worktree>/.git/config and
+# can silently drift (a reused/foreign worktree, a second session, or a hand-run
+# `git worktree add`), which would attribute commits to the wrong agent. Derive
+# the EXPECTED owner from the sanctioned sources — `.git-worktree-owner` first
+# (written by `worktree-create`, honours `--owner <member>`), then the directory
+# name `.worktrees/<agent>[-<iid>]` — and refuse the commit when the configured
+# `user.email` does not match. Cheap and offline: local git config only. No
+# identity is ever rewritten here — silent auto-correction would hide the drift.
+_known_agent() {
+  case "$1" in
+    emma|marcus|daniel|sophia|jonathan|olivia|ethan|maya|victor|grace|felix|isabella) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+wt_base=$(basename -- "$toplevel")
+_expected_owner=""
+if [[ -f "$toplevel/.git-worktree-owner" && ! -L "$toplevel/.git-worktree-owner" ]]; then
+  _owner_file=$(<"$toplevel/.git-worktree-owner")
+  _owner_file="${_owner_file//[[:space:]]/}"
+  if _known_agent "$_owner_file"; then _expected_owner="$_owner_file"; fi
+fi
+if [[ -z "$_expected_owner" && "$wt_base" == *-* ]]; then
+  _cand="${wt_base%-*}"
+  _suffix="${wt_base##*-}"
+  case "$_suffix" in
+    ''|*[!0-9]*) : ;;                                  # <agent>-<iid> requires a numeric issue suffix
+    *) if _known_agent "$_cand"; then _expected_owner="$_cand"; fi ;;
+  esac
+fi
+if [[ -z "$_expected_owner" ]] && _known_agent "$wt_base"; then
+  _expected_owner="$wt_base"
+fi
+_actual_email=$(git config --worktree --get user.email 2>/dev/null || git config --get user.email 2>/dev/null || true)
+if [[ -n "$_expected_owner" ]]; then
+  _expected_email="${_expected_owner}@phanes.ltd"
+  if [[ "$_actual_email" != "$_expected_email" ]]; then
+    cat >&2 <<EOF
+❌ OElite Identity Guard: COMMIT BLOCKED
+
+  Worktree identity drift — this commit would be attributed to the WRONG agent.
+
+    Worktree:          $toplevel
+    Expected owner:    $_expected_owner <$_expected_email>
+    Actual user.email: ${_actual_email:-<unset>}
+
+  The expected owner comes from .git-worktree-owner (or the worktree directory
+  name). Do NOT rewrite history to hide this. Correct the identity:
+
+    git config --worktree user.email "$_expected_email"
+    git config --worktree user.name  "<owner-display-name>"
+
+  If this worktree legitimately changed hands, record the new owner instead:
+
+    $_wrapper_hint worktree-owner $wt_base <new-owner>
+
+  If you are a HUMAN developer, bypass with:
+    OELITE_HUMAN=1 git commit ...
+EOF
+    exit 1
+  fi
+else
+  # No derivable owner metadata (hand-created worktree / unparseable name).
+  # A recognised agent identity is a clear warning; anything else is refused so
+  # the sanctioned `worktree-create` path is the source of valid attribution.
+  if [[ -n "$_actual_email" && "$_actual_email" == *@phanes.ltd ]] && _known_agent "${_actual_email%@phanes.ltd}"; then
+    cat >&2 <<EOF
+⚠️  OElite Identity Guard: owner cannot be cross-checked
+
+  $toplevel is not named .worktrees/<agent>[-<iid>] and has no
+  .git-worktree-owner file, so identity drift cannot be detected here. Create
+  worktrees with '$_wrapper_hint worktree-create <agent> ...' instead.
+
+  Commit will proceed with user.email=$_actual_email.
+EOF
+  else
+    cat >&2 <<EOF
+❌ OElite Identity Guard: COMMIT BLOCKED
+
+  This worktree's owner cannot be verified and its user.email is not a
+  recognised agent identity:
+
+    Worktree:          $toplevel
+    Actual user.email: ${_actual_email:-<unset>}
+
+  Worktrees must be created with:
+    $_wrapper_hint worktree-create <agent> feature/<branch> --issue <iid>
+  which records the owner in .git-worktree-owner and sets a known identity.
+
+  If you are a HUMAN developer, bypass with:
+    OELITE_HUMAN=1 git commit ...
+EOF
+    exit 1
+  fi
+fi
 
 # ── Check 3: Cross-check branch vs .oe-scope issue ──
 scope_file="$toplevel/.oe-scope"
