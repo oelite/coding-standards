@@ -2162,6 +2162,153 @@ else
 fi
 mr_author_fixture=""
 
+# ────────────────────────────────────────────────────────────────────
+# Part B4b-247 — #247 / bug-231: an author-bound triggered reviewer
+# (Emma PO ratification, #247 note 139504 — Option A)
+# ────────────────────────────────────────────────────────────────────
+print "\nPart B4b-247 — author-bound triggered reviewer (Option A, TRIGGER-SELF)"
+
+# G1 (AC1): the bound reviewer IS the MR author (maya, persistence-crud). The
+# rule binds an independent reviewer, so maya is removed for this MR, the merge
+# proceeds on the two distinct non-author approvals, and the waiver is echoed as
+# a named TRIGGER-SELF record in the output AND the durable merge note.
+# OELITE_SECURITY_REVIEWERS=grace keeps the (unrelated) security-reviewer set
+# valid for a maya-authored MR, exactly as the live origin-auth !1485/!1489 do.
+mr_author_fixture=maya.phanes
+changes_fixture='{"changes":[{"old_path":"core/Origin.Data/LlmIntegration/LlmSessionRepository.cs","new_path":"core/Origin.Data/LlmIntegration/LlmSessionRepository.cs"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
+OELITE_SECURITY_REVIEWERS='grace' merge_run emma --sha "$REVIEWED_SHA"
+g1_merge_records=$(grep -c '^\[MERGE-RECORD\] TRIGGER-SELF' <<< "$OUT" || true)
+g1_note_records=$( (grep -o 'TRIGGER-SELF persistence-crud maya' "$MERGE_NOTE_LOG" 2>/dev/null || true) | wc -l | tr -d ' ')
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
+      "$OUT" == *'TRIGGER-SELF persistence-crud maya core/Origin.Data/LlmIntegration/LlmSessionRepository.cs'* &&
+      "$OUT" == *'[MERGE-RECORD] TRIGGER-SELF persistence-crud maya'* &&
+      "$OUT" != *'approvals_triggered_reviewer'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG" &&
+   grep -q 'TRIGGER-SELF persistence-crud maya' "$MERGE_NOTE_LOG" &&
+   [[ "$g1_merge_records" -eq 1 && "$g1_note_records" -eq 1 ]]; then
+  pass "G1 author==bound reviewer proceeds with exactly ONE named TRIGGER-SELF record (output + note)"
+else
+  fail "G1 got rc=$RC merge_records=$g1_merge_records note_records=$g1_note_records out=$OUT notes=$(cat "$MERGE_NOTE_LOG" 2>/dev/null | head -c 400)"
+fi
+
+# G2 (AC2): a NON-author bound reviewer who is missing still refuses
+# approvals_triggered_reviewer — the waiver is author-only, never general.
+mr_author_fixture=daniel.phanes
+changes_fixture='{"changes":[{"old_path":"core/apex/Persistence/IdempotentWriteRecordRepository.cs","new_path":"core/apex/Persistence/IdempotentWriteRecordRepository.cs"}]}'
+notes_fixture="$notes_clear"
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'triggered reviewer'* && "$OUT" == *'maya'* &&
+      "$OUT" == *'persistence-crud'* && "$OUT" != *'[MERGE-RECORD] TRIGGER-SELF'* ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "G2 non-author bound reviewer missing still refuses approvals_triggered_reviewer (no waiver)"
+else
+  fail "G2 got rc=$RC out=$OUT"
+fi
+
+# G3 (AC3, merge path): the author is the ONLY security-path reviewer. Dropping
+# the author would leave an EMPTY security requirement, so the merge path
+# refuses loudly (security_reviewer_set_invalid) — never a silent empty security
+# set. NOTE (review round, Grace note 139703): this refusal comes from the
+# pre-existing up-front security_reviewers() validation, so G3 does NOT pin the
+# effective() security-path guard. That guard is load-bearing on the STATUS path
+# and is pinned by G5 (which goes red when the guard is disabled).
+mr_author_fixture=maya.phanes
+changes_fixture='{"changes":[{"old_path":"scripts/oelite-gitlab.sh","new_path":"scripts/oelite-gitlab.sh"}]}'
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'security_reviewer_set_invalid'* ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "G3 author==only security-path reviewer: merge path refuses security_reviewer_set_invalid"
+else
+  fail "G3 got rc=$RC out=$OUT"
+fi
+
+# G3b (security-path reasoning): with a DISTINCT non-author security reviewer
+# configured, the author is dropped from security-path like any other rule and
+# the remaining independent reviewer satisfies it — recorded as TRIGGER-SELF.
+mr_author_fixture=maya.phanes
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+OELITE_SECURITY_REVIEWERS='grace' merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
+      "$OUT" == *'TRIGGER-SELF security-path maya scripts/oelite-gitlab.sh'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "G3b distinct non-author security reviewer remains; author dropped with TRIGGER-SELF"
+else
+  fail "G3b got rc=$RC out=$OUT"
+fi
+
+# G4 (AC4): mr-status reports the SAME waiver (no deficit for the author-bound
+# rule) and still reports every other deficit (olivia on the validation path).
+mr_author_fixture=maya.phanes
+changes_fixture='{"changes":[{"old_path":"core/Origin.Data/LlmIntegration/LlmSessionRepository.cs","new_path":"core/Origin.Data/LlmIntegration/LlmSessionRepository.cs"},{"old_path":"src/Api/RequestValidator.cs","new_path":"src/Api/RequestValidator.cs"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
+OUT=$(OELITE_SECURITY_REVIEWERS='grace' cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'WAIVED: triggered reviewer maya'* && "$OUT" == *'persistence-crud'* &&
+      "$OUT" == *'DEFICIT: triggered reviewer olivia'* && "$OUT" == *'validation-endpoint'* &&
+      "$OUT" != *'DEFICIT: triggered reviewer maya'* ]]; then
+  pass "G4 mr-status reports the author-bound waiver and still reports other deficits"
+else
+  fail "G4 got: $OUT"
+fi
+mr_author_fixture=""
+changes_fixture='{"changes":[{"old_path":"src/readme.md","new_path":"src/readme.md"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
+
+# G5 (Finding 1, Grace note 139703) — THE guard pin. Author == the only
+# security-path reviewer, exercised on the STATUS path. `mr-status` must report
+# the requirement it will NOT waive (`DEFICIT: triggered reviewer maya` naming
+# security-path) and must NOT emit a `WAIVED: triggered reviewer maya` line.
+# This is the branch effective()'s `security-path` never-empty guard protects;
+# with the guard disabled the status path emits TRIGGER-SELF (a waiver) while
+# the merge path still refuses security_reviewer_set_invalid — the divergence
+# this change exists to prevent. Mutation-confirmed red without the guard.
+mr_author_fixture=maya.phanes
+changes_fixture='{"changes":[{"old_path":"scripts/oelite-gitlab.sh","new_path":"scripts/oelite-gitlab.sh"}]}'
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya'* && "$OUT" == *'security-path'* &&
+      "$OUT" != *'WAIVED: triggered reviewer maya'* ]]; then
+  pass "G5 mr-status reports the author-only security requirement as a DEFICIT, never a waiver"
+else
+  fail "G5 got: $OUT"
+fi
+
+# G5b (no status/merge divergence for that shape): the merge path for the SAME
+# evidence refuses security_reviewer_set_invalid. Status and merge agree that the
+# security requirement is unmet; neither waives it.
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'security_reviewer_set_invalid'* ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "G5b same shape: merge refuses security_reviewer_set_invalid (no divergence, no PUT)"
+else
+  fail "G5b got rc=$RC out=$OUT"
+fi
+
+# G6 (Finding 2, Grace note 139703): a RENAME touches two genuinely different
+# matching paths, so it must produce one TRIGGER-SELF record PER PATH (not one
+# deduped away, and not silently collapsed to a single path).
+mr_author_fixture=maya.phanes
+changes_fixture='{"changes":[{"old_path":"core/Apex/Persistence/OldRepository.cs","new_path":"core/Apex/Persistence/NewRepository.cs"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+OELITE_SECURITY_REVIEWERS='grace' merge_run emma --sha "$REVIEWED_SHA"
+g6_merge_records=$(grep -c '^\[MERGE-RECORD\] TRIGGER-SELF' <<< "$OUT" || true)
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
+      "$OUT" == *'TRIGGER-SELF persistence-crud maya core/Apex/Persistence/OldRepository.cs'* &&
+      "$OUT" == *'TRIGGER-SELF persistence-crud maya core/Apex/Persistence/NewRepository.cs'* &&
+      "$g6_merge_records" -eq 2 ]] &&
+   grep -q 'TRIGGER-SELF persistence-crud maya core/Apex/Persistence/OldRepository.cs' "$MERGE_NOTE_LOG" &&
+   grep -q 'TRIGGER-SELF persistence-crud maya core/Apex/Persistence/NewRepository.cs' "$MERGE_NOTE_LOG"; then
+  pass "G6 rename: two distinct matching paths yield TWO per-path TRIGGER-SELF records"
+else
+  fail "G6 got rc=$RC records=$g6_merge_records out=$OUT"
+fi
+mr_author_fixture=""
+changes_fixture='{"changes":[{"old_path":"src/readme.md","new_path":"src/readme.md"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
+
 # D14 (#190b precision): an incidental red-pipeline mention in a DIFFERENT
 # sentence does not scope a withhold for an unrelated reason.
 F=$(fixture "$(note 320 2026-11-25T22:45:00Z maya.phanes "Verdict: PASS at $REVIEWED_SHA

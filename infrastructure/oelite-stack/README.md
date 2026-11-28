@@ -596,7 +596,7 @@ The authenticated probe is deferred until it can be verified to keep credentials
 out of command arguments and logs and to distinguish rejected credentials from
 insufficient management permissions, unavailable endpoints, and ambiguous responses.
 
-The `scripts-regression` CI job runs the offline drift suite. From the repository
+The `stack-infra-tests` CI job runs the offline drift suite. From the repository
 root: `bash infrastructure/oelite-stack/scripts/tests/test-health-drift.sh`.
 
 ### `ORIGIN_AUTH_KEY_ENCRYPTION` local test decision
