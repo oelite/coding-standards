@@ -29,6 +29,7 @@ repo=$(mktemp -d)
 repo=${repo:A}
 trap 'rm -rf -- "$repo"' EXIT
 
+export OELITE_IDENTITY_AUDIT="$repo/identity-audit.log"
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_SYSTEM=/dev/null
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
@@ -66,7 +67,7 @@ POST_STATUS=201
 POST_FAIL=0
 PROBE_STATUS=200 PROBE_FAIL=0 PROBE_BODY='{"username":"grace.phanes"}'
 APPROVALS_STATUS=200 APPROVALS_BODY=''
-MR_STATUS=200 MR_BODY="{\"iid\":283,\"sha\":\"$HEAD_SHA\"}"
+MR_STATUS=200 MR_BODY='{"iid":283,"sha":"'$HEAD_SHA'","author":{"username":"daniel.phanes"}}'
 
 curl() {
   local -a a=("$@")
@@ -133,7 +134,7 @@ reset_stubs() {
   POST_STATUS=201; POST_FAIL=0
   PROBE_STATUS=200; PROBE_FAIL=0; PROBE_BODY='{"username":"grace.phanes"}'
   APPROVALS_STATUS=200; APPROVALS_BODY=''
-  MR_STATUS=200; MR_BODY="{\"iid\":283,\"sha\":\"$HEAD_SHA\"}"
+  MR_STATUS=200; MR_BODY='{"iid":283,"sha":"'$HEAD_SHA'","author":{"username":"daniel.phanes"}}'
 }
 
 print '\n== #177: guarded exact-head success sends the sha precondition =='
@@ -186,7 +187,7 @@ if [[ ! -s "$CURL_LOG" ]]; then pass 'unknown option sent no request'; else fail
 
 print '\n== #177: native 409 head drift fails closed with no retry =='
 reset_stubs
-POST_STATUS=409; MR_BODY="{\"iid\":283,\"sha\":\"$MOVED_SHA\"}"
+POST_STATUS=409; MR_BODY='{"iid":283,"sha":"'$MOVED_SHA'","author":{"username":"daniel.phanes"}}'
 approve_run oelite/test/repo 283 grace --expect-sha "$HEAD_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'approval_sha_conflict'* ]]; then pass '409 classified approval_sha_conflict'; else fail "409 misclassified: $OUT"; fi
 if [[ "$OUT" == *"$MOVED_SHA"* ]]; then pass '409 diagnostic reports the observed head'; else fail "observed head missing: $OUT"; fi

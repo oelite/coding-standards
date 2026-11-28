@@ -202,6 +202,216 @@ if [[ "${1:-}" == mr-merge && -n "${4:-}" && "${4:-}" != -* ]]; then
   mr_merge_validate_agent "$4" "$3" || exit 1
 fi
 
+# ── Durable identity audit (#254) ──────────────────────────────────────────
+# The wrapper selects its credential from an agent-name argument and holds all
+# twelve PATs, so a recorded approval proves only that two NAMES consented, not
+# that two PEOPLE did. This block writes the durable, append-only local record
+# of every identity-bearing action: UTC timestamp, subcommand, claimed
+# identity, invoking session id, target, and the outcome.
+#
+# Two lines are appended per action: an `attempt` line BEFORE any API call (so
+# the intent survives a killed process or a crashed request) and an `outcome`
+# line after the call. The read-back command coalesces the pair by attempt id.
+# Neither writer accepts token material as an input, so a PAT value can never
+# reach the log. The log directory is created 0700 and the file 0600.
+#
+# A log that cannot be written refuses the action before any request: the audit
+# record is a precondition of identity-bearing work, not a best-effort extra.
+ID_AUDIT_FIELD_MAX=160
+
+identity_audit_path() {
+  if [[ -n "${OELITE_IDENTITY_AUDIT:-}" ]]; then
+    print -r -- "$OELITE_IDENTITY_AUDIT"
+    return 0
+  fi
+  local base="${XDG_STATE_HOME:-}"
+  if [[ -z "$base" ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+      return 1
+    fi
+    base="$HOME/.local/state"
+  fi
+  print -r -- "$base/oelite/identity-audit.log"
+}
+
+# Defence in depth: fields are flattened to one line and stripped of control
+# characters and the field separator before they can reach the log.
+identity_audit_sanitize() {
+  local value="${1:-}"
+  value="${value//$'\n'/ }"
+  value="${value//$'\r'/ }"
+  value="${value//$'\t'/ }"
+  value="${value//\|/\/}"
+  value="$(printf '%s' "$value" | LC_ALL=C tr -d '[:cntrl:]')"
+  print -r -- "${value[1,${ID_AUDIT_FIELD_MAX}]}"
+}
+
+identity_audit_now() {
+  date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+identity_audit_write() {
+  local line="$1"
+  local log log_dir
+  log="$(identity_audit_path)" || return 1
+  [[ -n "$log" ]] || return 1
+  log_dir="${log:h}"
+  if [[ -n "$log_dir" && "$log_dir" != "." ]]; then
+    ( umask 077; mkdir -p -- "$log_dir" ) 2>/dev/null || return 1
+    chmod 700 -- "$log_dir" 2>/dev/null || true
+  fi
+  ( umask 077; print -r -- "$line" >> "$log" ) 2>/dev/null || return 1
+  chmod 600 -- "$log" 2>/dev/null || true
+  return 0
+}
+
+identity_audit_session() {
+  local session="${OPENCODE_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${CLAUDE_SESSION_ID:-${OELITE_SESSION_ID:-}}}}"
+  [[ -n "$session" ]] || session="-"
+  identity_audit_sanitize "$session"
+}
+
+# identity_audit_begin <subcommand> <identity> <target> — prints the attempt id
+# on success, returns non-zero (and refuses the action) when the record cannot
+# be written.
+identity_audit_begin() {
+  local sub="$1" identity="$2" target="$3"
+  local ts attempt line
+  ts="$(identity_audit_now)"
+  attempt="${ts//[^0-9]/}-$$-${RANDOM}"
+  line="$ts|attempt=$attempt|event=attempt|cmd=$(identity_audit_sanitize "$sub")|identity=$(identity_audit_sanitize "$identity")|session=$(identity_audit_session)|target=$(identity_audit_sanitize "$target")"
+  if ! identity_audit_write "$line"; then
+    echo "[ERROR] Identity audit unavailable: the durable audit record could not be written for '$sub' as '$identity' (identity_audit_unavailable). No API request was sent. Set OELITE_IDENTITY_AUDIT to a writable file path." >&2
+    return 1
+  fi
+  print -r -- "$attempt"
+}
+
+# identity_audit_finish <attempt-id> <outcome> — never fails the action; a
+# missing outcome line leaves the attempt visible as `pending`.
+identity_audit_finish() {
+  local attempt="$1" outcome="$2"
+  local ts
+  ts="$(identity_audit_now)"
+  if ! identity_audit_write "$ts|attempt=$attempt|event=outcome|outcome=$(identity_audit_sanitize "$outcome")"; then
+    echo "[WARN] Identity audit: the outcome of attempt $attempt could not be appended." >&2
+  fi
+  return 0
+}
+
+# identity_audit_run <subcommand> <identity> <target> <function> [args...] —
+# records the attempt, runs the existing command body unchanged, then records
+# the outcome. Existing decision logic is not touched.
+identity_audit_run() {
+  local sub="$1" identity="$2" target="$3" fn="$4"
+  shift 4
+  local audit_id rc=0 outcome
+  audit_id="$(identity_audit_begin "$sub" "$identity" "$target")" || return 1
+  "$fn" "$@" || rc=$?
+  outcome="failed"
+  if (( rc == 0 )); then
+    outcome="ok"
+  fi
+  identity_audit_finish "$audit_id" "$outcome"
+  return $rc
+}
+
+# Read-only, value-free view of the audit log. Runs before the credential
+# loader (below) so it needs no PAT and makes no network request.
+identity_audit_cli() {
+  local last=20 filter_identity="" filter_target=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --last)
+        if [[ ! "${2:-}" =~ '^[1-9][0-9]*$' ]]; then
+          echo "[ERROR] identity-audit: --last requires a positive integer" >&2
+          return 1
+        fi
+        last="$2"; shift 2 ;;
+      --identity)
+        if [[ -z "${2:-}" ]]; then
+          echo "[ERROR] identity-audit: --identity requires a value" >&2
+          return 1
+        fi
+        filter_identity="$2"; shift 2 ;;
+      --target)
+        if [[ -z "${2:-}" ]]; then
+          echo "[ERROR] identity-audit: --target requires a value" >&2
+          return 1
+        fi
+        filter_target="$2"; shift 2 ;;
+      -h|--help)
+        print -r -- "Usage: oelite-gitlab.sh identity-audit [--last N] [--identity NAME] [--target SUBSTRING]"
+        return 0 ;;
+      *)
+        echo "[ERROR] identity-audit: unknown option: $1" >&2
+        return 1 ;;
+    esac
+  done
+
+  local log
+  if ! log="$(identity_audit_path)"; then
+    echo "[ERROR] identity-audit: no audit log path available (set OELITE_IDENTITY_AUDIT or HOME/XDG_STATE_HOME)." >&2
+    return 1
+  fi
+  if [[ ! -f "$log" ]]; then
+    echo "No identity audit log at $log (no identity-bearing action has been recorded)."
+    return 0
+  fi
+
+  awk -F'|' -v last="$last" -v fid="$filter_identity" -v ftgt="$filter_target" '
+    function fval(line, name,   n, i, a) {
+      n = split(line, a, "|")
+      for (i = 1; i <= n; i++) {
+        if (index(a[i], name "=") == 1) return substr(a[i], length(name) + 2)
+      }
+      return ""
+    }
+    {
+      id = fval($0, "attempt")
+      if (id == "") next
+      ev = fval($0, "event")
+      if (!(id in seen)) {
+        seen[id] = 1
+        order[++count] = id
+        ts[id] = $1
+        outcome[id] = "pending"
+      }
+      if (ev == "attempt") {
+        cmd[id] = fval($0, "cmd")
+        ident[id] = fval($0, "identity")
+        sess[id] = fval($0, "session")
+        tgt[id] = fval($0, "target")
+      } else if (ev == "outcome") {
+        outcome[id] = fval($0, "outcome")
+      }
+    }
+    END {
+      m = 0
+      for (i = 1; i <= count; i++) {
+        id = order[i]
+        if (fid != "" && ident[id] != fid) continue
+        if (ftgt != "" && index(tgt[id], ftgt) == 0) continue
+        matched[++m] = id
+      }
+      start = m - last + 1
+      if (start < 1) start = 1
+      printf "%-20s  %-14s  %-10s  %-24s  %-40s  %s\n", "TIMESTAMP", "SUBCOMMAND", "IDENTITY", "SESSION", "TARGET", "OUTCOME"
+      for (i = start; i <= m; i++) {
+        id = matched[i]
+        printf "%-20s  %-14s  %-10s  %-24s  %-40s  %s\n", ts[id], cmd[id], ident[id], sess[id], tgt[id], outcome[id]
+      }
+    }
+  ' "$log"
+}
+
+# Identity audit is read-only and credential-free: dispatch it before the
+# loader so a log query never triggers PAT validation or a network request.
+if [[ "${1:-}" == identity-audit ]]; then
+  shift
+  if identity_audit_cli "$@"; then exit 0; else exit 1; fi
+fi
+
 source "$SCRIPT_DIR/oelite-gitlab-env.sh" || {
   echo "[ERROR] Failed to source oelite-gitlab-env.sh" >&2
   exit 1
@@ -1656,7 +1866,15 @@ cmd_issue_assign() {
   fi
 }
 
+# #254: identity-bearing commands record an audit attempt before their first
+# API call and an outcome after it; the implementation body is unchanged.
 cmd_issue_comment() {
+  local agent="${3:-}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "issue-comment" "$agent" "${1:-} #${2:-}" cmd_issue_comment_impl "$@"
+}
+
+cmd_issue_comment_impl() {
   local project_path="$1"
   local iid="$2"
   local agent="$3"
@@ -1687,6 +1905,12 @@ cmd_issue_comment() {
 }
 
 cmd_issue_status() {
+  local agent="${3:-}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "issue-status" "$agent" "${1:-} #${2:-}" cmd_issue_status_impl "$@"
+}
+
+cmd_issue_status_impl() {
   local project_path="$1"
   local iid="$2"
   local agent="$3"
@@ -2780,6 +3004,12 @@ cmd_worktree_check_stale() {
 }
 
 cmd_mr_create() {
+  local agent="${2:-}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "mr-create" "$agent" "${1:-} ${3:-}->${4:-}" cmd_mr_create_impl "$@"
+}
+
+cmd_mr_create_impl() {
   local project_path="$1"
   local agent="$2"
   local source_branch="$3"
@@ -3025,6 +3255,12 @@ sys.stdout.write(url)
 }
 
 cmd_mr_comment() {
+  local agent="${3:-}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "mr-comment" "$agent" "${1:-} !${2:-}" cmd_mr_comment_impl "$@"
+}
+
+cmd_mr_comment_impl() {
   local project_path="$1"
   local mr_iid="$2"
   local agent="$3"
@@ -3082,6 +3318,12 @@ cmd_mr_comment() {
 }
 
 cmd_mr_note_edit() {
+  local agent="${3:-}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "mr-note-edit" "$agent" "${1:-} !${2:-} note !${4:-}" cmd_mr_note_edit_impl "$@"
+}
+
+cmd_mr_note_edit_impl() {
   # Author-only note edit (sanctioned extension): PUT replaces the note body.
   # Intended for governance corrections such as reclassifying a formal
   # verdict statement posted by a non-roster author (see verdict gate #173).
@@ -3226,6 +3468,12 @@ print("recorded" if username in names else "absent")
 }
 
 cmd_mr_approve() {
+  local agent="${3:-}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "mr-approve" "$agent" "${1:-} !${2:-}" cmd_mr_approve_impl "$@"
+}
+
+cmd_mr_approve_impl() {
   local project_path="$1"
   local mr_iid="$2"
   local agent="$3"
@@ -3292,6 +3540,36 @@ cmd_mr_approve() {
       echo "[ERROR] MR !$mr_iid guarded approval refused for $agent: the acting credential authenticates as '$probe_user', not the declared reviewer '$approver' (identity_mismatch); no agent may approve as another reviewer. No approval request sent (fail closed)." >&2
       return 1
     fi
+  fi
+
+  # #254: the MR author may never approve their own MR through the wrapper's
+  # own path. GitLab may also block self-approval; refusing here first closes
+  # the wrapper's path regardless of platform behaviour. The author is read
+  # with the acting PAT, and an unreadable MR refuses (fail closed): an author
+  # that could not be verified is never treated as "not the author".
+  local author_rc=0 mr_author=""
+  api_get "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" || author_rc=$?
+  if [[ -n "${_API_LOCAL_REFUSED:-}" ]]; then
+    # A missing/empty PAT never reaches GitLab; keep the #162 local class.
+    echo "[ERROR] MR !$mr_iid approval refused for $agent: PAT is missing or empty for this agent (local_missing_pat); no request sent. Run 'oelite-gitlab.sh setup' to verify PAT validity." >&2
+    return 1
+  fi
+  if (( author_rc != 0 )); then
+    echo "[ERROR] MR !$mr_iid approval refused for $agent: the MR read for the author-identity check failed before an HTTP response (author_unverified); no approval request sent (fail closed)." >&2
+    return 1
+  fi
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] MR !$mr_iid approval refused for $agent: the MR read for the author-identity check returned HTTP ${_API_STATUS:-unknown} (author_unverified); no approval request sent (fail closed)." >&2
+    return 1
+  fi
+  mr_author="$(printf '%s' "$_API_RESPONSE" | mr_merge_author_username)" || mr_author=""
+  if [[ -z "$mr_author" ]]; then
+    echo "[ERROR] MR !$mr_iid approval refused for $agent: the MR read carried no usable author identity (author_unverified); no approval request sent (fail closed)." >&2
+    return 1
+  fi
+  if [[ "$mr_author" == "$approver" ]]; then
+    echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the claimed identity is the MR author, and an author may never approve their own MR (author_identity_refused). No approval request sent." >&2
+    return 1
   fi
 
   local post_rc=0
@@ -3430,6 +3708,12 @@ cmd_mr_approve() {
 }
 
 cmd_mr_unapprove() {
+  local agent="${3:-}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "mr-unapprove" "$agent" "${1:-} !${2:-}" cmd_mr_unapprove_impl "$@"
+}
+
+cmd_mr_unapprove_impl() {
   local project_path="$1"
   local mr_iid="$2"
   local agent="$3"
@@ -7857,6 +8141,15 @@ PYVERDICT
 
 
 cmd_mr_merge() {
+  local agent=emma
+  if [[ -n "${3:-}" && "${3:-}" != -* ]]; then
+    agent="$3"
+  fi
+  validate_agent "$agent" || return 1
+  identity_audit_run "mr-merge" "$agent" "${1:-} !${2:-}" cmd_mr_merge_impl "$@"
+}
+
+cmd_mr_merge_impl() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
   local agent=emma expected_sha=""
@@ -8396,6 +8689,12 @@ print(json.dumps({"body": body}))
 }
 
 cmd_mr_close() {
+  local agent="${3:-emma}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "mr-close" "$agent" "${1:-} !${2:-}" cmd_mr_close_impl "$@"
+}
+
+cmd_mr_close_impl() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
   local agent="${3:-emma}"
@@ -11170,6 +11469,21 @@ COMMANDS:
   mr-close <project-path> <mr-iid> <agent>
     Close a merge request without merging (e.g. superseded, obsolete).
     Example: oelite-gitlab.sh mr-close uranus/origin-auth 15 emma
+
+  identity-audit [--last N] [--identity NAME] [--target SUBSTRING]
+    READ-ONLY, value-free view of the durable local identity audit (#254).
+    Every identity-bearing command (mr-approve, mr-unapprove, mr-comment,
+    mr-note-edit, mr-merge, mr-create, mr-close, issue-comment, issue-status)
+    appends an
+    append-only record BEFORE its API call: UTC timestamp, subcommand, claimed
+    identity, invoking session id (OPENCODE_SESSION_ID/CLAUDE_SESSION_ID or
+    OELITE_SESSION_ID), target, and the outcome after the call. The log lives
+    at $OELITE_IDENTITY_AUDIT when set, otherwise
+    $XDG_STATE_HOME/oelite/identity-audit.log (default ~/.local/state/...);
+    directory 0700, file 0600. No token material can reach the log. The
+    read-back needs no credential (dispatches before the PAT loader).
+    Example: oelite-gitlab.sh identity-audit --last 20 --identity ethan
+    Example: oelite-gitlab.sh identity-audit --target 'oelite/jupiter/apex'
 
   issue-audit <project-path>
     List issues still open whose linked MRs were merged (#230).

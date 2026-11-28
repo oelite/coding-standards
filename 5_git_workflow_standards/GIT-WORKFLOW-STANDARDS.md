@@ -387,6 +387,18 @@ These limitations do not weaken the fail-closed direction: unknown evidence refu
 - **No silent state flips.** Closure of the linked issue is an **explicit evidence-backed step by the merge authority**, never a commit-trailer side effect: a `Closes #…` keyword on the merge commit auto-closes the issue before any evidence lands. The wrapper-side fix for that class is tracked separately on **#224** and is intentionally not duplicated here.
 - **Cross-references.** `AGENTS.md` § HARD GATES carries the author-facing one-line rule; incident record on #221.
 
+### 1.9.13 Durable identity audit & author-identity refusal (#254)
+
+GitLab authenticates a **token**, not a person, and the wrapper holds all twelve PATs. A recorded approval therefore proves that two NAMES consented, not that two PEOPLE did. Two additive controls raise that bar; neither changes an existing gate's decision.
+
+- **Durable local audit (append-only).** Every identity-bearing subcommand (`mr-approve`, `mr-unapprove`, `mr-comment`, `mr-note-edit`, `mr-merge`, `mr-create`, `mr-close`, `issue-comment`, `issue-status`) appends an `attempt` record **before its first API call** — UTC timestamp, subcommand, claimed identity, invoking session id (`OPENCODE_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` / `CLAUDE_SESSION_ID` / `OELITE_SESSION_ID`), and the target (project path plus MR `!iid` or issue `#iid`) — and an `outcome` record (`ok` / `failed`) after the call. A killed process or a failed request still leaves the attempt on disk.
+- **Location and permissions.** `$OELITE_IDENTITY_AUDIT` when set, otherwise `$XDG_STATE_HOME/oelite/identity-audit.log` (default `~/.local/state/oelite/identity-audit.log`). The directory is created `0700` and the file `0600`.
+- **No secret material.** The writers accept only the enumerated fields; note/MR bodies, request headers and PAT values never reach the log. `identity-audit [--last N] [--identity NAME] [--target SUBSTRING]` prints a value-free table and dispatches before the PAT loader, so a query makes no network request.
+- **Fail closed when unauditable.** If the audit record cannot be written, the identity-bearing action refuses (`identity_audit_unavailable`) before any request. An unaudited consent action is not permitted.
+- **Author-identity refusal.** `mr-approve` reads the MR author with the acting PAT and refuses (`author_identity_refused`) when the claimed identity **is** the MR author, before any approve request. An unreadable or author-less MR refuses (`author_unverified`); an unverified author is never treated as "not the author". `mr-comment` is deliberately **not** author-restricted so an author can post a disclosure.
+- **Usage.** `identity-audit` is a forensic read-back, not a consent proof: it records who *claimed* which identity from which session. Consent still rests on the exact-head approvals and verdicts above.
+- **Cross-references.** Incident records: apex `!679` note 141428, apex `!680` note 142419, issue #254 notes 142434/142659.
+
 ---
 
 ## 2. Team Identity Registry

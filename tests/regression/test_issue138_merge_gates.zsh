@@ -25,6 +25,7 @@ repo=$(mktemp -d)
 repo=${repo:A}
 trap 'rm -rf -- "$repo"' EXIT
 
+export OELITE_IDENTITY_AUDIT="$repo/identity-audit.log"
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_SYSTEM=/dev/null
 
