@@ -6182,7 +6182,7 @@ TRIGGER_RULES = (
 )
 
 
-def security_reviewers(author=None, substitute=None):
+def security_reviewers(author=None, substitute=None, consent_required=True):
     """Effective security-reviewer requirement for the security-path rule.
 
     #190c hardening (Maya !245 note 130376, Objection 1):
@@ -6196,6 +6196,15 @@ def security_reviewers(author=None, substitute=None):
       flag, never ambient alone) replaces the built-in requirement with the
       named reviewer; the same two refusals apply, named
       `substitute_reviewer_refused`.
+
+    #251 (bug-234): `consent_required` controls ONLY the final "somebody in the
+    set can actually consent" refusal (`security_reviewer_set_invalid`). It is
+    True wherever the security-path rule fires. The merge path evaluates the
+    *configuration* guards above against every MR (an invalid ambient export is
+    a configuration defect regardless of the diff) but defers the consent check
+    to the moment a changed path actually matches a security pattern — an MR
+    that touches no security path has no security requirement to satisfy, so
+    there is nothing for the author-bound identity to invalidate.
     """
     if substitute is not None:
         if substitute == "emma":
@@ -6223,8 +6232,9 @@ def security_reviewers(author=None, substitute=None):
     # Fail closed if the effective requirement contains no identity that can
     # actually consent: the merge authority (emma) and the MR author can never
     # satisfy it (their approvals do not count). A configured set that leaves
-    # only such identities is invalid on sight — named refusal, no PUT.
-    if not any(r != "emma" and (author is None or r != author) for r in reviewers):
+    # only such identities is invalid on sight — named refusal, no PUT. #251:
+    # evaluated only when the security-path rule fires (see the docstring).
+    if consent_required and not any(r != "emma" and (author is None or r != author) for r in reviewers):
         refuse("security_reviewer_set_invalid", author or "unknown")
     return tuple(reviewers)
 
@@ -6274,18 +6284,33 @@ def triggered_rules(paths, author, substitute, security_reviewer_set=None):
     Unchanged: the two-distinct non-author approval floor, the self-verdict
     exclusion, and every OTHER triggered rule.
 
-    security-path is NOT weakened: its reviewer set is validated up front
-    (security_reviewers), and when removing the author would leave NO
-    independent security reviewer the requirement is left intact here — the
-    merge path refuses the set loudly (`security_reviewer_set_invalid`) and
-    `mr-status` reports the deficit; the gate never proceeds with an empty
-    security requirement. When a distinct non-author security reviewer remains
-    (e.g. `OELITE_SECURITY_REVIEWERS`), the author is removed like any other
-    rule and the remaining reviewer(s) must consent.
+    security-path is NOT weakened: its reviewer set is validated whenever the
+    rule fires, and when removing the author would leave NO independent security
+    reviewer the requirement is left intact here — the merge path refuses the
+    set loudly (`security_reviewer_set_invalid`) and `mr-status` reports the
+    deficit; the gate never proceeds with an empty security requirement. When a
+    distinct non-author security reviewer remains (e.g.
+    `OELITE_SECURITY_REVIEWERS`), the author is removed like any other rule and
+    the remaining reviewer(s) must consent.
+
+    #251 (bug-234): the security-reviewer set is now resolved and validated ONLY
+    when a changed path actually matches `security_patterns()`. It used to run
+    unconditionally at the top of this function, so an MR authored by the sole
+    configured security reviewer (e.g. `maya` with `OELITE_SECURITY_REVIEWERS`
+    unset) was refused `security_reviewer_set_invalid` even when its diff
+    touched no security path — while `mr-status` reported the same MR clean. The
+    refusal is unchanged where a security path IS involved; only *when* it is
+    evaluated changed. A diff with no security path has no security requirement
+    to satisfy, so there is nothing to validate (and nothing to invent via an
+    override, which would record a control the MR never needed).
     """
     fired = []
     security = security_patterns()
-    reviewers = security_reviewers(author, substitute) if security_reviewer_set is None else security_reviewer_set
+    # #251: resolved lazily on the first security-path match, so the callers'
+    # explicit set (mr-status) and the computed set (mr-merge) stay one code
+    # path with one decision. `security_reviewer_set=None` means "compute it",
+    # and the computation itself still raises security_reviewer_set_invalid.
+    reviewers = security_reviewer_set
     author_role = normalize_roster(author) if isinstance(author, str) and author else ""
 
     def effective(rule_name, rule_reviewers):
@@ -6295,9 +6320,9 @@ def triggered_rules(paths, author, substitute, security_reviewer_set=None):
         remaining = tuple(r for r in rule_reviewers if r != author_role)
         if rule_name == "security-path" and not remaining:
             # No independent security reviewer left: never silently empty the
-            # requirement. The set stands (the merge path refuses it up front
-            # via security_reviewers; the status path must report the same
-            # requirement, never a waiver — pinned by G5).
+            # requirement. The set stands (the merge path refuses it whenever
+            # the rule fires — security_reviewers; the status path must report
+            # the same requirement, never a waiver — pinned by G5).
             return tuple(rule_reviewers), ()
         return remaining, (author_role,)
 
@@ -6310,6 +6335,12 @@ def triggered_rules(paths, author, substitute, security_reviewer_set=None):
         lowered = path.lower()
         for pattern in security:
             if fnmatch.fnmatch(lowered, pattern.lower()):
+                # #251: resolve/validate the set on FIRST security-path match.
+                # MR-merge (None) refuses `security_reviewer_set_invalid` here;
+                # mr-status passes the set it has already computed, so both
+                # consumers evaluate the same requirement from the same helper.
+                if reviewers is None:
+                    reviewers = security_reviewers(author, substitute)
                 kept, waived = effective("security-path", reviewers)
                 fired.append(("security-path", kept, path, waived))
                 break
@@ -6557,7 +6588,14 @@ def main():
     if ambient is not None:
         refuse("substitute_reviewer_ambient", ambient)
     substitute = explicit
-    security_reviewers(author_role, substitute)
+    # #251: configuration guards (ambient/explicit substitute validity, and the
+    # widen-only OELITE_SECURITY_REVIEWERS entries) are evaluated for every MR,
+    # but the "set contains somebody who can consent" refusal is deferred to
+    # triggered_rules() and fires only when a changed path matches a security
+    # pattern. A diff that touches no security path has no security requirement
+    # to validate. changed_paths() below still runs first, so its
+    # malformed/overflow refusals keep precedence.
+    security_reviewers(author_role, substitute, consent_required=False)
     # #190 AC4 (Emma #190 note 132808): the single named reviewer whose
     # unavailability is waived. The merge authority and the MR author can never
     # be waived (neither can consent), and the security-path rule below admits
@@ -6607,11 +6645,12 @@ def main():
             # still refuses on the next rule or below.
             continue
         # #247 review round: no separate author-bound refusal branch. `effective()`
-        # removes the author from every rule it can waive, and the security-path
-        # set that cannot be waived is refused up front by security_reviewers();
-        # an author-bound reviewer therefore cannot reach `missing` here. A guard
-        # for that state would be unreachable and untestable, so the reachable
-        # refusals carry the decision (G1/G2/G3/G5 pin them).
+        # removes the author from every rule it can waive, and a security-path set
+        # that cannot be waived is refused by security_reviewers() the moment the
+        # rule fires (#251), before `missing` is computed; an author-bound
+        # reviewer therefore cannot reach `missing` here. A guard for that state
+        # would be unreachable and untestable, so the reachable refusals carry
+        # the decision (G1/G2/G3/G5/Z-cases pin them).
         refuse("approvals_triggered_reviewer", missing[0], rule_name, matched_path)
     # #247: emit the author-bound-reviewer waivers as merge-record lines. The
     # merge is still authorized ONLY by the exact PROCEED line below, so these
