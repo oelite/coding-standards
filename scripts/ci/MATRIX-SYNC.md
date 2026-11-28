@@ -13,8 +13,27 @@ coding-standards/scripts/ci/check-matrix-sync.sh
 ```
 
 It prints the measured digest of every copy at every deployable ref
-(`main`, `uat`, `develop`), marks each `MATCH` / `DRIFT` / `absent`, and exits
-non-zero if any present copy differs from the canonical. It never writes.
+(`main`, `uat`, `develop`), marks each `MATCH` / `DRIFT` / `absent`, and never
+writes.
+
+### Exit codes — "cannot prove" is never reported as "true"
+
+| code | meaning |
+|---|---|
+| `0` | every copy at every deployed ref was read, and all match the canonical |
+| `1` | at least one read copy differs from the canonical digest |
+| `2` | the workspace could not be resolved, or some copies could not be read (not cloned / no checker at all) — the invariant is **unproven**, not satisfied |
+
+Three refusals exist because the first version of this script was fail-open: run
+from inside a worktree it derived the workspace as `"$HERE/../../.."` (which is
+`<repo>/.worktrees`, not the workspace), found no repository, checked **zero**
+copies, and still printed *"all 0 checked copies are byte-identical"*. It now
+proves the workspace by fingerprint (at least three of the censused repositories
+must be present), refuses a candidate that fails it, and treats `0 compared` as
+exit 2. A copy that is `absent` from a deployed ref is reported per ref and also
+yields exit 2, because a snapshot cannot distinguish "not yet promoted" — the
+normal `develop -> uat -> main` shape of this rollout — from "deleted".
+
 
 ## What is shared, and what is necessarily per-repository
 
@@ -110,3 +129,27 @@ job carry a non-truthy `allow_failure` (helios/nexus#266). It is therefore
 coordinated re-sync lands, `check-matrix-sync.sh` will report `DRIFT` for the
 copies — that is the true state, and the correct reading is "not yet
 re-synced", not "drift that must be ignored".
+
+Measured 2026-11-28 with the canonical at `41b2bfe9`:
+
+```
+measured: 10 compared (0 matching, 10 differing), 14 absent-on-a-ref,
+          0 not cloned, 3 cloned-but-carrying-nothing      -> exit 1
+```
+
+Both directions of the invariant were exercised, not assumed:
+
+| canonical | result |
+|---|---|
+| `41b2bfe9` (this MR) | 0 matching / 10 differing → exit 1 |
+| `bc111cae` (the generation four copies carry) | **4 MATCH** (origin-auth ×3, orion `uat`) / 6 differing → exit 1 |
+| a full 10-repo workspace whose copies are all canonical | 30 compared / 30 matching → **exit 0** |
+
+### One re-sync is blocked by a finding, not by this document
+
+`uranus/origin-auth` cannot take the canonical copy yet: its two NuGet publish
+jobs carry `allow_failure: true`, so the new assertion fails on all three refs
+(`oelite/uranus/origin-auth#2024`). That is the checker finding a real
+pre-existing defect on its first run; re-syncing around it by exempting those
+jobs would delete the assertion that found it. `uranus/orion` is clear (its
+`deploy_packages` carries no `allow_failure`).
