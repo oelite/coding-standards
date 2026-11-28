@@ -2304,6 +2304,95 @@ if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
 else
   fail "G6 got rc=$RC records=$g6_merge_records out=$OUT"
 fi
+
+# ────────────────────────────────────────────────────────────────────
+# Part B4b-251 — #251 / BUG-234: the security-reviewer SET is validated only
+# when a changed path actually matches security_patterns()
+# ────────────────────────────────────────────────────────────────────
+print "\nPart B4b-251 — security reviewer set scoped to security-touching diffs"
+# The gap #247 left: auth/maya + a diff that touches NO security path. Before
+# #251 the set guard ran at the top of triggered_rules(), so every maya-authored
+# MR was refused security_reviewer_set_invalid while mr-status called it clean.
+# Z1/Z2 pin the non-security shape (proceed + clean), Z3/Z4 the security shape
+# (refuse + deficit, unchanged), Z5 the distinct-reviewer path (proceed), and Z6
+# the non-maya control. OELITE_SECURITY_REVIEWERS is unset for Z1-Z4/Z6.
+notes_fixture="$notes_clear"
+
+# Z1 (AC1): author maya, diff matches persistence-crud only (NOT security-path),
+# two distinct non-author exact-head approvals -> PROCEED, no set refusal.
+mr_author_fixture=maya.phanes
+changes_fixture='{"changes":[{"old_path":"core/Origin.Data/LlmIntegration/LlmOneTimePageRepository.cs","new_path":"core/Origin.Data/LlmIntegration/LlmOneTimePageRepository.cs"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+merge_run emma --sha "$REVIEWED_SHA"
+z_merge_out=$(<"$MERGE_CALL_LOG")
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
+      "$OUT" != *'security_reviewer_set_invalid'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "Z1 author==maya, diff touches NO security path: mr-merge proceeds (no set refusal, PUT sent)"
+else
+  fail "Z1 got rc=$RC out=$OUT calls=$z_merge_out"
+fi
+
+# Z2 (AC3, status side): the SAME evidence through mr-status is clean — no
+# security deficit and no set refusal. This is the other half of Z1.
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'security_reviewer_set_invalid'* && "$OUT" != *'DEFICIT: triggered reviewer maya'* &&
+      "$OUT" != *'DEFICIT_EVIDENCE security'* ]]; then
+  pass "Z2 mr-status agrees: same non-security shape reports no security deficit"
+else
+  fail "Z2 got: $OUT"
+fi
+
+# Z3 (AC2, merge side): author maya, diff DOES touch a security path, and no
+# distinct non-author security reviewer exists -> unchanged refusal, no PUT.
+mr_author_fixture=maya.phanes
+changes_fixture='{"changes":[{"old_path":"scripts/oelite-gitlab.sh","new_path":"scripts/oelite-gitlab.sh"}]}'
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'security_reviewer_set_invalid'* ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "Z3 author==maya, diff touches a security path: still refuses security_reviewer_set_invalid (no PUT)"
+else
+  fail "Z3 got rc=$RC out=$OUT"
+fi
+
+# Z4 (AC3, status side): the SAME security-path evidence is a DEFICIT for
+# mr-status — status and merge agree that the security requirement is unmet.
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya'* && "$OUT" == *'security-path'* &&
+      "$OUT" != *'WAIVED: triggered reviewer maya'* ]]; then
+  pass "Z4 mr-status agrees: security-path shape reports the maya deficit (never a waiver)"
+else
+  fail "Z4 got: $OUT"
+fi
+
+# Z5 (AC2 cont.): a distinct non-author security reviewer (grace) is configured
+# and consents -> PROCEED, exactly as before the scoping change.
+mr_author_fixture=maya.phanes
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+OELITE_SECURITY_REVIEWERS='grace' merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
+      "$OUT" != *'security_reviewer_set_invalid'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "Z5 security path + distinct reviewer grace consenting: proceeds (unchanged)"
+else
+  fail "Z5 got rc=$RC out=$OUT"
+fi
+
+# Z6 (control, AC1 cont.): a NON-maya author on the same non-security diff is
+# unchanged — the scoping change must not alter any pre-existing decision. Here
+# maya is an ordinary independent reviewer (she authored neither), so her
+# exact-head approval satisfies persistence-crud and the merge proceeds.
+mr_author_fixture=daniel.phanes
+changes_fixture='{"changes":[{"old_path":"core/Origin.Data/LlmIntegration/LlmOneTimePageRepository.cs","new_path":"core/Origin.Data/LlmIntegration/LlmOneTimePageRepository.cs"}]}'
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "maya.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* &&
+      "$OUT" != *'security_reviewer_set_invalid'* ]] &&
+   grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "Z6 non-maya author, same non-security diff: proceeds (unchanged)"
+else
+  fail "Z6 got rc=$RC out=$OUT"
+fi
 mr_author_fixture=""
 changes_fixture='{"changes":[{"old_path":"src/readme.md","new_path":"src/readme.md"}]}'
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
