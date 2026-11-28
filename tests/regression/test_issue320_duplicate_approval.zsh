@@ -32,6 +32,7 @@ repo=$(mktemp -d)
 repo=${repo:A}
 trap 'rm -rf -- "$repo"' EXIT
 
+export OELITE_IDENTITY_AUDIT="$repo/identity-audit.log"
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_SYSTEM=/dev/null
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
@@ -67,7 +68,7 @@ get_pat() { print -r -- "$PAT_STUB"; }
 POST_STATUS=401
 PROBE_STATUS=200 PROBE_BODY='{"username":"grace.phanes"}'
 APPROVALS_STATUS=200 APPROVALS_BODY=''
-MR_STATUS=200 MR_BODY="{\"iid\":283,\"sha\":\"$HEAD_SHA\"}"
+MR_STATUS=200 MR_BODY='{"iid":283,"sha":"'$HEAD_SHA'","author":{"username":"daniel.phanes"}}'
 
 curl() {
   local -a a=("$@")

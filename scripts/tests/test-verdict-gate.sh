@@ -3739,7 +3739,9 @@ fi
 # membership from the gate (no second shell copy of the reviewer names). A
 # reintroduced literal — e.g. `[[ " grace maya ... felix " != *" $agent "* ]]` or
 # any name enumeration inside cmd_mr_comment — fails this static check.
-E235_FN=$(awk '/^cmd_mr_comment\(\) \{/{flag=1} flag{print} flag && /^\}$/{exit}' "$WRAPPER")
+# #254: the command body lives in cmd_mr_comment_impl behind the identity-audit
+# wrapper; the static check inspects the body that performs the post.
+E235_FN=$(awk '/^cmd_mr_comment_impl\(\) \{/{flag=1} flag{print} flag && /^\}$/{exit}' "$WRAPPER")
 if [[ -n "$E235_FN" ]] && grep -q -- '--is-roster' <<< "$E235_FN" &&
    ! grep -qE '\b(grace|maya|olivia|marcus|emma|felix)\b' <<< "$E235_FN"; then
   pass "E235-8 cmd_mr_comment has NO shell roster literal; membership comes from --is-roster"

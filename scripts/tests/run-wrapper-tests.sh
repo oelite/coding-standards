@@ -55,6 +55,8 @@ TMPROOT="$(mktemp -d "${TMPDIR:-/tmp}/oelite-wrapper-test.XXXXXX")"
 # wrapper matches worktrees against the physical repo root.
 TMPROOT="${TMPROOT:A}"
 trap 'rm -rf "$TMPROOT"' EXIT
+# #254: keep the durable identity audit inside the throwaway fixture.
+export OELITE_IDENTITY_AUDIT="$TMPROOT/identity-audit.log"
 
 print "Temp repo: $TMPROOT"
 

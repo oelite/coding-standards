@@ -20,6 +20,7 @@ repo=$(mktemp -d)
 repo=${repo:A}
 trap 'rm -rf -- "$repo"' EXIT
 
+export OELITE_IDENTITY_AUDIT="$repo/identity-audit.log"
 # Neutralize machine git config so fixture cleanliness is reproducible.
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_SYSTEM=/dev/null
@@ -80,6 +81,15 @@ curl() {
     fi
     if (( POST_RC != 0 )); then return "$POST_RC"; fi
     print -n -- "$POST_STATUS"
+    return 0
+  fi
+  # #254: the author-identity read is a GET on the MR itself. Route it to a
+  # well-formed MR authored by daniel so the author check resolves without
+  # consuming the per-case GET_STATUS/GET_BODY used by the /user probe and the
+  # approvals readback.
+  if [[ "$method" == GET && "$endpoint" == */merge_requests/* && "$endpoint" != */approvals ]]; then
+    if [[ -n "$tmpfile" ]]; then print -r -- '{"iid":15,"author":{"username":"daniel.phanes"}}' > "$tmpfile"; fi
+    print -n -- 200
     return 0
   fi
   if [[ -n "$tmpfile" ]]; then

@@ -321,6 +321,7 @@ scripts/oelite-gitlab.sh worktree-create daniel feature/US-001-auth
 | `mr-approve <project> <iid> <agent>` | Approve MR |
 | `mr-unapprove <project> <iid> <agent>` | Revoke the caller's own approval on an MR (self-revocation only) |
 | `mr-status <project> <iid>` | Report state, merge readiness, CI evidence, and approvals independently |
+| `identity-audit [--last N] [--identity NAME] [--target SUBSTRING]` | Read-only, value-free view of the durable identity audit (#254): every identity-bearing command records who claimed which identity from which session before its API call. Needs no credential. |
 | `mr-show <project> <iid> [--raw]` | Read MR description and authoritative status fields |
 | `project-approvals <project> [agent]` | Read project-level approval settings (approvals required, reset-on-push, named approvers/groups); read-only |
 | `pipeline-jobs <project> <pipeline-id>` | List pipeline jobs and failure reasons |
