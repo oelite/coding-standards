@@ -4446,6 +4446,8 @@ cmd_mr_status() {
     case "$dl" in
       DEFICIT_TRIGGER\ *) set -- ${=dl}
         echo "  DEFICIT: triggered reviewer ${2} not satisfied — rule ${3} matched ${4} (needs an exact-head approval or a clearing exact-head verdict)" ;;
+      TRIGGER-SELF\ *) set -- ${=dl}
+        echo "  WAIVED: triggered reviewer ${3} — author-bound (rule ${2} matched ${4}); the rule binds an independent reviewer and the two-distinct non-author floor still applies (#247)" ;;
       DEFICIT_COVERAGE\ *) set -- ${=dl}
         echo "  DEFICIT: approvals — ${2} distinct non-author exact-head approval(s) (${3}); requires >= 2" ;;
       DEFICIT_EVIDENCE\ *) set -- ${=dl}
@@ -6255,22 +6257,59 @@ def changed_paths(changes):
 
 
 def triggered_rules(paths, author, substitute, security_reviewer_set=None):
-    """#190 AC2: (rule_name, reviewers, matched_path) for every rule whose
-    pattern family matches a changed path. One path may fire several rules;
+    """#190 AC2/#247: (rule_name, reviewers, matched_path, waived) for every rule
+    whose pattern family matches a changed path. One path may fire several rules;
     every fired rule must then be satisfied (exact-head approval OR clearing
-    exact-head verdict)."""
+    exact-head verdict).
+
+    #247 (bug-231, Emma PO ratification note 139504): a triggered-reviewer
+    requirement binds an INDEPENDENT reviewer. The MR author can never supply
+    that review — `satisfied` excludes the author by construction — so when the
+    bound reviewer IS the author, leaving the rule intact makes it structurally
+    unsatisfiable. The author is therefore removed from that rule's requirement
+    for THIS MR, and the removal is returned as an explicit `waived` record
+    (`TRIGGER-SELF <rule> <reviewer> <path>`) so the substitution is echoed in
+    the merge output and the durable merge record rather than silent.
+
+    Unchanged: the two-distinct non-author approval floor, the self-verdict
+    exclusion, and every OTHER triggered rule.
+
+    security-path is NOT weakened: its reviewer set is validated up front
+    (security_reviewers), and when removing the author would leave NO
+    independent security reviewer the requirement is left intact here — the
+    merge path refuses the set loudly (`security_reviewer_set_invalid`) and
+    `mr-status` reports the deficit; the gate never proceeds with an empty
+    security requirement. When a distinct non-author security reviewer remains
+    (e.g. `OELITE_SECURITY_REVIEWERS`), the author is removed like any other
+    rule and the remaining reviewer(s) must consent.
+    """
     fired = []
     security = security_patterns()
     reviewers = security_reviewers(author, substitute) if security_reviewer_set is None else security_reviewer_set
+    author_role = normalize_roster(author) if isinstance(author, str) and author else ""
+
+    def effective(rule_name, rule_reviewers):
+        # The author (when it resolves) is never an independent reviewer.
+        if not author_role or author_role not in rule_reviewers:
+            return tuple(rule_reviewers), ()
+        remaining = tuple(r for r in rule_reviewers if r != author_role)
+        if rule_name == "security-path" and not remaining:
+            # No independent security reviewer left: never silently empty the
+            # requirement. The set stands (the merge path refuses it up front).
+            return tuple(rule_reviewers), ()
+        return remaining, (author_role,)
+
     for path in paths:
         lowered = path.lower()
         for pattern in security:
             if fnmatch.fnmatch(lowered, pattern.lower()):
-                fired.append(("security-path", reviewers, path))
+                kept, waived = effective("security-path", reviewers)
+                fired.append(("security-path", kept, path, waived))
                 break
         for rule_name, patterns, rule_reviewers in TRIGGER_RULES:
             if any(fnmatch.fnmatch(lowered, pattern.lower()) for pattern in patterns):
-                fired.append((rule_name, rule_reviewers, path))
+                kept, waived = effective(rule_name, rule_reviewers)
+                fired.append((rule_name, kept, path, waived))
     return fired
 
 
@@ -6383,8 +6422,13 @@ def report_deficits(mr, head, approvals_path, changes_path, clearing_path):
                 print("DEFICIT_EVIDENCE changes_malformed")
                 return
             paths.append(value)
-    for rule_name, rule_reviewers, matched_path in triggered_rules(
+    for rule_name, rule_reviewers, matched_path, waived in triggered_rules(
             paths, author_role, substitute, security_reviewer_set=tuple(effective)):
+        # #247: the same author-bound-reviewer waiver the merge gate applies is
+        # reported here, so `mr-status` never shows a deficit the merge gate has
+        # already waived (and still shows every other deficit).
+        for reviewer in waived:
+            print("TRIGGER-SELF", rule_name, reviewer, matched_path)
         for reviewer in rule_reviewers:
             if reviewer in satisfied:
                 print("TRIGGER", reviewer, rule_name, matched_path)
@@ -6533,13 +6577,19 @@ def main():
         except OSError:
             clearing = set()
     satisfied = set(fresh_names) | set(clearing)
-    for rule_name, rule_reviewers, matched_path in triggered_rules(paths, author_role, substitute):
+    self_records = []
+    for rule_name, rule_reviewers, matched_path, waived in triggered_rules(paths, author_role, substitute):
         # #190 AC4: NO security exception. Naming the security reviewer on a
         # security-triggered path refuses outright — even if that reviewer has
         # already consented — because the flag itself asserts a security waiver.
         if rule_name == "security-path" and exception is not None and exception in rule_reviewers:
             refuse("reviewer_exception_security", exception, matched_path)
         missing = [name for name in rule_reviewers if name not in satisfied]
+        # #247: collect the author-bound-reviewer waivers; they are emitted after
+        # the loop, so a refusal never carries a waiver record as if the rule had
+        # been accepted.
+        for reviewer in waived:
+            self_records.append((rule_name, reviewer, matched_path))
         if not missing:
             continue
         if rule_name == "security-path":
@@ -6549,7 +6599,19 @@ def main():
             # Exactly one reviewer is ever named; every other missing reviewer
             # still refuses on the next rule or below.
             continue
+        if author_role is not None and missing[0] == author_role:
+            # #247 defence-in-depth: an author-bound reviewer can never satisfy
+            # its own requirement (self-consent is excluded), and the hint must
+            # never recommend a remedy the gate structurally rejects. The
+            # author-removal filter above makes this unreachable on the
+            # non-security path; it stays as a loud, named guard.
+            refuse("approvals_triggered_reviewer_self", missing[0], rule_name, matched_path)
         refuse("approvals_triggered_reviewer", missing[0], rule_name, matched_path)
+    # #247: emit the author-bound-reviewer waivers as merge-record lines. The
+    # merge is still authorized ONLY by the exact PROCEED line below, so these
+    # audit records can never authorize a merge on their own.
+    for rule_name, reviewer, matched_path in self_records:
+        print("TRIGGER-SELF", rule_name, reviewer, matched_path)
     raw_patterns = os.environ.get("OELITE_SECURITY_PATH_PATTERNS", "").strip()
     if raw_patterns:
         print("SECURITY_PATTERN_OVERRIDE", raw_patterns.replace("\n", " "))
@@ -6670,7 +6732,17 @@ mr_merge_gate_refuse() {
       triggered_path="${triggered_detail#* $triggered_reviewer }"
       triggered_path="${triggered_path#* $triggered_rule }"
       echo "[ERROR] MR !$mr_iid diff touches '$triggered_path' (rule $triggered_rule): the triggered reviewer '$triggered_reviewer' is neither among the exact-head approvals nor the holder of a clearing exact-head verdict (#190 AC2). No merge sent." >&2
-      echo "[HINT] Record an exact-head approval by $triggered_reviewer (oelite-gitlab.sh mr-approve <project-path> $mr_iid $triggered_reviewer) or a bare clearing verdict at $expected_sha." >&2 ;;
+      echo "[HINT] Record an exact-head approval by the INDEPENDENT reviewer $triggered_reviewer (oelite-gitlab.sh mr-approve <project-path> $mr_iid $triggered_reviewer) or a bare clearing verdict at $expected_sha. The MR author can never satisfy a triggered rule (#247); an author-bound reviewer is waived with a TRIGGER-SELF record, so this refusal always names a distinct reviewer." >&2 ;;
+    REFUSE\ approvals_triggered_reviewer_self\ *)
+      local ts_detail ts_reviewer ts_rule ts_path
+      ts_detail="${verdict#REFUSE approvals_triggered_reviewer_self }"
+      ts_reviewer="${ts_detail%% *}"
+      ts_rule="${ts_detail#* }"
+      ts_rule="${ts_rule%% *}"
+      ts_path="${ts_detail#* $ts_reviewer }"
+      ts_path="${ts_path#* $ts_rule }"
+      echo "[ERROR] MR !$mr_iid diff touches '$ts_path' (rule $ts_rule) but the bound reviewer '$ts_reviewer' is the MR author. An author can never supply independent consent, so the gate does not ask for a self-approval or self-verdict (#247). No merge sent." >&2
+      echo "[HINT] Do NOT request a review from $ts_reviewer on their own MR. Re-run the gate (an author-bound rule should be waived as TRIGGER-SELF); if this persists it is a gate defect. A security-path rule never empties its reviewer set: use --substitute-reviewer <distinct reviewer> <reason> or add a distinct reviewer via OELITE_SECURITY_REVIEWERS." >&2 ;;
     REFUSE\ reviewer_exception_refused\ *)
       local exc_detail exc_name exc_reason
       exc_detail="${verdict#REFUSE reviewer_exception_refused }"
@@ -8052,6 +8124,7 @@ cmd_mr_merge() {
   # is echoed in this output block AND recorded in a GitLab note after the merge
   # is confirmed (see below).
   local -a self_verdict_lines=()
+  local -a trigger_self_lines=()
   if printf '%s\n' "$verdict_verdict" | grep -q '^SELF_VERDICT '; then
     local self_line
     while IFS= read -r self_line; do
@@ -8113,6 +8186,13 @@ cmd_mr_merge() {
       SECURITY_REVIEWER_OVERRIDE\ *) set -- ${=record_line}
         shift
         echo "[MERGE-RECORD] security_reviewer_override_added (widen-only; maya retained): $*" ;;
+      TRIGGER-SELF\ *)
+        # #247 (bug-231): a triggered rule bound its own MR author, who can never
+        # supply independent review. The rule was removed for THIS MR with the
+        # two-distinct non-author floor untouched; echo the named waiver into the
+        # merge record so it is auditable rather than silent.
+        trigger_self_lines+=("$record_line")
+        echo "[MERGE-RECORD] $record_line (author is the bound reviewer; rule waived for this MR, two-distinct non-author approval floor unchanged)" ;;
     esac
   done <<< "$verdict"
   rm -f "$gate_clearing_file" "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file"
@@ -8239,6 +8319,42 @@ print(json.dumps({"body": body}))
       echo "  EXCEPTION:      recorded in merge note ${exc_note_id:-unknown} (#190 AC4)"
     else
       echo "[WARN] MR !$mr_iid reviewer-exception merge note could not be recorded (HTTP ${_API_STATUS:-unknown}); the merge stands. Record the exception line above in the MR manually (#190 AC4)." >&2
+    fi
+  fi
+  if (( ${#trigger_self_lines[@]} > 0 )); then
+    # #247 (bug-231): the author-bound-reviewer waiver is part of the merge
+    # output block AND the durable merge record, mirroring the SELF_VERDICT
+    # control. The lines are fenced in the note so they are documentation, never
+    # verdict evidence. A failed note write cannot unmerge.
+    local ts_line ts_marker_text ts_notes_payload ts_note_id
+    ts_marker_text=""
+    for ts_line in "${trigger_self_lines[@]}"; do
+      echo "  $ts_line"
+      ts_marker_text+="$ts_line"$'\n'
+    done
+    ts_marker_text="${ts_marker_text%$'\n'}"
+    ts_notes_payload=$(python3 -c '
+import json, sys
+sha, markers, agent = sys.argv[1], sys.argv[2], sys.argv[3]
+body = (
+    "## Merge record — author-bound triggered reviewer (#247; bug-231)\n\n"
+    "Merged at head `" + sha + "` by " + agent + ". A triggered-reviewer rule bound the MR "
+    "author, who can never supply independent consent (self-approvals and self-verdicts are "
+    "excluded). The author was removed from that rule for this MR — a triggered-reviewer "
+    "requirement binds an INDEPENDENT reviewer. The two-distinct non-author exact-head approval "
+    "floor, the self-verdict exclusion and every OTHER triggered rule were unchanged and were "
+    "verified at this head before the merge PUT; the security-path rule is never emptied.\n\n"
+    "```\n" + markers + "\n```\n\n"
+    "Recorded automatically by `oelite-gitlab.sh mr-merge`; the TRIGGER-SELF line is the durable waiver record."
+)
+print(json.dumps({"body": body}))
+' "$expected_sha" "$ts_marker_text" "$agent" 2>/dev/null) || ts_notes_payload=""
+    if [[ -n "$ts_notes_payload" ]] && api_post "$endpoint/notes" "$pat" "$ts_notes_payload" &&
+       [[ "$_API_STATUS" == "200" || "$_API_STATUS" == "201" ]]; then
+      ts_note_id=$(printf '%s' "$_API_RESPONSE" | json_scalar id '')
+      echo "  TRIGGER-SELF:   recorded in merge note ${ts_note_id:-unknown} (#247)"
+    else
+      echo "[WARN] MR !$mr_iid TRIGGER-SELF merge note could not be recorded (HTTP ${_API_STATUS:-unknown}); the merge stands. Record the TRIGGER-SELF line(s) above in the MR manually (#247)." >&2
     fi
   fi
   return 0
