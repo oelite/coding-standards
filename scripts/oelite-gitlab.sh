@@ -6295,11 +6295,18 @@ def triggered_rules(paths, author, substitute, security_reviewer_set=None):
         remaining = tuple(r for r in rule_reviewers if r != author_role)
         if rule_name == "security-path" and not remaining:
             # No independent security reviewer left: never silently empty the
-            # requirement. The set stands (the merge path refuses it up front).
+            # requirement. The set stands (the merge path refuses it up front
+            # via security_reviewers; the status path must report the same
+            # requirement, never a waiver — pinned by G5).
             return tuple(rule_reviewers), ()
         return remaining, (author_role,)
 
-    for path in paths:
+    # #247 review round: changed_paths() appends BOTH old_path and new_path, so an
+    # unchanged path arrives twice. Dedupe on the exact path (order-preserving):
+    # the waiver is (rule, reviewer, path), so identical path strings would emit
+    # duplicate TRIGGER-SELF records while genuinely different paths (a rename)
+    # must still produce one record per path.
+    for path in dict.fromkeys(paths):
         lowered = path.lower()
         for pattern in security:
             if fnmatch.fnmatch(lowered, pattern.lower()):
@@ -6599,13 +6606,12 @@ def main():
             # Exactly one reviewer is ever named; every other missing reviewer
             # still refuses on the next rule or below.
             continue
-        if author_role is not None and missing[0] == author_role:
-            # #247 defence-in-depth: an author-bound reviewer can never satisfy
-            # its own requirement (self-consent is excluded), and the hint must
-            # never recommend a remedy the gate structurally rejects. The
-            # author-removal filter above makes this unreachable on the
-            # non-security path; it stays as a loud, named guard.
-            refuse("approvals_triggered_reviewer_self", missing[0], rule_name, matched_path)
+        # #247 review round: no separate author-bound refusal branch. `effective()`
+        # removes the author from every rule it can waive, and the security-path
+        # set that cannot be waived is refused up front by security_reviewers();
+        # an author-bound reviewer therefore cannot reach `missing` here. A guard
+        # for that state would be unreachable and untestable, so the reachable
+        # refusals carry the decision (G1/G2/G3/G5 pin them).
         refuse("approvals_triggered_reviewer", missing[0], rule_name, matched_path)
     # #247: emit the author-bound-reviewer waivers as merge-record lines. The
     # merge is still authorized ONLY by the exact PROCEED line below, so these
@@ -6733,16 +6739,6 @@ mr_merge_gate_refuse() {
       triggered_path="${triggered_path#* $triggered_rule }"
       echo "[ERROR] MR !$mr_iid diff touches '$triggered_path' (rule $triggered_rule): the triggered reviewer '$triggered_reviewer' is neither among the exact-head approvals nor the holder of a clearing exact-head verdict (#190 AC2). No merge sent." >&2
       echo "[HINT] Record an exact-head approval by the INDEPENDENT reviewer $triggered_reviewer (oelite-gitlab.sh mr-approve <project-path> $mr_iid $triggered_reviewer) or a bare clearing verdict at $expected_sha. The MR author can never satisfy a triggered rule (#247); an author-bound reviewer is waived with a TRIGGER-SELF record, so this refusal always names a distinct reviewer." >&2 ;;
-    REFUSE\ approvals_triggered_reviewer_self\ *)
-      local ts_detail ts_reviewer ts_rule ts_path
-      ts_detail="${verdict#REFUSE approvals_triggered_reviewer_self }"
-      ts_reviewer="${ts_detail%% *}"
-      ts_rule="${ts_detail#* }"
-      ts_rule="${ts_rule%% *}"
-      ts_path="${ts_detail#* $ts_reviewer }"
-      ts_path="${ts_path#* $ts_rule }"
-      echo "[ERROR] MR !$mr_iid diff touches '$ts_path' (rule $ts_rule) but the bound reviewer '$ts_reviewer' is the MR author. An author can never supply independent consent, so the gate does not ask for a self-approval or self-verdict (#247). No merge sent." >&2
-      echo "[HINT] Do NOT request a review from $ts_reviewer on their own MR. Re-run the gate (an author-bound rule should be waived as TRIGGER-SELF); if this persists it is a gate defect. A security-path rule never empties its reviewer set: use --substitute-reviewer <distinct reviewer> <reason> or add a distinct reviewer via OELITE_SECURITY_REVIEWERS." >&2 ;;
     REFUSE\ reviewer_exception_refused\ *)
       local exc_detail exc_name exc_reason
       exc_detail="${verdict#REFUSE reviewer_exception_refused }"
