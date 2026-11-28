@@ -8873,8 +8873,76 @@ cmd_status() {
   fi
 }
 
+# Derive the EXPECTED owner of a worktree from the sanctioned sources only:
+# `.git-worktree-owner` (written by worktree-create / worktree-owner, honours
+# --owner), then the directory name `.worktrees/<agent>[-<iid>]`. Never from the
+# git identity — that is the field whose drift we are auditing (#241).
+expected_owner_for_worktree() {
+  local wt_path="$1" base owner suffix cand
+  base="${wt_path:t}"
+  if [[ -f "$wt_path/.git-worktree-owner" && ! -L "$wt_path/.git-worktree-owner" ]]; then
+    owner="$(<"$wt_path/.git-worktree-owner")"
+    owner="${owner//[[:space:]]/}"
+    if [[ -n "${AGENT_IDS[$owner]:-}" ]]; then print -r -- "$owner"; return 0; fi
+  fi
+  if [[ "$base" == *-* ]]; then
+    cand="${base%-*}"
+    suffix="${base##*-}"
+    if [[ -n "${AGENT_IDS[$cand]:-}" && "$suffix" == <-> ]]; then print -r -- "$cand"; return 0; fi
+  fi
+  if [[ -n "${AGENT_IDS[$base]:-}" ]]; then print -r -- "$base"; return 0; fi
+  return 1
+}
+
+# #241: audit every worktree's configured git identity against its expected
+# owner. Read-only and offline. Exits non-zero when any managed worktree's
+# identity does not match its owner DNA, so it can gate a checkout/CI step.
+cmd_worktree_owner_audit() {
+  local root wt_path expected actual expected_email stt mismatches=0 count=0 rule=""
+  local i
+  for ((i = 0; i < 124; i++)); do rule+="-"; done
+  root=$(main_repo_root 2>/dev/null || repo_root) || return 1
+  print "Worktree identity audit for ${root:t}:"
+  printf '  %-44s | %-24s | %-24s | %s\n' "WORKTREE" "ACTUAL user.email" "EXPECTED" "STATUS"
+  printf '  %s\n' "$rule"
+  while IFS= read -r wt_path; do
+    [[ -n "$wt_path" ]] || continue
+    count=$((count + 1))
+    if [[ "$wt_path" == "$root" ]]; then
+      printf '  %-44s | %-24s | %-24s | %s\n' "(main checkout)" "-" "-" "SKIP"
+      continue
+    fi
+    actual=$(git -C "$wt_path" config --worktree --get user.email 2>/dev/null || git -C "$wt_path" config --get user.email 2>/dev/null || true)
+    if expected=$(expected_owner_for_worktree "$wt_path"); then
+      expected_email="${expected}@phanes.ltd"
+      if [[ "$actual" == "$expected_email" ]]; then
+        stt="OK"
+      else
+        stt="MISMATCH"
+        mismatches=$((mismatches + 1))
+      fi
+    else
+      expected_email="-"
+      stt="UNKNOWN (no owner metadata)"
+      mismatches=$((mismatches + 1))
+    fi
+    printf '  %-44s | %-24s | %-24s | %s\n' "${wt_path:t}" "${actual:-<unset>}" "${expected_email}" "$stt"
+  done < <(git -C "$root" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+  print ""
+  if (( mismatches > 0 )); then
+    print "  RESULT: $mismatches of $count worktree(s) FAILED identity verification." >&2
+    return 1
+  fi
+  print "  RESULT: all $count worktree(s) match their owner DNA."
+  return 0
+}
+
 cmd_worktree_owner() {
-  local wt_id="$1"
+  local wt_id="${1:-}"
+  if [[ "$wt_id" == "--audit" || "$wt_id" == "audit" ]]; then
+    cmd_worktree_owner_audit
+    return $?
+  fi
   local new_owner="${2:-}"
 
   local parsed
