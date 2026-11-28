@@ -229,6 +229,10 @@ if [[ "$OUT" != *'[OK]'* ]]; then pass 'guarded transport failure claims no appr
 
 reset_stubs
 record_reviewer; APPROVALS_STATUS=404; APPROVALS_BODY=''
+# Grace review of !280 suspected a stale PROBE_BODY leaking from the
+# username-less case above. reset_stubs already restores it, but set it
+# explicitly so this case cannot depend on stub ordering.
+PROBE_STATUS=200; PROBE_FAIL=0; PROBE_BODY='{"username":"grace.phanes"}'
 approve_run oelite/test/repo 283 grace --expect-sha "$HEAD_SHA"
 if [[ $RC -ne 0 && "$OUT" == *'approval_readback_unavailable'* ]]; then pass 'guarded readback outage fails closed'; else fail "guarded readback outage accepted: $OUT"; fi
 if [[ "$(post_count)" == "1" ]]; then pass 'readback outage does not re-POST'; else fail "readback outage POST count: $(post_count)"; fi

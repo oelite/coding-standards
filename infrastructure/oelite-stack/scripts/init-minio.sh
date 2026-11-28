@@ -43,6 +43,10 @@ MC_PASS="$MINIO_ROOT_PASSWORD"
 # Write the alias to a throw-away mc config directory instead of using
 # `mc alias set` (which would put the secret on argv) or an MC_HOST_* URL
 # (which would embed it in a URL). The file is 0600 and removed on exit.
+# The config file carries the superuser secret, so its permissions are part of
+# the contract: the directory is created 0700 by mktemp -d (and umask 077), the
+# file is created 0600 from its first byte, and the explicit chmod 600 makes the
+# guarantee independent of the caller's umask (#193 / #254 review).
 MC_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oelite-mc.XXXXXX")"
 cleanup() { rm -rf "$MC_CONFIG_DIR"; }
 trap cleanup EXIT
@@ -54,20 +58,26 @@ json_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
-{
-  printf '{\n'
-  printf '  "version": "10",\n'
-  printf '  "aliases": {\n'
-  printf '    "%s": {\n' "$MC_ALIAS"
-  printf '      "url": "http://%s:%s",\n' "$MINIO_HOST" "$MINIO_PORT"
-  printf '      "accessKey": "%s",\n' "$(json_escape "$MC_USER")"
-  printf '      "secretKey": "%s",\n' "$(json_escape "$MC_PASS")"
-  printf '      "api": "S3v4",\n'
-  printf '      "path": "auto"\n'
-  printf '    }\n'
-  printf '  }\n'
-  printf '}\n'
-} > "$MC_CONFIG_DIR/config.json"
+# Create the file 0600 from its first byte (umask 077), then chmod 600 as the
+# explicit guarantee. Neither the fs mode at creation nor the caller's umask can
+# produce a group/other-readable window.
+(
+  umask 077
+  {
+    printf '{\n'
+    printf '  "version": "10",\n'
+    printf '  "aliases": {\n'
+    printf '    "%s": {\n' "$MC_ALIAS"
+    printf '      "url": "http://%s:%s",\n' "$MINIO_HOST" "$MINIO_PORT"
+    printf '      "accessKey": "%s",\n' "$(json_escape "$MC_USER")"
+    printf '      "secretKey": "%s",\n' "$(json_escape "$MC_PASS")"
+    printf '      "api": "S3v4",\n'
+    printf '      "path": "auto"\n'
+    printf '    }\n'
+    printf '  }\n'
+    printf '}\n'
+  } > "$MC_CONFIG_DIR/config.json"
+)
 chmod 600 "$MC_CONFIG_DIR/config.json"
 
 mc_run() {

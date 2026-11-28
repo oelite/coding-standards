@@ -34,6 +34,16 @@ assert_not_contains() {
   if printf '%s' "$2" | grep -qF -- "$3"; then bad "$1 — unexpected: $3"; else ok "$1"; fi
 }
 
+# mode_is_private <octal-mode> — true only for an owner-only mode: every
+# group/other permission bit must be zero. The secret-bearing config file must
+# never be readable by another user, whatever the caller's umask was.
+mode_is_private() {
+  case "${1:-}" in
+    [0-7]00) return 0 ;;
+  esac
+  return 1
+}
+
 # Synthetic fixture values. These are placeholders, not credentials.
 SYN_PASS='synthetic-minio-pass'
 SYN_USER='synthetic-admin'
@@ -113,10 +123,13 @@ assert_contains 'empty superuser pass error is name-only' "$out" 'MINIO_ROOT_PAS
 [ ! -s "$dir/mc.argv.log" ] && ok 'no mc call on empty pass' || bad 'mc was invoked on empty pass'
 
 # 3. Positive path: all names present -> exit 0, config-file transit only,
-#    no value on argv, no value echoed, temp config cleaned up.
+#    no value on argv, no value echoed, temp config cleaned up. The caller's
+#    umask is set to the worst case (000) so the 0600 guarantee is proven to be
+#    explicit rather than inherited from the environment.
 dir="$(make_sandbox happy-path)"
 set +e
 out="$( unset MINIO_ROOT_USER MINIO_ROOT_PASSWORD MINIO_HOST MINIO_PORT
+        umask 000
         cd "$dir" && TMPDIR="$dir/tmp" PATH="$dir/bin:$PATH" \
           MINIO_ROOT_USER="$SYN_USER" MINIO_ROOT_PASSWORD="$SYN_PASS" \
           sh ./init-minio.sh "$SYN_BUCKET" 2>&1 )"
@@ -132,7 +145,21 @@ assert_contains 'mc runs with an isolated config dir' "$argv_log" '--config-dir'
 assert_not_contains 'superuser pass never on mc argv' "$argv_log" "$SYN_PASS"
 assert_not_contains 'no mc alias set (secret-on-argv shape)' "$argv_log" 'alias set'
 assert_contains 'superuser pass travels in the temp config file' "$config_log" "$SYN_PASS"
-assert_contains 'temp config file is mode 0600' "$config_log" 'CFGMODE:600'
+# The failure diagnostic must name the OBSERVED mode, not just the expected one,
+# so a future CI difference is diagnosable from the trace alone (pipeline 20956
+# job 177949 reported only "expected: CFGMODE:600" with no observed value).
+config_mode="$(printf '%s\n' "$config_log" | sed -n 's/^CFGMODE://p' | head -1)"
+if [ "$config_mode" = "600" ]; then
+  ok 'temp config file is mode 0600'
+else
+  bad "temp config file is mode 0600 — observed: ${config_mode:-<none>}"
+fi
+# Stronger, umask-independent property: no group or other permission bits.
+if mode_is_private "$config_mode"; then
+  ok 'temp config file has no group/other permission bits'
+else
+  bad "temp config file has group/other permission bits — observed: ${config_mode:-<none>}"
+fi
 [ -z "$(leftover_config "$dir/tmp")" ] && ok 'temporary mc config removed on exit' || bad 'temporary mc config survived the run'
 
 # 4. Source-level contract: no derived/default fallback remains in the script,
@@ -154,6 +181,15 @@ else
   ok 'no non-empty password default literal remains in the script'
 fi
 if sh -n "$script"; then ok 'sh -n init-minio.sh clean'; else bad 'sh -n init-minio.sh failed'; fi
+
+# 5. Self-test of the permission assertion: it must reject a looser mode,
+#    otherwise the 0600 checks above would prove nothing.
+if mode_is_private 644; then
+  bad 'private-mode check accepted 0644 (the assertion is meaningless)'
+else
+  ok 'private-mode check rejects 0644'
+fi
+if mode_is_private 600; then ok 'private-mode check accepts 0600'; else bad 'private-mode check rejected 0600'; fi
 
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -176,32 +176,6 @@ if [[ "${1:-}" == project-approvals-set ]]; then
     project_approvals_set_parse_args "${@[2,-1]}" ) || exit 1
 fi
 
-mr_merge_validate_agent() {
-  local agent="$1" mr_iid="$2"
-  if [[ -z "${AGENT_IDS[$agent]:-}" ]]; then
-    echo "[ERROR] Unknown agent: $agent" >&2
-    echo "Valid agents: ${(j:, :)ALL_AGENTS}" >&2
-    return 1
-  fi
-  if [[ "$agent" != emma ]]; then
-    echo "[ERROR] mr-merge is Emma-only (issue #138): '$agent' cannot merge MR !$mr_iid. No request was sent." >&2
-    echo "[HINT] Record independent approvals via mr-approve, then request the merge under the emma identity." >&2
-    return 1
-  fi
-}
-
-# Refuse unauthorized declarations before the loader can make startup requests.
-# #190d: argument-order disambiguation. `mr-merge <iid> <agent> ...` puts an
-# integer IID in the project slot and a known agent name in the IID slot; report
-# the correct order instead of a misleading "Unknown agent" diagnostic.
-if [[ "${1:-}" == mr-merge && "${2:-}" =~ ^[1-9][0-9]*$ && -n "${AGENT_IDS[${3:-}]:-}" ]]; then
-  echo "[ERROR] argument order: use mr-merge <project> <iid> [agent]" >&2
-  exit 1
-fi
-if [[ "${1:-}" == mr-merge && -n "${4:-}" && "${4:-}" != -* ]]; then
-  mr_merge_validate_agent "$4" "$3" || exit 1
-fi
-
 # ── Durable identity audit (#254) ──────────────────────────────────────────
 # The wrapper selects its credential from an agent-name argument and holds all
 # twelve PATs, so a recorded approval proves only that two NAMES consented, not
@@ -217,6 +191,9 @@ fi
 #
 # A log that cannot be written refuses the action before any request: the audit
 # record is a precondition of identity-bearing work, not a best-effort extra.
+# The target must be a REGULAR file: a device (/dev/null), FIFO, directory or
+# symlink is refused before any request, so a target that discards the record
+# is never treated as success (Maya 142804 / #254).
 ID_AUDIT_FIELD_MAX=160
 
 identity_audit_path() {
@@ -250,18 +227,57 @@ identity_audit_now() {
   date -u '+%Y-%m-%dT%H:%M:%SZ'
 }
 
+# Durable identity audit (#254) — the writer must record to a REGULAR file.
+# A caller who can set OELITE_IDENTITY_AUDIT may point it at /dev/null, a FIFO,
+# a directory, or a symlink; the old `print >> path` treated a write to /dev/null
+# as success and discarded the record, and a FIFO blocked the wrapper. The writer
+# now refuses every target that is not a regular file, so an unaudited action is
+# never permitted. The open uses O_NOFOLLOW + O_NONBLOCK so the refusal is
+# atomic: no symlink is followed and no FIFO can block (Maya 142804 / #254).
+# python3 is already a hard dependency of the wrapper (json_get), so this adds
+# no new runtime dependency.
 identity_audit_write() {
-  local line="$1"
-  local log log_dir
+  local line="$1" log log_dir rc=0
   log="$(identity_audit_path)" || return 1
   [[ -n "$log" ]] || return 1
   log_dir="${log:h}"
   if [[ -n "$log_dir" && "$log_dir" != "." ]]; then
-    ( umask 077; mkdir -p -- "$log_dir" ) 2>/dev/null || return 1
-    chmod 700 -- "$log_dir" 2>/dev/null || true
+    if [[ ! -d "$log_dir" ]]; then
+      # Only tighten a directory this writer creates. A pre-existing directory
+      # (e.g. $HOME when OELITE_IDENTITY_AUDIT=$HOME/x.log) is never chmodded.
+      ( umask 077; mkdir -p -- "$log_dir" ) 2>/dev/null || return 1
+      chmod 700 -- "$log_dir" 2>/dev/null || true
+    fi
   fi
-  ( umask 077; print -r -- "$line" >> "$log" ) 2>/dev/null || return 1
-  chmod 600 -- "$log" 2>/dev/null || true
+  print -r -- "$line" | python3 -c '
+import os, stat, sys
+path = sys.argv[1]
+data = sys.stdin.buffer.read()
+# Refuse a pre-existing target that is not a regular file. A FIFO is refused
+# here WITHOUT opening it, so it can never block the caller.
+try:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(3)   # device (/dev/null), FIFO, directory, socket, symlink
+except FileNotFoundError:
+    st = None
+except OSError:
+    sys.exit(3)
+flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK
+flags |= getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(path, flags, 0o600)
+except OSError:
+    sys.exit(3)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit(3)   # raced to a non-regular target between lstat and open
+    os.fchmod(fd, 0o600)
+    os.write(fd, data)
+finally:
+    os.close(fd)
+' "$log" 2>/dev/null || rc=$?
+  (( rc == 0 )) || return 1
   return 0
 }
 
@@ -271,17 +287,51 @@ identity_audit_session() {
   identity_audit_sanitize "$session"
 }
 
+# Field admission (Grace review of !280): the log accepts FIELDS, not free text.
+# A subcommand must be one of the enumerated audited commands; the claimed
+# identity and the target must match token shapes that cannot carry a note body,
+# a URL credential or a PAT. Rejection happens BEFORE the append, so a caller
+# cannot smuggle prose or secret material into the record via sanitisation.
+# The identity is deliberately a claimed-name token rather than an enumeration:
+# recording an UNKNOWN claimed identity (an impersonation attempt) is the point.
+id_audit_cmd_allowed() {
+  case "${1:-}" in
+    issue-comment|issue-status|mr-create|mr-comment|mr-note-edit|mr-approve) return 0 ;;
+    mr-unapprove|mr-merge|mr-close|mr-auto-approve) return 0 ;;
+  esac
+  return 1
+}
+
+id_audit_identity_allowed() {
+  [[ "${1:-}" =~ '^[A-Za-z0-9._-]{1,64}$' ]]
+}
+
+id_audit_target_allowed() {
+  [[ "${1:-}" =~ '^[A-Za-z0-9._/@#!<>-]+( [A-Za-z0-9._/@#!<>-]+)*$' ]]
+}
+
+id_audit_outcome_allowed() {
+  case "${1:-}" in
+    ok|failed|refused|pending) return 0 ;;
+  esac
+  return 1
+}
+
 # identity_audit_begin <subcommand> <identity> <target> — prints the attempt id
 # on success, returns non-zero (and refuses the action) when the record cannot
 # be written.
 identity_audit_begin() {
   local sub="$1" identity="$2" target="$3"
   local ts attempt line
+  if ! id_audit_cmd_allowed "$sub" || ! id_audit_identity_allowed "$identity" || ! id_audit_target_allowed "$target"; then
+    echo "[ERROR] Identity audit refused: the audit fields are not admissible for this action (identity_audit_field_rejected). No API request was sent; the audit record accepts enumerated commands and token-shaped identity/target fields only." >&2
+    return 1
+  fi
   ts="$(identity_audit_now)"
   attempt="${ts//[^0-9]/}-$$-${RANDOM}"
   line="$ts|attempt=$attempt|event=attempt|cmd=$(identity_audit_sanitize "$sub")|identity=$(identity_audit_sanitize "$identity")|session=$(identity_audit_session)|target=$(identity_audit_sanitize "$target")"
   if ! identity_audit_write "$line"; then
-    echo "[ERROR] Identity audit unavailable: the durable audit record could not be written for '$sub' as '$identity' (identity_audit_unavailable). No API request was sent. Set OELITE_IDENTITY_AUDIT to a writable file path." >&2
+    echo "[ERROR] Identity audit unavailable: the durable audit record could not be written for '$sub' as '$identity' (identity_audit_unavailable). No API request was sent. The audit target must be a regular file that accepts appends: a device (/dev/null), FIFO, directory or symlink is refused, as is an unwritable path. Set OELITE_IDENTITY_AUDIT to a regular file path." >&2
     return 1
   fi
   print -r -- "$attempt"
@@ -292,6 +342,7 @@ identity_audit_begin() {
 identity_audit_finish() {
   local attempt="$1" outcome="$2"
   local ts
+  id_audit_outcome_allowed "$outcome" || outcome="failed"
   ts="$(identity_audit_now)"
   if ! identity_audit_write "$ts|attempt=$attempt|event=outcome|outcome=$(identity_audit_sanitize "$outcome")"; then
     echo "[WARN] Identity audit: the outcome of attempt $attempt could not be appended." >&2
@@ -315,6 +366,42 @@ identity_audit_run() {
   identity_audit_finish "$audit_id" "$outcome"
   return $rc
 }
+
+mr_merge_validate_agent() {
+  local agent="$1" mr_iid="$2"
+  if [[ -z "${AGENT_IDS[$agent]:-}" ]]; then
+    echo "[ERROR] Unknown agent: $agent" >&2
+    echo "Valid agents: ${(j:, :)ALL_AGENTS}" >&2
+    return 1
+  fi
+  if [[ "$agent" != emma ]]; then
+    echo "[ERROR] mr-merge is Emma-only (issue #138): '$agent' cannot merge MR !$mr_iid. No request was sent." >&2
+    echo "[HINT] Record independent approvals via mr-approve, then request the merge under the emma identity." >&2
+    return 1
+  fi
+}
+
+# Refuse unauthorized declarations before the loader can make startup requests.
+# #190d: argument-order disambiguation. `mr-merge <iid> <agent> ...` puts an
+# integer IID in the project slot and a known agent name in the IID slot; report
+# the correct order instead of a misleading "Unknown agent" diagnostic.
+if [[ "${1:-}" == mr-merge && "${2:-}" =~ ^[1-9][0-9]*$ && -n "${AGENT_IDS[${3:-}]:-}" ]]; then
+  echo "[ERROR] argument order: use mr-merge <project> <iid> [agent]" >&2
+  exit 1
+fi
+if [[ "${1:-}" == mr-merge && -n "${4:-}" && "${4:-}" != -* ]]; then
+  # Grace/Maya review of !280: a non-emma identity attempting mr-merge is
+  # refused HERE, before the audit hook in cmd_mr_merge could run, so the most
+  # impersonation-sensitive action left no trace. The refusal now writes a
+  # durable attempt+outcome pair naming the claimed identity and target before
+  # exiting. A legitimate emma merge records its own pair in cmd_mr_merge, so
+  # this path adds records only for the refusal and never double-records.
+  if ! mr_merge_validate_agent "$4" "$3"; then
+    audit_id="$(identity_audit_begin "mr-merge" "$4" "${2:-} !${3:-}")" || true
+    [[ -n "$audit_id" ]] && identity_audit_finish "$audit_id" refused
+    exit 1
+  fi
+fi
 
 # Read-only, value-free view of the audit log. Runs before the credential
 # loader (below) so it needs no PAT and makes no network request.
@@ -3533,7 +3620,16 @@ cmd_mr_approve_impl() {
     local probe_user
     probe_user=$(printf '%s' "$_API_RESPONSE" | json_get "username" "")
     if [[ -z "$probe_user" ]]; then
-      echo "[ERROR] MR !$mr_iid guarded approval refused for $agent: the identity probe response carried no usable username (identity_probe_malformed); the acting credential could not be bound to the declared reviewer. No approval request sent (fail closed)." >&2
+      # Value-free shape label so a future mismatch is diagnosable from the
+      # CI trace alone (pipeline 20956 job 177947 reported only the class).
+      # The label never carries body content.
+      local probe_shape="json_without_username"
+      if [[ -z "$_API_RESPONSE" ]]; then
+        probe_shape="empty_body"
+      elif [[ "$_API_RESPONSE" != *"{"* ]]; then
+        probe_shape="non_json_body"
+      fi
+      echo "[ERROR] MR !$mr_iid guarded approval refused for $agent: the identity probe response carried no usable username (identity_probe_malformed, body_shape=$probe_shape); the acting credential could not be bound to the declared reviewer. No approval request sent (fail closed)." >&2
       return 1
     fi
     if [[ "$probe_user" != "$approver" ]]; then
@@ -4573,6 +4669,12 @@ cmd_mr_check_eligible() {
 }
 
 cmd_mr_auto_approve() {
+  identity_audit_run "mr-auto-approve" "${2:-emma}" "${1:-}" cmd_mr_auto_approve_impl "$@"
+}
+
+# Internal implementation of mr-auto-approve; the audited wrapper above adds the
+# attempt/outcome records for this bulk consent command (#254, Maya 142804).
+cmd_mr_auto_approve_impl() {
   local project_path="${1:-}"
   [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
 

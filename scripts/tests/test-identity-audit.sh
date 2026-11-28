@@ -115,7 +115,8 @@ audit_reset() {
 
 log_has() { grep -Fq -- "$1" "$OELITE_IDENTITY_AUDIT"; }
 log_lacks() { ! grep -Fq -- "$1" "$OELITE_IDENTITY_AUDIT"; }
-post_count() { grep -c '^POST ' "$CURL_LOG" || true; }
+post_count() { grep -c '^POST https://gitlab.invalid/api/v4/' "$CURL_LOG" || true; }
+post_targets() { sed -n 's/^POST \([^ ]*\) .*/\1/p' "$CURL_LOG"; }
 
 file_mode() { # <path> — portable 0600/0700 mode probe (BSD then GNU stat)
   if stat -f '%Lp' "$1" >/dev/null 2>&1; then
@@ -150,6 +151,7 @@ check 'log_lacks "$PAT_STUB"' 'synthetic PAT value absent from the audit log'
 check 'log_lacks "PRIVATE-TOKEN"' 'no request header material in the audit log'
 AUDIT_OUT="$(zsh "$repo/cli/oelite-gitlab.sh" identity-audit --last 5 2>&1)"
 check '[[ "$AUDIT_OUT" != *"$PAT_STUB"* ]]' 'read-back output carries no PAT value'
+check '[[ "$AUDIT_OUT" != *"${PAT_STUB:0:10}"* ]]' 'read-back output carries no PAT prefix'
 check '[[ "$AUDIT_OUT" == *"issue-comment"* && "$AUDIT_OUT" == *"ethan"* && "$AUDIT_OUT" == *"ok"* ]]' 'read-back table names subcommand, identity and outcome'
 check '[[ "$AUDIT_OUT" == *"TIMESTAMP"* && "$AUDIT_OUT" == *"OUTCOME"* ]]' 'read-back prints a labelled table'
 check '[[ "$AUDIT_OUT" == *"oelite/test/repo #254"* ]]' 'read-back prints the target'
@@ -196,6 +198,7 @@ RC=0
 OUT="$(cmd_mr_approve oelite/test/repo 7 ethan 2>&1)" || RC=$?
 if [[ $RC -eq 0 ]]; then pass 'non-author approval succeeds'; else fail "non-author approval failed: $OUT"; fi
 check '[[ "$(post_count)" == "1" ]]' 'the non-author approval POSTs once'
+check '[[ "$(post_targets)" == *"/merge_requests/7/approve" ]]' 'the approval POST targets the approve endpoint, not some other URL'
 check 'log_has "outcome=ok"' 'the approval outcome is audited as ok'
 
 print '\n== #254: mr-comment is NOT author-restricted (disclosures stay postable) =='
@@ -216,6 +219,102 @@ if [[ $RC -ne 0 ]]; then pass 'unwritable audit log refuses the action'; else fa
 check '[[ "$OUT" == *"identity_audit_unavailable"* ]]' 'refusal is named identity_audit_unavailable'
 check '[[ "$(post_count)" == "0" ]]' 'no request was sent without an audit record'
 export OELITE_IDENTITY_AUDIT="$OLD_AUDIT"
+
+print '\n== #254: a discarding or non-regular audit target fails closed =='
+# Maya 142804: an actor who can set OELITE_IDENTITY_AUDIT could point it at
+# /dev/null and the old writer reported success while discarding the record.
+# Every non-regular target must refuse the action before any request.
+OLD_AUDIT="$OELITE_IDENTITY_AUDIT"
+
+# refuse_case <label> <path> [kill-after-seconds] — runs one identity-bearing
+# action against <path>. With a kill-after, the action runs under a hard kill so
+# a blocking target (FIFO) is reported as a failure instead of hanging the suite.
+refuse_case() {
+  local label="$1" target="$2" limit="${3:-0}"
+  local rc=0
+  export OELITE_IDENTITY_AUDIT="$target"
+  : > "$CURL_LOG"
+  OUT=''
+  if (( limit > 0 )); then
+    local outf="$repo/target.out" rcf="$repo/target.rc" pid wd
+    rm -f "$outf" "$rcf"
+    ( cmd_issue_comment oelite/test/repo 254 ethan 'must not be sent' > "$outf" 2>&1
+      print -r -- $? > "$rcf" ) &
+    pid=$!
+    ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) &
+    wd=$!
+    wait "$pid" 2>/dev/null || rc=$?
+    kill "$wd" 2>/dev/null || true
+    OUT="$(cat "$outf" 2>/dev/null)"
+    [[ -f "$rcf" ]] && rc="$(<"$rcf")"
+  else
+    OUT="$(cmd_issue_comment oelite/test/repo 254 ethan 'must not be sent' 2>&1)" || rc=$?
+  fi
+  if (( rc != 0 )); then pass "$label target refuses the action"; else fail "$label target accepted the action"; fi
+  check '[[ "$OUT" == *identity_audit_unavailable* ]]' "$label refusal is named identity_audit_unavailable"
+  check '[[ "$(post_count)" == "0" ]]' "$label target sent no request"
+}
+
+mkdir -p "$repo/audit-dir"
+ln -s "$repo/symlink-target.log" "$repo/audit-link.log"
+mkfifo "$repo/audit-fifo"
+refuse_case 'device (/dev/null)' /dev/null
+refuse_case 'directory' "$repo/audit-dir"
+refuse_case 'symlink' "$repo/audit-link.log"
+refuse_case 'FIFO' "$repo/audit-fifo" 10
+check '[[ ! -e "$repo/symlink-target.log" ]]' 'a symlinked audit target is never followed (no file created)'
+
+# Positive control: the same writer still records to a regular file.
+audit_reset
+export OELITE_IDENTITY_AUDIT="$repo/regular.log"
+RC=0
+OUT="$(cmd_issue_comment oelite/test/repo 254 ethan 'regular target' 2>&1)" || RC=$?
+if [[ $RC -eq 0 ]]; then pass 'a regular-file target still records the action'; else fail "regular-file target rejected: $OUT"; fi
+check 'log_has "cmd=issue-comment"' 'the regular-file target still carries the attempt line'
+export OELITE_IDENTITY_AUDIT="$OLD_AUDIT"
+
+print '\n== #254: bulk consent (mr-auto-approve) is audited =='
+audit_reset
+cmd_mr_auto_approve oelite/test/repo >/dev/null 2>&1 || true
+check 'log_has "cmd=mr-auto-approve"' 'the bulk consent command is in the audited set'
+check 'log_has "identity=emma"' 'the bulk consent command records the emma identity'
+check 'log_has "event=attempt"' 'the bulk consent attempt line is written'
+
+print '\n== #254: a refused non-emma mr-merge attempt is audited =='
+# Grace review of !280: the pre-dispatch mr-merge guard exits before the command
+# hook, so the refusal itself must leave a durable record. Run the wrapper as a
+# CHILD process (the parent sources it with OELITE_SOURCABLE=1, which skips the
+# CLI dispatch and therefore this guard).
+audit_reset
+rm -f "$repo/loader-refuse"
+RC=0
+OUT="$(LOADER_MARKER="$repo/loader-refuse" zsh "$repo/cli/oelite-gitlab.sh" mr-merge oelite/test/repo 999 grace 2>&1)" || RC=$?
+check '[[ $RC -ne 0 ]]' 'a non-emma mr-merge attempt is refused'
+check '[[ "$OUT" == *"mr-merge is Emma-only"* ]]' 'the refusal names the mr-merge policy'
+check '[[ "$(grep -c "event=attempt" "$OELITE_IDENTITY_AUDIT")" == "1" ]]' 'the refusal writes exactly one attempt line'
+check '[[ "$(grep "event=attempt" "$OELITE_IDENTITY_AUDIT")" == *"cmd=mr-merge"* && "$(grep "event=attempt" "$OELITE_IDENTITY_AUDIT")" == *"identity=grace"* ]]' 'the refusal records the claimed identity'
+check '[[ "$(grep "event=attempt" "$OELITE_IDENTITY_AUDIT")" == *"target=oelite/test/repo !999"* ]]' 'the refusal records the target'
+check '[[ "$(grep -c "outcome=refused" "$OELITE_IDENTITY_AUDIT")" == "1" ]]' 'the refusal is recorded with outcome refused'
+check '[[ ! -e "$repo/loader-refuse" ]]' 'the refusal happens before the credential loader runs'
+check '[[ "$(post_count)" == "0" ]]' 'no API request was sent for the refused merge'
+
+print '\n== #254: free-text and non-enumerated audit fields are rejected =='
+audit_reset
+RC=0
+OUT="$(identity_audit_begin issue-comment ethan 'refs #1; note body with: punctuation' 2>&1)" || RC=$?
+check '[[ $RC -ne 0 ]]' 'a free-text target is rejected before the append'
+check '[[ "$OUT" == *identity_audit_field_rejected* ]]' 'the rejection is named identity_audit_field_rejected'
+RC=0
+OUT="$(identity_audit_begin not-a-command ethan 'oelite/x #1' 2>&1)" || RC=$?
+check '[[ $RC -ne 0 ]]' 'a non-enumerated subcommand is rejected'
+RC=0
+OUT="$(identity_audit_begin issue-comment 'ethan phanes' 'oelite/x #1' 2>&1)" || RC=$?
+check '[[ $RC -ne 0 ]]' 'an identity field carrying prose is rejected'
+check '[[ ! -s "$OELITE_IDENTITY_AUDIT" ]]' 'no line is appended for a rejected field set'
+audit_reset
+audit_line_id="$(identity_audit_begin issue-comment ethan 'oelite/x #9')"
+identity_audit_finish "$audit_line_id" 'not-an-outcome'
+check '[[ "$(grep -c "outcome=failed" "$OELITE_IDENTITY_AUDIT")" == "1" ]]' 'an unrecognised outcome is coerced to failed'
 
 print ''
 print "Results: $PASS passed, $FAIL failed"
