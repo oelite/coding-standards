@@ -9,7 +9,8 @@ closing keyword inside a fenced block or inline code span of a description DOES
 auto-close the issue. This scanner mirrors that raw-text behaviour (never
 strips fences) so a fenced example cannot become a false clean.
 
-The detector is a strict SUPERSET of GitLab's default pattern family:
+The detector is a SUPERSET of GitLab's default pattern family (narrowed only
+by the rulebook-namespace exclusion below):
 
   (?i)\\b(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving|
           implement(?:s|ed|ing)?)\\b:?\\s+(?:issues?\\s+)?
@@ -21,6 +22,11 @@ The detector is a strict SUPERSET of GitLab's default pattern family:
 - full issue URLs (``Closes https://…/issues/1``),
 - ``\\b`` word boundaries, so ``auto-fix #1`` and ``hot-fix #1`` are caught —
   GitLab's ``\\b`` matches a keyword directly after ``-``.
+- the rulebook ID namespace is NOT a tracker key: ``BR-NN`` (document) and
+  ``BR-NN-NNN`` (rule) are business-rule citations this workspace requires in
+  commit messages, and issues are referenced as ``#NNN`` only
+  (coding-standards#250, origin-auth#2035). The JIRA branch also consumes the
+  WHOLE token, so ``BR-10-064`` can never match as the prefix ``BR-10``.
 Localized equivalents are added on top; over-detection fails closed, which is
 the safe direction for a governance gate.
 
@@ -91,7 +97,15 @@ _CLOSING_RE = re.compile(
     + r")\b:?[ \t]+(?:issues?[ \t]+)?(?:"
     + r"https?://[^\s>]+/(?:issues|work_items)/\d+"      # full issue URL
     + r"|(?:[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*)?#\d+"  # #123 / grp/proj#123
-    + r"|[A-Z][A-Z0-9_]+-\d+"                            # JIRA-style key
+    # JIRA-style key, with two evidence-derived guards (coding-standards#250,
+    # origin-auth#2035): (1) the workspace's rulebook IDs are NOT tracker keys
+    # — `BR-NN` (document) and `BR-NN-NNN` (rule) are cited after closing verbs
+    # by the rulebook-mandated citation convention, and issues are referenced
+    # as `#NNN` only; (2) the match must consume the WHOLE token, so the first
+    # segment of a multi-segment ID can never be reported as a prefix-only key
+    # (the pre-fix under-match). A genuine single-segment key such as BR-123,
+    # PROJ-123 or TASK-1991 stays caught (fail closed).
+    + r"|(?!BR-\d{2}(?:-\d{3})?\b)[A-Z][A-Z0-9_]+-\d+(?![-\w])"
     + r")"
 )
 

@@ -139,6 +139,62 @@ class NonClosingReferenceTests(unittest.TestCase):
             "Closes https://code.phanes.ltd/oelite/x/y/-/merge_requests/1"), [])
 
 
+class RulebookNamespaceExclusionTests(unittest.TestCase):
+    """#250 / origin-auth#2035: rulebook IDs are citations, not tracker keys.
+
+    The pre-fix scanner read `BR-10` out of `BR-10-064` and failed the gate on
+    commits that cite a business rule after a closing verb — normal prose in
+    this workspace, where the rulebook mandates rule citations and issues are
+    closed as ``#NNN`` only. The exclusion is shape-based (``BR-NN`` document /
+    ``BR-NN-NNN`` rule) and the JIRA branch consumes the whole token, so a
+    multi-segment ID can never be reported as its first segment.
+    """
+
+    def test_rulebook_rule_id_after_closing_keyword_is_not_a_reference(self):
+        for text in (
+            "Close BR-21-034 content-store obligation records and gate one-time-page reads",
+            "Fixes BR-13-018 classification records",
+            "Implements BR-10-064 (first-party-token-transport-mode) for the token-issuing",
+            "Closes: BR-24-049 security-review trigger",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scanner.find_closing_keywords(text), [])
+
+    def test_rulebook_document_id_after_closing_keyword_is_not_a_reference(self):
+        # Document-level cites (`BR-21`, no rule number) are the same namespace.
+        for text in ("closes BR-21", "Resolves BR-14", "fix: BR-07"):
+            with self.subTest(text=text):
+                self.assertEqual(scanner.find_closing_keywords(text), [])
+
+    def test_lowercase_spelling_is_also_excluded(self):
+        # `(?i)` covers the whole pattern, so the rule-ID exclusion must hold
+        # for the lowercase spelling of the same token.
+        self.assertEqual(scanner.find_closing_keywords("closes br-21-034"), [])
+
+    def test_single_segment_br_key_is_still_a_tracker_reference(self):
+        # The exclusion is the rulebook SHAPE, not the whole `BR-` prefix: a
+        # genuine single-segment key named BR stays caught (fail closed).
+        findings = scanner.find_closing_keywords("Closes BR-123")
+        self.assertEqual(len(findings), 1, findings)
+
+    def test_whole_token_only_multi_segment_keys_do_not_prefix_match(self):
+        # #250 implementation note: the tracker branch must consume the whole
+        # token, never report the first segment of a longer ID.
+        for text in ("Closes ABC-123-456", "Fixes TASK-1991-002"):
+            with self.subTest(text=text):
+                self.assertEqual(scanner.find_closing_keywords(text), [])
+
+    def test_genuine_tracker_keys_are_still_closing_references(self):
+        # The positive control: no weakening of the real tracker family.
+        for text in ("Closes ABC-123", "Fixes #999999",
+                     "Resolves grp/proj#999999",
+                     "Closes TASK-1991",
+                     "Closes https://code.phanes.ltd/oelite/x/y/issues/999999"):
+            with self.subTest(text=text):
+                findings = scanner.find_closing_keywords(text)
+                self.assertEqual(len(findings), 1, findings)
+
+
 class RawDescriptionParityTests(unittest.TestCase):
     """F2: GitLab scans the RAW description — fences do NOT suppress."""
 
