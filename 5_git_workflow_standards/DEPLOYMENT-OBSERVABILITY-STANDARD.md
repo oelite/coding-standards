@@ -90,6 +90,8 @@ The **UAT soak gate** (GIT-WORKFLOW-STANDARDS §2.1.2 rule 3) is satisfied only 
 
 **Soak duration**: minimum one business day of UAT residency between the UAT deploy and the `uat → main` release MR, unless compressed per §2.1.2 rule 6a (recorded human authorization).
 
+**Consequence — production promotion requires a UAT-verified SHA.** A merge-commit `main` SHA is new and was never the UAT-soaked SHA, so per §2.1.2 rule 4 it must not deploy. Production promotion therefore requires a fast-forward of a UAT-verified SHA, or a documented manual prod deploy path.
+
 ### 3.3 Gating matrix
 
 | Check | uat deploys | uat → main promotion | prod deploys |
