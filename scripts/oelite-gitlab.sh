@@ -6088,15 +6088,19 @@ cmd_pipeline_cancel_superseded() {
     api_error_hint "$_API_STATUS" "$project_path"
     return 1
   fi
+  # The tag loop below calls api_get in THIS shell, which overwrites _API_RESPONSE.
+  # Keep the pipeline list in a local so the rows parser never sees tag JSON
+  # (grace review !285: the ec3f2a8 rewrite silently parsed tags as pipelines).
+  local pipeline_list="$_API_RESPONSE"
 
   # Tag pipelines report a BARE tag name as their ref (not refs/tags/*), so the
   # refs/tags/ guard cannot fire for them. Collect tag names up front (paginated,
   # so a >100-tag project cannot slip a tag into the branch fallback) and refuse
   # to treat a tag name as a branch (maya/grace review, !285).
-  local tag_list="" page=1
+  local tag_list="" page=1 tags_complete="true"
   while :; do
-    api_get "/projects/$encoded_path/repository/tags?per_page=100&page=$page" "$pat" 2>/dev/null || break
-    [[ "$_API_STATUS" != "200" ]] && break
+    api_get "/projects/$encoded_path/repository/tags?per_page=100&page=$page" "$pat" 2>/dev/null || { tags_complete="false"; break; }
+    [[ "$_API_STATUS" != "200" ]] && { tags_complete="false"; break; }
     local chunk
     chunk=$(printf '%s' "$_API_RESPONSE" | python3 -c '
 import json, sys
@@ -6118,7 +6122,7 @@ for t in (data if isinstance(data, list) else []):
   done
 
   local rows
-  rows=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+  rows=$(printf '%s' "$pipeline_list" | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
@@ -6211,6 +6215,8 @@ print(json.load(sys.stdin).get("sha", ""))
       reason="unrecognised ref namespace; not cancellable here"
     elif [[ -n "$tag_list" ]] && printf '%s\n' "$tag_list" | grep -Fxq -- "$ref"; then
       reason="tag pipeline reported as a bare tag name; not cancellable here"
+    elif [[ "$tags_complete" != "true" ]]; then
+      reason="tag enumeration incomplete; refusing to treat a bare ref as a branch"
     else
       branch="$ref"
     fi
