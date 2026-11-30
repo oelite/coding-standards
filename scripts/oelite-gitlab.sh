@@ -6059,6 +6059,155 @@ for p in rows:
 '
 }
 
+cmd_pipeline_cancel_superseded() {
+  local project_path="${1:-}"
+  shift || true
+
+  local agent="emma"
+  local apply="false"
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --apply) apply="true" ;;
+      --dry-run) apply="false" ;;
+      -*) echo "[ERROR] unknown option: $arg" >&2; return 1 ;;
+      *) agent="$arg" ;;
+    esac
+  done
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  validate_agent "$agent" || return 1
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path")
+  pat=$(get_pat "$agent")
+
+  api_get "/projects/$encoded_path/pipelines?per_page=100&order_by=id&sort=desc" "$pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to list pipelines (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  local rows
+  rows=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(2)
+active = {"created", "waiting_for_resource", "pending", "running", "preparing", "scheduled"}
+for p in (data if isinstance(data, list) else []):
+    if p.get("status") in active:
+        print("{}\t{}\t{}\t{}".format(p.get("id", ""), p.get("ref", ""),
+                                      p.get("sha", ""), p.get("status", "")))
+') || { echo "[ERROR] Could not parse pipeline list" >&2; return 1; }
+
+  if [[ -z "$rows" ]]; then
+    echo "[OK] No active pipelines to inspect."
+    return 0
+  fi
+
+  local cancelled=0 considered=0
+  printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
+    "ID" "REF" "SHA" "HEAD" "VERDICT" "REASON"
+  printf '%s\n' "--------------------------------------------------------------------------------------------------------------------"
+
+  local id ref sha p_state verdict head_sha reason branch mr_iid mr_state mr_sha tip encoded_branch
+  while IFS=$'\t' read -r id ref sha p_state; do
+    [[ -z "$id" ]] && continue
+    considered=$((considered + 1))
+    verdict="SKIP"
+    head_sha="-"
+    reason=""
+    branch=""
+    mr_iid=""
+
+    if [[ "$ref" == refs/merge-requests/*/head ]]; then
+      mr_iid="${ref#refs/merge-requests/}"
+      mr_iid="${mr_iid%/head}"
+      api_get "/projects/$encoded_path/merge_requests/$mr_iid" "$pat"
+      if [[ "$_API_STATUS" != "200" ]]; then
+        reason="cannot resolve MR !$mr_iid (HTTP $_API_STATUS)"
+      else
+        mr_state=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+print(json.load(sys.stdin).get("state", ""))
+' 2>/dev/null)
+        mr_sha=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+print(json.load(sys.stdin).get("sha", ""))
+' 2>/dev/null)
+        head_sha="${mr_sha:0:8}"
+        if [[ "$mr_state" != "opened" ]]; then
+          verdict="SUPERSEDED"
+          reason="MR !$mr_iid is $mr_state"
+        elif [[ -n "$mr_sha" && "$mr_sha" != "$sha" ]]; then
+          verdict="SUPERSEDED"
+          reason="MR !$mr_iid head moved past this SHA"
+        elif [[ -n "$mr_sha" ]]; then
+          verdict="CURRENT"
+          reason="MR !$mr_iid head"
+        else
+          reason="MR !$mr_iid returned no head sha"
+        fi
+      fi
+    elif [[ "$ref" == refs/merge-requests/* ]]; then
+      reason="merge-request ref without a stable head; not cancellable here"
+    elif [[ "$ref" == refs/tags/* ]]; then
+      reason="tag ref; not cancellable here"
+    elif [[ "$ref" == refs/heads/* ]]; then
+      branch="${ref#refs/heads/}"
+    elif [[ "$ref" == refs/* ]]; then
+      reason="unrecognised ref namespace; not cancellable here"
+    else
+      branch="$ref"
+    fi
+
+    if [[ -n "$branch" ]]; then
+      encoded_branch=$(url_encode_path "$branch")
+      api_get "/projects/$encoded_path/repository/branches/$encoded_branch" "$pat"
+      if [[ "$_API_STATUS" != "200" ]]; then
+        reason="cannot resolve branch $branch (HTTP $_API_STATUS)"
+      else
+        tip=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+print((json.load(sys.stdin).get("commit") or {}).get("id", ""))
+' 2>/dev/null)
+        head_sha="${tip:0:8}"
+        if [[ -n "$tip" && "$tip" != "$sha" ]]; then
+          verdict="SUPERSEDED"
+          reason="branch tip $branch moved past this SHA"
+        elif [[ -n "$tip" ]]; then
+          verdict="CURRENT"
+          reason="branch tip $branch"
+        else
+          reason="branch $branch returned no commit id"
+        fi
+      fi
+    fi
+
+    printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
+      "$id" "${ref:0:38}" "${sha:0:8}" "$head_sha" "$verdict" "$reason"
+
+    if [[ "$verdict" == "SUPERSEDED" && "$apply" == "true" ]]; then
+      api_post "/projects/$encoded_path/pipelines/$id/cancel" "$pat" ""
+      if [[ "$_API_STATUS" != "201" && "$_API_STATUS" != "200" ]]; then
+        echo "[ERROR] Failed to cancel pipeline $id (HTTP $_API_STATUS)" >&2
+        continue
+      fi
+      printf '[OK] Pipeline canceled (superseded): %s\n' "$id"
+      cancelled=$((cancelled + 1))
+    fi
+  done <<< "$rows"
+
+  if [[ "$apply" == "true" ]]; then
+    echo "[DONE] inspected $considered active pipeline(s); cancelled $cancelled superseded pipeline(s)"
+  else
+    echo "[DRY-RUN] inspected $considered active pipeline(s); nothing cancelled (pass --apply to cancel SUPERSEDED rows)"
+  fi
+}
+
 cmd_pipeline_cancel() {
   local project_path="${1:-}"
   local pipeline_id="${2:-}"
@@ -11553,6 +11702,16 @@ COMMANDS:
       unparseable resolve payloads (fail-closed), per review note 55358.
       Example: oelite-gitlab.sh pipeline-cancel oelite/uranus/origin-auth 11034 ethan
 
+   pipeline-cancel-superseded <project-path> [<agent>] [--apply]
+      Cancel ONLY pipelines that are provably obsolete: an MR pipeline whose MR
+      head has moved (or whose MR is no longer opened), or a branch pipeline
+      whose branch tip has moved. Resolves refs/merge-requests/<iid>/head via the
+      MR and refs/heads/<branch> via the branch tip; skips merge-train refs, tags
+      and anything it cannot resolve (fail-closed). The pipeline at the current
+      head is never cancelled. Without --apply it prints the table and cancels
+      nothing. Does NOT loosen pipeline-cancel, which still refuses MR pipelines.
+      Example: oelite-gitlab.sh pipeline-cancel-superseded oelite/jupiter/apex emma --apply
+
   pipeline-retry <project-path> <pipeline-id> [<agent>]
       Retry a failed pipeline (all failed jobs) on its existing SHA, attributed to
       <agent> (default emma). Preserves the reviewed head SHA.
@@ -11711,6 +11870,7 @@ case "$command" in
   registry-tag) cmd_registry_tag "$@" ;;
   pipelines) cmd_pipelines "$@" ;;
   pipeline-cancel) cmd_pipeline_cancel "$@" ;;
+  pipeline-cancel-superseded) cmd_pipeline_cancel_superseded "$@" ;;
   pipeline-retry) cmd_pipeline_retry "$@" ;;
   mr-pipeline-create) cmd_mr_pipeline_create "$@" ;;
   pipeline-run) cmd_pipeline_run "$@" ;;
