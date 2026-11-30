@@ -6059,6 +6059,450 @@ for p in rows:
 '
 }
 
+cmd_pipeline_cancel_superseded() {
+  local project_path="${1:-}"
+  shift || true
+
+  local agent="emma"
+  local apply="false"
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --apply) apply="true" ;;
+      --dry-run) apply="false" ;;
+      -*) echo "[ERROR] unknown option: $arg" >&2; return 1 ;;
+      *) agent="$arg" ;;
+    esac
+  done
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  validate_agent "$agent" || return 1
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path")
+  pat=$(get_pat "$agent")
+
+  api_get "/projects/$encoded_path/pipelines?per_page=100&order_by=id&sort=desc" "$pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to list pipelines (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+  # The tag loop below calls api_get in THIS shell, which overwrites _API_RESPONSE.
+  # Keep the pipeline list in a local so the rows parser never sees tag JSON
+  # (grace review !285: the ec3f2a8 rewrite silently parsed tags as pipelines).
+  local pipeline_list="$_API_RESPONSE"
+
+  # Tag pipelines report a BARE tag name as their ref (not refs/tags/*), so the
+  # refs/tags/ guard cannot fire for them. Collect tag names up front (paginated,
+  # so a >100-tag project cannot slip a tag into the branch fallback) and refuse
+  # to treat a tag name as a branch (maya/grace review, !285).
+  local tag_list="" page=1 tags_complete="true"
+  while :; do
+    api_get "/projects/$encoded_path/repository/tags?per_page=100&page=$page" "$pat" 2>/dev/null || { tags_complete="false"; break; }
+    [[ "$_API_STATUS" != "200" ]] && { tags_complete="false"; break; }
+    local chunk
+    chunk=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for t in (data if isinstance(data, list) else []):
+    n = t.get("name")
+    if n:
+        print(n)
+' 2>/dev/null)
+    [[ -z "$chunk" ]] && break
+    tag_list="${tag_list}${tag_list:+$'\n'}${chunk}"
+    local got
+    got=$(printf '%s\n' "$chunk" | grep -c .)
+    [[ "$got" -lt 100 ]] && break
+    page=$((page + 1))
+  done
+
+  local rows
+  rows=$(printf '%s' "$pipeline_list" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(2)
+active = {"created", "waiting_for_resource", "pending", "running", "preparing", "scheduled"}
+for p in (data if isinstance(data, list) else []):
+    if p.get("status") in active:
+        print("{}\t{}\t{}\t{}".format(p.get("id", ""), p.get("ref", ""),
+                                      p.get("sha", ""), p.get("status", "")))
+') || { echo "[ERROR] Could not parse pipeline list" >&2; return 1; }
+
+  if [[ -z "$rows" ]]; then
+    echo "[OK] No active pipelines to inspect."
+    return 0
+  fi
+
+  local cancelled=0 considered=0
+  printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
+    "ID" "REF" "SHA" "HEAD" "VERDICT" "REASON"
+  printf '%s\n' "--------------------------------------------------------------------------------------------------------------------"
+
+  local id ref sha p_state verdict head_sha reason branch mr_iid mr_state mr_sha tip encoded_branch
+  while IFS=$'\t' read -r id ref sha p_state; do
+    [[ -z "$id" ]] && continue
+    considered=$((considered + 1))
+    verdict="SKIP"
+    head_sha="-"
+    reason=""
+    branch=""
+    mr_iid=""
+
+    # A pipeline with no SHA cannot be compared to any head; refusing is the only
+    # safe answer (an empty sha compares unequal to everything and would otherwise
+    # classify as SUPERSEDED). GitLab always sends one, so this is defence in depth.
+    if [[ -z "$sha" ]]; then
+      printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
+        "$id" "${ref:0:38}" "-" "$head_sha" "$verdict" "pipeline reports no sha; refusing to classify"
+      continue
+    fi
+
+    if [[ "$ref" == refs/merge-requests/*/head ]]; then
+      mr_iid="${ref#refs/merge-requests/}"
+      mr_iid="${mr_iid%/head}"
+      api_get "/projects/$encoded_path/merge_requests/$mr_iid" "$pat"
+      if [[ "$_API_STATUS" != "200" ]]; then
+        reason="cannot resolve MR !$mr_iid (HTTP $_API_STATUS)"
+      else
+        mr_state=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+print(json.load(sys.stdin).get("state", ""))
+' 2>/dev/null)
+        mr_sha=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+print(json.load(sys.stdin).get("sha", ""))
+' 2>/dev/null)
+        head_sha="${mr_sha:0:8}"
+        if [[ "$mr_state" == "locked" ]]; then
+          # A locked MR is still live and can be reopened; its current-head
+          # pipeline must not be cancelled just because the state is not "opened".
+          if [[ -n "$mr_sha" && "$mr_sha" != "$sha" ]]; then
+            verdict="SUPERSEDED"
+            reason="MR !$mr_iid is locked and its head moved past this SHA"
+          elif [[ -n "$mr_sha" ]]; then
+            verdict="CURRENT"
+            reason="MR !$mr_iid is locked at this head"
+          else
+            reason="MR !$mr_iid is locked and returned no head sha"
+          fi
+        elif [[ "$mr_state" != "opened" ]]; then
+          verdict="SUPERSEDED"
+          reason="MR !$mr_iid is $mr_state"
+        elif [[ -n "$mr_sha" && "$mr_sha" != "$sha" ]]; then
+          verdict="SUPERSEDED"
+          reason="MR !$mr_iid head moved past this SHA"
+        elif [[ -n "$mr_sha" ]]; then
+          verdict="CURRENT"
+          reason="MR !$mr_iid head"
+        else
+          reason="MR !$mr_iid returned no head sha"
+        fi
+      fi
+    elif [[ "$ref" == refs/merge-requests/* ]]; then
+      reason="merge-request ref without a stable head; not cancellable here"
+    elif [[ "$ref" == refs/tags/* ]]; then
+      reason="tag ref; not cancellable here"
+    elif [[ "$ref" == refs/heads/* ]]; then
+      branch="${ref#refs/heads/}"
+    elif [[ "$ref" == refs/* ]]; then
+      reason="unrecognised ref namespace; not cancellable here"
+    elif [[ -n "$tag_list" ]] && printf '%s\n' "$tag_list" | grep -Fxq -- "$ref"; then
+      reason="tag pipeline reported as a bare tag name; not cancellable here"
+    elif [[ "$tags_complete" != "true" ]]; then
+      reason="tag enumeration incomplete; refusing to treat a bare ref as a branch"
+    else
+      branch="$ref"
+    fi
+
+    if [[ -n "$branch" ]]; then
+      encoded_branch=$(url_encode_path "$branch")
+      api_get "/projects/$encoded_path/repository/branches/$encoded_branch" "$pat"
+      if [[ "$_API_STATUS" != "200" ]]; then
+        reason="cannot resolve branch $branch (HTTP $_API_STATUS)"
+      else
+        tip=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+print((json.load(sys.stdin).get("commit") or {}).get("id", ""))
+' 2>/dev/null)
+        head_sha="${tip:0:8}"
+        if [[ -n "$tip" && "$tip" != "$sha" ]]; then
+          verdict="SUPERSEDED"
+          reason="branch tip $branch moved past this SHA"
+        elif [[ -n "$tip" ]]; then
+          verdict="CURRENT"
+          reason="branch tip $branch"
+        else
+          reason="branch $branch returned no commit id"
+        fi
+      fi
+    fi
+
+    # A running non-interruptible job is protected from GitLab's own auto-cancel
+    # (maya review, !285): an explicit cancel kills it regardless, which could
+    # abort a mid-rollout deploy with no auto-rollback. Refuse those.
+    if [[ "$verdict" == "SUPERSEDED" && "$p_state" == "running" ]]; then
+      # Fail CLOSED: on any non-200 or unparseable response, or when any running
+      # job does not explicitly report interruptible==true, refuse to cancel.
+      # PAGINATION (maya review !285 D1): a single per_page=100 call misses any
+      # non-interruptible job beyond page 1 — the same fail-open class as the
+      # tag-pagination bug fixed at bd5a2b8. Enumerate ALL pages via the page-1
+      # X-Total-Pages header and fail closed when it is unreadable, non-numeric,
+      # zero, or over the hard cap.
+      local page total_pages running_tmp protected page_tmp
+      running_tmp=$(mktemp 2>/dev/null) || running_tmp=""
+      page_tmp=$(mktemp 2>/dev/null) || page_tmp=""
+      if [[ -z "$running_tmp" || -z "$page_tmp" ]]; then
+        verdict="SKIP"
+        reason="cannot allocate temp files for running-job enumeration; refusing to cancel"
+        rm -f "$running_tmp" "$page_tmp"
+      else
+        echo '[]' > "$running_tmp"
+        page=1
+        total_pages=""
+        while : ; do
+          api_get "/projects/$encoded_path/pipelines/$id/jobs?scope[]=running&per_page=100&page=$page" "$pat" 2>/dev/null
+          if [[ "$_API_STATUS" != "200" ]]; then
+            verdict="SKIP"
+            reason="running pipeline job list page $page unavailable (HTTP $_API_STATUS); refusing to cancel"
+            break
+          fi
+          if [[ "$page" -eq 1 ]]; then
+            total_pages=$(printf '%s' "$_API_HEADERS" | awk 'BEGIN{IGNORECASE=1} /^x-total-pages:/{gsub(/\r/,""); print $2}' | tail -1 | tr -d '[:space:]')
+            if [[ ! "$total_pages" =~ ^[0-9]+$ ]] || [[ "$total_pages" -lt 1 ]] || [[ "$total_pages" -gt 50 ]]; then
+              verdict="SKIP"
+              reason="running-job page count unreadable, zero, or over cap (${total_pages:-none}); refusing to cancel"
+              break
+            fi
+          fi
+          printf '%s' "$_API_RESPONSE" > "$page_tmp"
+          # Data comes from the temp files: the heredoc supplies the PROGRAM, so
+          # the response must never be piped to stdin alongside it.
+          if ! python3 - "$running_tmp" "$page_tmp" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1]) as f:
+    total = json.load(f)
+with open(sys.argv[2]) as f:
+    page_jobs = json.load(f)
+if not isinstance(total, list) or not isinstance(page_jobs, list):
+    raise SystemExit(1)
+total.extend(page_jobs)
+with open(sys.argv[1], 'w') as f:
+    json.dump(total, f)
+PY
+          then
+            verdict="SKIP"
+            reason="unparseable running-job page $page; refusing to cancel"
+            break
+          fi
+          [[ "$page" -ge "$total_pages" ]] && break
+          page=$((page + 1))
+        done
+        if [[ "$verdict" != "SKIP" ]]; then
+          protected=$(python3 - "$running_tmp" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1]) as f:
+    jobs = json.load(f)
+if not isinstance(jobs, list):
+    raise SystemExit(1)
+blocked = [j.get("name","?") for j in jobs if j.get("interruptible") is not True]
+print(",".join(blocked))
+PY
+          )
+          if [[ $? -ne 0 ]]; then
+            verdict="SKIP"
+            reason="unparseable running-job list; refusing to cancel"
+          elif [[ -n "$protected" ]]; then
+            verdict="SKIP"
+            reason="running job(s) not provably interruptible: $protected"
+          fi
+        fi
+        rm -f "$running_tmp" "$page_tmp"
+      fi
+    fi
+
+    printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
+      "$id" "${ref:0:38}" "${sha:0:8}" "$head_sha" "$verdict" "$reason"
+
+    if [[ "$verdict" == "SUPERSEDED" && "$apply" == "true" ]]; then
+      api_post "/projects/$encoded_path/pipelines/$id/cancel" "$pat" ""
+      if [[ "$_API_STATUS" != "201" && "$_API_STATUS" != "200" ]]; then
+        echo "[ERROR] Failed to cancel pipeline $id (HTTP $_API_STATUS)" >&2
+        continue
+      fi
+      printf '[OK] Pipeline canceled (superseded): %s\n' "$id"
+      cancelled=$((cancelled + 1))
+    fi
+  done <<< "$rows"
+
+  if [[ "$apply" == "true" ]]; then
+    echo "[DONE] inspected $considered active pipeline(s); cancelled $cancelled superseded pipeline(s)"
+  else
+    echo "[DRY-RUN] inspected $considered active pipeline(s); nothing cancelled (pass --apply to cancel SUPERSEDED rows)"
+  fi
+}
+
+
+# ---------------------------------------------------------------------------
+# pat-rotate <agent> [--apply]
+#
+# Rotates an agent's GitLab Personal Access Token in place (coding-standards
+# #274): PATs are shared across agent sessions with no note-level identity
+# binding, so any previously-leaked or forged-with token stays valid until
+# rotated. GitLab self-rotation (POST /personal_access_tokens/self/rotate)
+# authenticates with the token itself, so no Owner role is needed.
+#
+# Fail-closed contract:
+#   - Dry-run by default; --apply required to rotate.
+#   - The Keychain is the source of truth (oelite-gitlab-<agent> / oelite);
+#     environment caches are ignored so a stale cache can never rotate a
+#     token another session already rotated.
+#   - Identity binding is verified before rotating (GET /user under the exact
+#     PAT must equal AGENT_USERNAMES[agent]).
+#   - Rotation invalidates the old token IMMEDIATELY. The new secret is
+#     written to a 0600 temp file FIRST, then to the Keychain, then verified
+#     by read-back and a GET /user under the NEW token. If persistence or
+#     verification fails, the temp file is RETAINED and its path printed so
+#     the credential is recoverable - never silently lost.
+#   - The token value is never printed, logged, or expanded in command output;
+#     only metadata (id, username, scopes, new expiry) is reported.
+# ---------------------------------------------------------------------------
+cmd_pat_rotate() {
+  local agent="${1:-}"
+  local apply="false"
+  shift 2>/dev/null || true
+  for arg in "$@"; do
+    [[ "$arg" == "--apply" ]] && apply="true"
+  done
+
+  if [[ -z "$agent" ]]; then
+    echo "[ERROR] Usage: pat-rotate <agent> [--apply]" >&2
+    return 1
+  fi
+  validate_agent "$agent" || return 1
+
+  local svc="oelite-gitlab-$agent" acct="oelite"
+  local old_pat
+  old_pat=$(security find-generic-password -s "$svc" -a "$acct" -w 2>/dev/null) || true
+  if [[ -z "$old_pat" ]]; then
+    echo "[ERROR] No Keychain PAT for '$agent' (service: $svc, account: $acct); refusing (fail closed)." >&2
+    return 1
+  fi
+
+  # Identity binding: who is this PAT?
+  api_get "/user" "$old_pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] GET /user under the stored '$agent' PAT failed (HTTP $_API_STATUS); refusing (fail closed)." >&2
+    return 1
+  fi
+  local username
+  username=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("username",""))' 2>/dev/null)
+  local expected="${AGENT_USERNAMES[$agent]:-}"
+  if [[ "$username" != "$expected" ]]; then
+    echo "[ERROR] Identity binding failed: stored '$agent' PAT authenticates as '$username', expected '$expected'; refusing (fail closed)." >&2
+    return 1
+  fi
+
+  # Current token metadata (GET /personal_access_tokens/self).
+  api_get "/personal_access_tokens/self" "$old_pat"
+  local tok_id tok_scopes tok_expires
+  if [[ "$_API_STATUS" == "200" ]]; then
+    tok_id=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
+    tok_scopes=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin).get("scopes",[])))' 2>/dev/null)
+    tok_expires=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("expires_at") or "no-expiry")' 2>/dev/null)
+  else
+    echo "[WARN] GET /personal_access_tokens/self unavailable (HTTP $_API_STATUS); continuing with metadata unknown." >&2
+    tok_id="unknown"; tok_scopes="unknown"; tok_expires="unknown"
+  fi
+
+  echo "[INFO] $agent: PAT id=$tok_id user=$username scopes=$tok_scopes expires=$tok_expires"
+  if [[ "$apply" != "true" ]]; then
+    echo "[DRY-RUN] Rotation NOT performed. Re-run with --apply to rotate (the old token is invalidated immediately)."
+    return 0
+  fi
+
+  # Rotate. The response is the ONLY place the new secret appears.
+  # Preserve the previous expiry: GitLab's rotate endpoint otherwise defaults
+  # the new token to a short lifetime. tok_expires is the OLD token's expiry;
+  # pass it explicitly so rotation is a credential refresh, not a lifetime
+  # change. OBSERVED INSTANCE CAP (maya review !285, D2): this instance's
+  # rotate endpoint caps the new token at 7 days REGARDLESS of the requested
+  # expires_at (grace PAT id=18 expires 2026-12-07, exactly 7 days out, while
+  # unrotated tokens carry 2027-06-14). So rotated tokens are short-lived by
+  # instance policy and require a rotation cadence (tracked on #274).
+  local rotate_body=""
+  if [[ -n "$tok_expires" && "$tok_expires" != "unknown" && "$tok_expires" != "no-expiry" ]]; then
+    rotate_body=$(printf '{"expires_at":"%s"}' "$tok_expires")
+  fi
+  api_post "/personal_access_tokens/self/rotate" "$old_pat" "$rotate_body"
+  if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
+    echo "[ERROR] Rotation refused (HTTP $_API_STATUS). Old token left intact; nothing changed." >&2
+    return 1
+  fi
+  local new_pat new_expires new_id
+  new_pat=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
+  local new_id
+  new_id=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id") or "")' 2>/dev/null) || new_id=""
+  [[ -z "$new_id" ]] && new_id="$tok_id"
+  new_expires=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("expires_at") or "no-expiry")' 2>/dev/null)
+  if [[ -z "$new_pat" ]]; then
+    echo "[ERROR] Rotation response contained no token; treating as failure. Old token may already be invalidated - inspect manually." >&2
+    return 1
+  fi
+
+  # Persist to a 0600 temp file FIRST so the secret is recoverable if the
+  # Keychain write or verification fails below.
+  local tmpfile
+  tmpfile=$(mktemp "${TMPDIR:-/tmp}/oelite-pat-rotate-$agent.XXXXXX")
+  chmod 600 "$tmpfile"
+  printf '%s' "$new_pat" > "$tmpfile"
+
+  local restore_old="false"
+  restore_old() {
+    security add-generic-password -U -s "$svc" -a "$acct" -w "$old_pat" >/dev/null 2>&1 \
+      && echo "[WARN] Keychain restored to the (possibly revoked) previous token." \
+      || echo "[ERROR] Keychain restore failed; inspect the retained file."
+  }
+
+  if ! security add-generic-password -U -s "$svc" -a "$acct" -w "$new_pat" >/dev/null 2>&1; then
+    echo "[ERROR] Keychain write failed. New token RETAINED at: $tmpfile" >&2
+    echo "[ERROR] Recover with: security add-generic-password -U -s $svc -a $acct -w \$(cat $tmpfile)" >&2
+    return 1
+  fi
+
+  # Verify persistence + the NEW token authenticates as the agent.
+  local readback
+  readback=$(security find-generic-password -s "$svc" -a "$acct" -w 2>/dev/null) || true
+  if [[ "$readback" != "$new_pat" ]]; then
+    echo "[ERROR] Keychain read-back mismatch after write. New token RETAINED at: $tmpfile" >&2
+    restore_old
+    return 1
+  fi
+  api_get "/user" "$new_pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] GET /user under the NEW token failed (HTTP $_API_STATUS). New token RETAINED at: $tmpfile" >&2
+    restore_old
+    return 1
+  fi
+  local new_username
+  new_username=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("username",""))' 2>/dev/null)
+  if [[ "$new_username" != "$expected" ]]; then
+    echo "[ERROR] NEW token authenticates as '$new_username', expected '$expected'. New token RETAINED at: $tmpfile" >&2
+    restore_old
+    return 1
+  fi
+
+  shred -u "$tmpfile" 2>/dev/null || rm -f "$tmpfile"
+  echo "[OK] '$agent' PAT rotated and persisted. old id=$tok_id new id=${new_id:-unknown} user=$username new expiry=$new_expires"
+  echo "[OK] Sessions holding the old token in env caches will 401 until they re-source oelite-gitlab-env.sh."
+}
+
 cmd_pipeline_cancel() {
   local project_path="${1:-}"
   local pipeline_id="${2:-}"
@@ -11553,6 +11997,16 @@ COMMANDS:
       unparseable resolve payloads (fail-closed), per review note 55358.
       Example: oelite-gitlab.sh pipeline-cancel oelite/uranus/origin-auth 11034 ethan
 
+   pipeline-cancel-superseded <project-path> [<agent>] [--apply]
+      Cancel ONLY pipelines that are provably obsolete: an MR pipeline whose MR
+      head has moved (or whose MR is no longer opened), or a branch pipeline
+      whose branch tip has moved. Resolves refs/merge-requests/<iid>/head via the
+      MR and refs/heads/<branch> via the branch tip; skips merge-train refs, tags
+      and anything it cannot resolve (fail-closed). The pipeline at the current
+      head is never cancelled. Without --apply it prints the table and cancels
+      nothing. Does NOT loosen pipeline-cancel, which still refuses MR pipelines.
+      Example: oelite-gitlab.sh pipeline-cancel-superseded oelite/jupiter/apex emma --apply
+
   pipeline-retry <project-path> <pipeline-id> [<agent>]
       Retry a failed pipeline (all failed jobs) on its existing SHA, attributed to
       <agent> (default emma). Preserves the reviewed head SHA.
@@ -11711,6 +12165,8 @@ case "$command" in
   registry-tag) cmd_registry_tag "$@" ;;
   pipelines) cmd_pipelines "$@" ;;
   pipeline-cancel) cmd_pipeline_cancel "$@" ;;
+  pipeline-cancel-superseded) cmd_pipeline_cancel_superseded "$@" ;;
+  pat-rotate) cmd_pat_rotate "$@" ;;
   pipeline-retry) cmd_pipeline_retry "$@" ;;
   mr-pipeline-create) cmd_mr_pipeline_create "$@" ;;
   pipeline-run) cmd_pipeline_run "$@" ;;
