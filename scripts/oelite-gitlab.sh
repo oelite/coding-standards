@@ -6090,11 +6090,15 @@ cmd_pipeline_cancel_superseded() {
   fi
 
   # Tag pipelines report a BARE tag name as their ref (not refs/tags/*), so the
-  # refs/tags/ guard cannot fire for them. Collect tag names up front and refuse
-  # to treat a tag name as a branch (maya review, !285).
-  local tag_list
-  tag_list=$(api_get "/projects/$encoded_path/repository/tags?per_page=100" "$pat" 2>/dev/null && \
-    printf '%s' "$_API_RESPONSE" | python3 -c '
+  # refs/tags/ guard cannot fire for them. Collect tag names up front (paginated,
+  # so a >100-tag project cannot slip a tag into the branch fallback) and refuse
+  # to treat a tag name as a branch (maya/grace review, !285).
+  local tag_list="" page=1
+  while :; do
+    api_get "/projects/$encoded_path/repository/tags?per_page=100&page=$page" "$pat" 2>/dev/null || break
+    [[ "$_API_STATUS" != "200" ]] && break
+    local chunk
+    chunk=$(printf '%s' "$_API_RESPONSE" | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
@@ -6105,6 +6109,13 @@ for t in (data if isinstance(data, list) else []):
     if n:
         print(n)
 ' 2>/dev/null)
+    [[ -z "$chunk" ]] && break
+    tag_list="${tag_list}${tag_list:+$'\n'}${chunk}"
+    local got
+    got=$(printf '%s\n' "$chunk" | grep -c .)
+    [[ "$got" -lt 100 ]] && break
+    page=$((page + 1))
+  done
 
   local rows
   rows=$(printf '%s' "$_API_RESPONSE" | python3 -c '
@@ -6234,21 +6245,33 @@ print((json.load(sys.stdin).get("commit") or {}).get("id", ""))
     # (maya review, !285): an explicit cancel kills it regardless, which could
     # abort a mid-rollout deploy with no auto-rollback. Refuse those.
     if [[ "$verdict" == "SUPERSEDED" && "$p_state" == "running" ]]; then
-      local protected
-      protected=$(api_get "/projects/$encoded_path/pipelines/$id/jobs?scope[]=running&per_page=100" "$pat" 2>/dev/null && \
-        printf '%s' "$_API_RESPONSE" | python3 -c '
+      # Fail CLOSED: on any non-200 or unparseable response, or when any running
+      # job does not explicitly report interruptible==true, refuse to cancel.
+      api_get "/projects/$encoded_path/pipelines/$id/jobs?scope[]=running&per_page=100" "$pat" 2>/dev/null
+      if [[ "$_API_STATUS" != "200" ]]; then
+        verdict="SKIP"
+        reason="running pipeline job list unavailable (HTTP $_API_STATUS); refusing to cancel"
+      else
+        local protected
+        protected=$(printf '%s' "$_API_RESPONSE" | python3 -c '
 import json, sys
 try:
     jobs = json.load(sys.stdin)
 except Exception:
     raise SystemExit(1)
-blocked = [j.get("name","?") for j in (jobs if isinstance(jobs, list) else [])
-           if j.get("interruptible") is False]
+if not isinstance(jobs, list):
+    raise SystemExit(1)
+blocked = [j.get("name","?") for j in jobs
+           if j.get("interruptible") is not True]
 print(",".join(blocked))
 ' 2>/dev/null)
-      if [[ -n "$protected" ]]; then
-        verdict="SKIP"
-        reason="running non-interruptible job(s): $protected"
+        if [[ $? -ne 0 ]]; then
+          verdict="SKIP"
+          reason="unparseable running-job list; refusing to cancel"
+        elif [[ -n "$protected" ]]; then
+          verdict="SKIP"
+          reason="running job(s) not provably interruptible: $protected"
+        fi
       fi
     fi
 
