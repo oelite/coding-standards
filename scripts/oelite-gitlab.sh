@@ -6089,6 +6089,23 @@ cmd_pipeline_cancel_superseded() {
     return 1
   fi
 
+  # Tag pipelines report a BARE tag name as their ref (not refs/tags/*), so the
+  # refs/tags/ guard cannot fire for them. Collect tag names up front and refuse
+  # to treat a tag name as a branch (maya review, !285).
+  local tag_list
+  tag_list=$(api_get "/projects/$encoded_path/repository/tags?per_page=100" "$pat" 2>/dev/null && \
+    printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for t in (data if isinstance(data, list) else []):
+    n = t.get("name")
+    if n:
+        print(n)
+' 2>/dev/null)
+
   local rows
   rows=$(printf '%s' "$_API_RESPONSE" | python3 -c '
 import json, sys
@@ -6123,6 +6140,15 @@ for p in (data if isinstance(data, list) else []):
     branch=""
     mr_iid=""
 
+    # A pipeline with no SHA cannot be compared to any head; refusing is the only
+    # safe answer (an empty sha compares unequal to everything and would otherwise
+    # classify as SUPERSEDED). GitLab always sends one, so this is defence in depth.
+    if [[ -z "$sha" ]]; then
+      printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
+        "$id" "${ref:0:38}" "-" "$head_sha" "$verdict" "pipeline reports no sha; refusing to classify"
+      continue
+    fi
+
     if [[ "$ref" == refs/merge-requests/*/head ]]; then
       mr_iid="${ref#refs/merge-requests/}"
       mr_iid="${mr_iid%/head}"
@@ -6139,7 +6165,19 @@ import json, sys
 print(json.load(sys.stdin).get("sha", ""))
 ' 2>/dev/null)
         head_sha="${mr_sha:0:8}"
-        if [[ "$mr_state" != "opened" ]]; then
+        if [[ "$mr_state" == "locked" ]]; then
+          # A locked MR is still live and can be reopened; its current-head
+          # pipeline must not be cancelled just because the state is not "opened".
+          if [[ -n "$mr_sha" && "$mr_sha" != "$sha" ]]; then
+            verdict="SUPERSEDED"
+            reason="MR !$mr_iid is locked and its head moved past this SHA"
+          elif [[ -n "$mr_sha" ]]; then
+            verdict="CURRENT"
+            reason="MR !$mr_iid is locked at this head"
+          else
+            reason="MR !$mr_iid is locked and returned no head sha"
+          fi
+        elif [[ "$mr_state" != "opened" ]]; then
           verdict="SUPERSEDED"
           reason="MR !$mr_iid is $mr_state"
         elif [[ -n "$mr_sha" && "$mr_sha" != "$sha" ]]; then
@@ -6160,6 +6198,8 @@ print(json.load(sys.stdin).get("sha", ""))
       branch="${ref#refs/heads/}"
     elif [[ "$ref" == refs/* ]]; then
       reason="unrecognised ref namespace; not cancellable here"
+    elif [[ -n "$tag_list" ]] && printf '%s\n' "$tag_list" | grep -Fxq -- "$ref"; then
+      reason="tag pipeline reported as a bare tag name; not cancellable here"
     else
       branch="$ref"
     fi
@@ -6189,6 +6229,28 @@ print((json.load(sys.stdin).get("commit") or {}).get("id", ""))
 
     printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
       "$id" "${ref:0:38}" "${sha:0:8}" "$head_sha" "$verdict" "$reason"
+
+    # A running non-interruptible job is protected from GitLab's own auto-cancel
+    # (maya review, !285): an explicit cancel kills it regardless, which could
+    # abort a mid-rollout deploy with no auto-rollback. Refuse those.
+    if [[ "$verdict" == "SUPERSEDED" && "$p_state" == "running" ]]; then
+      local protected
+      protected=$(api_get "/projects/$encoded_path/pipelines/$id/jobs?scope[]=running&per_page=100" "$pat" 2>/dev/null && \
+        printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    jobs = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+blocked = [j.get("name","?") for j in (jobs if isinstance(jobs, list) else [])
+           if j.get("interruptible") is False]
+print(",".join(blocked))
+' 2>/dev/null)
+      if [[ -n "$protected" ]]; then
+        verdict="SKIP"
+        reason="running non-interruptible job(s): $protected"
+      fi
+    fi
 
     if [[ "$verdict" == "SUPERSEDED" && "$apply" == "true" ]]; then
       api_post "/projects/$encoded_path/pipelines/$id/cancel" "$pat" ""
