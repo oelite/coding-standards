@@ -6244,42 +6244,91 @@ print((json.load(sys.stdin).get("commit") or {}).get("id", ""))
       fi
     fi
 
-    printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
-      "$id" "${ref:0:38}" "${sha:0:8}" "$head_sha" "$verdict" "$reason"
-
     # A running non-interruptible job is protected from GitLab's own auto-cancel
     # (maya review, !285): an explicit cancel kills it regardless, which could
     # abort a mid-rollout deploy with no auto-rollback. Refuse those.
     if [[ "$verdict" == "SUPERSEDED" && "$p_state" == "running" ]]; then
       # Fail CLOSED: on any non-200 or unparseable response, or when any running
       # job does not explicitly report interruptible==true, refuse to cancel.
-      api_get "/projects/$encoded_path/pipelines/$id/jobs?scope[]=running&per_page=100" "$pat" 2>/dev/null
-      if [[ "$_API_STATUS" != "200" ]]; then
+      # PAGINATION (maya review !285 D1): a single per_page=100 call misses any
+      # non-interruptible job beyond page 1 — the same fail-open class as the
+      # tag-pagination bug fixed at bd5a2b8. Enumerate ALL pages via the page-1
+      # X-Total-Pages header and fail closed when it is unreadable, non-numeric,
+      # zero, or over the hard cap.
+      local page total_pages running_tmp protected page_tmp
+      running_tmp=$(mktemp 2>/dev/null) || running_tmp=""
+      page_tmp=$(mktemp 2>/dev/null) || page_tmp=""
+      if [[ -z "$running_tmp" || -z "$page_tmp" ]]; then
         verdict="SKIP"
-        reason="running pipeline job list unavailable (HTTP $_API_STATUS); refusing to cancel"
+        reason="cannot allocate temp files for running-job enumeration; refusing to cancel"
+        rm -f "$running_tmp" "$page_tmp"
       else
-        local protected
-        protected=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+        echo '[]' > "$running_tmp"
+        page=1
+        total_pages=""
+        while : ; do
+          api_get "/projects/$encoded_path/pipelines/$id/jobs?scope[]=running&per_page=100&page=$page" "$pat" 2>/dev/null
+          if [[ "$_API_STATUS" != "200" ]]; then
+            verdict="SKIP"
+            reason="running pipeline job list page $page unavailable (HTTP $_API_STATUS); refusing to cancel"
+            break
+          fi
+          if [[ "$page" -eq 1 ]]; then
+            total_pages=$(printf '%s' "$_API_HEADERS" | awk 'BEGIN{IGNORECASE=1} /^x-total-pages:/{gsub(/\r/,""); print $2}' | tail -1 | tr -d '[:space:]')
+            if [[ ! "$total_pages" =~ ^[0-9]+$ ]] || [[ "$total_pages" -lt 1 ]] || [[ "$total_pages" -gt 50 ]]; then
+              verdict="SKIP"
+              reason="running-job page count unreadable, zero, or over cap (${total_pages:-none}); refusing to cancel"
+              break
+            fi
+          fi
+          printf '%s' "$_API_RESPONSE" > "$page_tmp"
+          # Data comes from the temp files: the heredoc supplies the PROGRAM, so
+          # the response must never be piped to stdin alongside it.
+          if ! python3 - "$running_tmp" "$page_tmp" <<'PY' >/dev/null 2>&1
 import json, sys
-try:
-    jobs = json.load(sys.stdin)
-except Exception:
+with open(sys.argv[1]) as f:
+    total = json.load(f)
+with open(sys.argv[2]) as f:
+    page_jobs = json.load(f)
+if not isinstance(total, list) or not isinstance(page_jobs, list):
     raise SystemExit(1)
+total.extend(page_jobs)
+with open(sys.argv[1], 'w') as f:
+    json.dump(total, f)
+PY
+          then
+            verdict="SKIP"
+            reason="unparseable running-job page $page; refusing to cancel"
+            break
+          fi
+          [[ "$page" -ge "$total_pages" ]] && break
+          page=$((page + 1))
+        done
+        if [[ "$verdict" != "SKIP" ]]; then
+          protected=$(python3 - "$running_tmp" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1]) as f:
+    jobs = json.load(f)
 if not isinstance(jobs, list):
     raise SystemExit(1)
-blocked = [j.get("name","?") for j in jobs
-           if j.get("interruptible") is not True]
+blocked = [j.get("name","?") for j in jobs if j.get("interruptible") is not True]
 print(",".join(blocked))
-' 2>/dev/null)
-        if [[ $? -ne 0 ]]; then
-          verdict="SKIP"
-          reason="unparseable running-job list; refusing to cancel"
-        elif [[ -n "$protected" ]]; then
-          verdict="SKIP"
-          reason="running job(s) not provably interruptible: $protected"
+PY
+          )
+          if [[ $? -ne 0 ]]; then
+            verdict="SKIP"
+            reason="unparseable running-job list; refusing to cancel"
+          elif [[ -n "$protected" ]]; then
+            verdict="SKIP"
+            reason="running job(s) not provably interruptible: $protected"
+          fi
         fi
+        rm -f "$running_tmp" "$page_tmp"
       fi
     fi
+
+    printf '%-7s | %-38s | %-8s | %-8s | %-10s | %s\n' \
+      "$id" "${ref:0:38}" "${sha:0:8}" "$head_sha" "$verdict" "$reason"
 
     if [[ "$verdict" == "SUPERSEDED" && "$apply" == "true" ]]; then
       api_post "/projects/$encoded_path/pipelines/$id/cancel" "$pat" ""
@@ -6380,9 +6429,13 @@ cmd_pat_rotate() {
 
   # Rotate. The response is the ONLY place the new secret appears.
   # Preserve the previous expiry: GitLab's rotate endpoint otherwise defaults
-  # the new token to a short lifetime (observed: 7 days), which would silently
-  # kill the identity days later. tok_expires is the OLD token's expiry; pass
-  # it explicitly so rotation is a credential refresh, not a lifetime change.
+  # the new token to a short lifetime. tok_expires is the OLD token's expiry;
+  # pass it explicitly so rotation is a credential refresh, not a lifetime
+  # change. OBSERVED INSTANCE CAP (maya review !285, D2): this instance's
+  # rotate endpoint caps the new token at 7 days REGARDLESS of the requested
+  # expires_at (grace PAT id=18 expires 2026-12-07, exactly 7 days out, while
+  # unrotated tokens carry 2027-06-14). So rotated tokens are short-lived by
+  # instance policy and require a rotation cadence (tracked on #274).
   local rotate_body=""
   if [[ -n "$tok_expires" && "$tok_expires" != "unknown" && "$tok_expires" != "no-expiry" ]]; then
     rotate_body=$(printf '{"expires_at":"%s"}' "$tok_expires")
@@ -6394,7 +6447,9 @@ cmd_pat_rotate() {
   fi
   local new_pat new_expires new_id
   new_pat=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
-  new_id=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id") or tok_id_placeholder)' 2>/dev/null) || new_id="$tok_id"
+  local new_id
+  new_id=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id") or "")' 2>/dev/null) || new_id=""
+  [[ -z "$new_id" ]] && new_id="$tok_id"
   new_expires=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("expires_at") or "no-expiry")' 2>/dev/null)
   if [[ -z "$new_pat" ]]; then
     echo "[ERROR] Rotation response contained no token; treating as failure. Old token may already be invalidated - inspect manually." >&2
