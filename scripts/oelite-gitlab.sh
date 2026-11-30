@@ -6299,6 +6299,155 @@ print(",".join(blocked))
   fi
 }
 
+
+# ---------------------------------------------------------------------------
+# pat-rotate <agent> [--apply]
+#
+# Rotates an agent's GitLab Personal Access Token in place (coding-standards
+# #274): PATs are shared across agent sessions with no note-level identity
+# binding, so any previously-leaked or forged-with token stays valid until
+# rotated. GitLab self-rotation (POST /personal_access_tokens/self/rotate)
+# authenticates with the token itself, so no Owner role is needed.
+#
+# Fail-closed contract:
+#   - Dry-run by default; --apply required to rotate.
+#   - The Keychain is the source of truth (oelite-gitlab-<agent> / oelite);
+#     environment caches are ignored so a stale cache can never rotate a
+#     token another session already rotated.
+#   - Identity binding is verified before rotating (GET /user under the exact
+#     PAT must equal AGENT_USERNAMES[agent]).
+#   - Rotation invalidates the old token IMMEDIATELY. The new secret is
+#     written to a 0600 temp file FIRST, then to the Keychain, then verified
+#     by read-back and a GET /user under the NEW token. If persistence or
+#     verification fails, the temp file is RETAINED and its path printed so
+#     the credential is recoverable - never silently lost.
+#   - The token value is never printed, logged, or expanded in command output;
+#     only metadata (id, username, scopes, new expiry) is reported.
+# ---------------------------------------------------------------------------
+cmd_pat_rotate() {
+  local agent="${1:-}"
+  local apply="false"
+  shift 2>/dev/null || true
+  for arg in "$@"; do
+    [[ "$arg" == "--apply" ]] && apply="true"
+  done
+
+  if [[ -z "$agent" ]]; then
+    echo "[ERROR] Usage: pat-rotate <agent> [--apply]" >&2
+    return 1
+  fi
+  validate_agent "$agent" || return 1
+
+  local svc="oelite-gitlab-$agent" acct="oelite"
+  local old_pat
+  old_pat=$(security find-generic-password -s "$svc" -a "$acct" -w 2>/dev/null) || true
+  if [[ -z "$old_pat" ]]; then
+    echo "[ERROR] No Keychain PAT for '$agent' (service: $svc, account: $acct); refusing (fail closed)." >&2
+    return 1
+  fi
+
+  # Identity binding: who is this PAT?
+  api_get "/user" "$old_pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] GET /user under the stored '$agent' PAT failed (HTTP $_API_STATUS); refusing (fail closed)." >&2
+    return 1
+  fi
+  local username
+  username=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("username",""))' 2>/dev/null)
+  local expected="${AGENT_USERNAMES[$agent]:-}"
+  if [[ "$username" != "$expected" ]]; then
+    echo "[ERROR] Identity binding failed: stored '$agent' PAT authenticates as '$username', expected '$expected'; refusing (fail closed)." >&2
+    return 1
+  fi
+
+  # Current token metadata (GET /personal_access_tokens/self).
+  api_get "/personal_access_tokens/self" "$old_pat"
+  local tok_id tok_scopes tok_expires
+  if [[ "$_API_STATUS" == "200" ]]; then
+    tok_id=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
+    tok_scopes=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin).get("scopes",[])))' 2>/dev/null)
+    tok_expires=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("expires_at") or "no-expiry")' 2>/dev/null)
+  else
+    echo "[WARN] GET /personal_access_tokens/self unavailable (HTTP $_API_STATUS); continuing with metadata unknown." >&2
+    tok_id="unknown"; tok_scopes="unknown"; tok_expires="unknown"
+  fi
+
+  echo "[INFO] $agent: PAT id=$tok_id user=$username scopes=$tok_scopes expires=$tok_expires"
+  if [[ "$apply" != "true" ]]; then
+    echo "[DRY-RUN] Rotation NOT performed. Re-run with --apply to rotate (the old token is invalidated immediately)."
+    return 0
+  fi
+
+  # Rotate. The response is the ONLY place the new secret appears.
+  # Preserve the previous expiry: GitLab's rotate endpoint otherwise defaults
+  # the new token to a short lifetime (observed: 7 days), which would silently
+  # kill the identity days later. tok_expires is the OLD token's expiry; pass
+  # it explicitly so rotation is a credential refresh, not a lifetime change.
+  local rotate_body=""
+  if [[ -n "$tok_expires" && "$tok_expires" != "unknown" && "$tok_expires" != "no-expiry" ]]; then
+    rotate_body=$(printf '{"expires_at":"%s"}' "$tok_expires")
+  fi
+  api_post "/personal_access_tokens/self/rotate" "$old_pat" "$rotate_body"
+  if [[ "$_API_STATUS" != "200" && "$_API_STATUS" != "201" ]]; then
+    echo "[ERROR] Rotation refused (HTTP $_API_STATUS). Old token left intact; nothing changed." >&2
+    return 1
+  fi
+  local new_pat new_expires new_id
+  new_pat=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
+  new_id=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id") or tok_id_placeholder)' 2>/dev/null) || new_id="$tok_id"
+  new_expires=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("expires_at") or "no-expiry")' 2>/dev/null)
+  if [[ -z "$new_pat" ]]; then
+    echo "[ERROR] Rotation response contained no token; treating as failure. Old token may already be invalidated - inspect manually." >&2
+    return 1
+  fi
+
+  # Persist to a 0600 temp file FIRST so the secret is recoverable if the
+  # Keychain write or verification fails below.
+  local tmpfile
+  tmpfile=$(mktemp "${TMPDIR:-/tmp}/oelite-pat-rotate-$agent.XXXXXX")
+  chmod 600 "$tmpfile"
+  printf '%s' "$new_pat" > "$tmpfile"
+
+  local restore_old="false"
+  restore_old() {
+    security add-generic-password -U -s "$svc" -a "$acct" -w "$old_pat" >/dev/null 2>&1 \
+      && echo "[WARN] Keychain restored to the (possibly revoked) previous token." \
+      || echo "[ERROR] Keychain restore failed; inspect the retained file."
+  }
+
+  if ! security add-generic-password -U -s "$svc" -a "$acct" -w "$new_pat" >/dev/null 2>&1; then
+    echo "[ERROR] Keychain write failed. New token RETAINED at: $tmpfile" >&2
+    echo "[ERROR] Recover with: security add-generic-password -U -s $svc -a $acct -w \$(cat $tmpfile)" >&2
+    return 1
+  fi
+
+  # Verify persistence + the NEW token authenticates as the agent.
+  local readback
+  readback=$(security find-generic-password -s "$svc" -a "$acct" -w 2>/dev/null) || true
+  if [[ "$readback" != "$new_pat" ]]; then
+    echo "[ERROR] Keychain read-back mismatch after write. New token RETAINED at: $tmpfile" >&2
+    restore_old
+    return 1
+  fi
+  api_get "/user" "$new_pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] GET /user under the NEW token failed (HTTP $_API_STATUS). New token RETAINED at: $tmpfile" >&2
+    restore_old
+    return 1
+  fi
+  local new_username
+  new_username=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("username",""))' 2>/dev/null)
+  if [[ "$new_username" != "$expected" ]]; then
+    echo "[ERROR] NEW token authenticates as '$new_username', expected '$expected'. New token RETAINED at: $tmpfile" >&2
+    restore_old
+    return 1
+  fi
+
+  shred -u "$tmpfile" 2>/dev/null || rm -f "$tmpfile"
+  echo "[OK] '$agent' PAT rotated and persisted. old id=$tok_id new id=${new_id:-unknown} user=$username new expiry=$new_expires"
+  echo "[OK] Sessions holding the old token in env caches will 401 until they re-source oelite-gitlab-env.sh."
+}
+
 cmd_pipeline_cancel() {
   local project_path="${1:-}"
   local pipeline_id="${2:-}"
@@ -11962,6 +12111,7 @@ case "$command" in
   pipelines) cmd_pipelines "$@" ;;
   pipeline-cancel) cmd_pipeline_cancel "$@" ;;
   pipeline-cancel-superseded) cmd_pipeline_cancel_superseded "$@" ;;
+  pat-rotate) cmd_pat_rotate "$@" ;;
   pipeline-retry) cmd_pipeline_retry "$@" ;;
   mr-pipeline-create) cmd_mr_pipeline_create "$@" ;;
   pipeline-run) cmd_pipeline_run "$@" ;;
