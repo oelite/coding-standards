@@ -2941,14 +2941,27 @@ cleanup_reviewed_local_branch() {
     return 1
   }
   worktrees=$(git -C "$root" worktree list --porcelain) || return 1
-  grep -Fxq "worktree $wt_path" <<< "$worktrees" || return 1
-  ref=$(git -C "$wt_path" symbolic-ref --quiet HEAD) || return 1
+  if ! grep -Fxq "worktree $wt_path" <<< "$worktrees"; then
+    echo "[BLOCKED] $wt_id is not a registered worktree of this repository." >&2
+    return 1
+  fi
+  # A detached HEAD has no local branch to delete. Refuse explicitly rather
+  # than returning non-zero with no diagnostic (#287): the operator needs to
+  # know that `worktree-remove <worktree-id>` removes the checkout only.
+  if ! ref=$(git -C "$wt_path" symbolic-ref --quiet HEAD); then
+    echo "[SKIP] $wt_id is in detached HEAD state: there is no local branch to delete." >&2
+    echo "[SKIP] To remove the checkout only, run: worktree-remove $wt_id" >&2
+    return 1
+  fi
   [[ "$ref" == refs/heads/* && "$(git -C "$root" show-ref --hash --verify "$ref")" == "$sha" ]] || {
     echo '[BLOCKED] Local branch must point to the reviewed SHA.' >&2
     return 1
   }
   branch=${ref#refs/heads/}
-  case "$branch" in main|master|develop|uat) return 1 ;; esac
+  case "$branch" in main|master|develop|uat)
+    echo "[BLOCKED] $wt_id is on protected branch '$branch'; refusing to delete it." >&2
+    return 1 ;;
+  esac
   pat=$(get_pat emma) || return 1
   endpoint="/projects/$(url_encode_path "$project")/merge_requests"
   if ! api_get "$endpoint/$iid" "$pat" || [[ "$_API_STATUS" != 200 ]] ||
@@ -2971,8 +2984,11 @@ print(project)
     echo '[BLOCKED] Open MR dependency or incomplete project inventory.' >&2
     return 1
   }
-  [[ "$(git -C "$wt_path" symbolic-ref --quiet HEAD)" == "$ref" &&
-     "$(git -C "$root" show-ref --hash --verify "$ref")" == "$sha" ]] || return 1
+  if [[ "$(git -C "$wt_path" symbolic-ref --quiet HEAD)" != "$ref" ||
+       "$(git -C "$root" show-ref --hash --verify "$ref")" != "$sha" ]]; then
+    echo '[BLOCKED] Worktree branch or reviewed SHA changed before removal; nothing removed.' >&2
+    return 1
+  fi
   remove_clean_worktree "$root" "$wt_path" || return 1
   worktrees=$(git -C "$root" worktree list --porcelain) || return 1
   if grep -Fxq "branch $ref" <<< "$worktrees" || ! git -C "$root" update-ref --no-deref -d "$ref" "$sha"; then
@@ -11702,6 +11718,9 @@ COMMANDS:
      pagination with no open source/target dependency in the project inventory
      visible to the wrapper's PAT. This is not an atomic GitLab dependency
      check. No remote deletion or forced worktree removal is supported.
+     A DETACHED-HEAD review checkout has no local branch to delete: the command
+     refuses with an explicit [SKIP] line and names `worktree-remove
+     <worktree-id>` as the checkout-only remedy (#287).
 
    worktree-check-stale [--agent <agent>] [--cleanup]
      Dry-run report of stale orphan registrations (missing directories
