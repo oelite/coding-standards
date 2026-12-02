@@ -298,6 +298,7 @@ id_audit_cmd_allowed() {
   case "${1:-}" in
     issue-comment|issue-status|mr-create|mr-comment|mr-note-edit|mr-approve) return 0 ;;
     mr-unapprove|mr-merge|mr-close|mr-auto-approve) return 0 ;;
+    mr-reopen) return 0 ;;
   esac
   return 1
 }
@@ -9274,6 +9275,96 @@ cmd_mr_close_impl() {
   fi
 }
 
+# ── #276: mr-reopen — sanctioned inverse of mr-close ────────────────────────
+# Closing an MR discards review context, and the only prior recovery path was
+# a local, unauditable copy of the wrapper. This verb restores the sanctioned
+# interface: state_event=reopen via the same endpoint/PAT/attribution pattern
+# as mr-close. It never merges, retries, changes approvals or records a
+# verdict — consent must be rebuilt separately after a reopen.
+cmd_mr_reopen() {
+  local agent="${3:-emma}"
+  validate_agent "$agent" || return 1
+  identity_audit_run "mr-reopen" "$agent" "${1:-} !${2:-}" cmd_mr_reopen_impl "$@"
+}
+
+cmd_mr_reopen_impl() {
+  local project_path="${1:-}"
+  local mr_iid="${2:-}"
+  local agent="${3:-emma}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  [[ -z "$mr_iid" ]] && { echo "[ERROR] MR IID required" >&2; return 1; }
+
+  validate_agent "$agent" || return 1
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path")
+  pat=$(get_pat "$agent")
+
+  # Read the current state first: merged is terminal and opened is a no-op, so
+  # neither should issue a write.
+  api_get "/projects/$encoded_path/merge_requests/$mr_iid" "$pat"
+
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to read MR !$mr_iid (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  local state_before sha_before
+  state_before=$(printf '%s' "$_API_RESPONSE" | json_get "state" "")
+  sha_before=$(printf '%s' "$_API_RESPONSE" | json_get "sha" "")
+
+  case "$state_before" in
+    merged)
+      echo "[ERROR] MR !$mr_iid is merged; a merged MR cannot be reopened" >&2
+      return 1
+      ;;
+    opened)
+      echo "[OK] MR !$mr_iid is already open; nothing to do"
+      echo "  State: $state_before"
+      echo "  Head:  $sha_before"
+      return 0
+      ;;
+    closed) ;;
+    *)
+      echo "[ERROR] MR !$mr_iid is in unexpected state '$state_before'; refusing to reopen" >&2
+      return 1
+      ;;
+  esac
+
+  local data
+  data=$(python3 -c "import json; print(json.dumps({'state_event': 'reopen'}))")
+
+  api_put "/projects/$encoded_path/merge_requests/$mr_iid" "$pat" "$data"
+
+  if [[ "$_API_STATUS" != "200" ]] && [[ "$_API_STATUS" != "201" ]]; then
+    echo "[ERROR] Failed to reopen MR !$mr_iid (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  local state_after sha_after
+  state_after=$(printf '%s' "$_API_RESPONSE" | json_get "state" "")
+  sha_after=$(printf '%s' "$_API_RESPONSE" | json_get "sha" "")
+
+  # Fail closed if the API did not actually reopen the MR, or if the head moved
+  # (a reopen must restore the same head, never silently point at another one).
+  if [[ "$state_after" != "opened" ]]; then
+    echo "[ERROR] MR !$mr_iid did not reopen (state='$state_after'); verify manually" >&2
+    return 1
+  fi
+  if [[ -n "$sha_before" && "$sha_after" != "$sha_before" ]]; then
+    echo "[ERROR] MR !$mr_iid head changed during reopen ($sha_before -> $sha_after); verify manually" >&2
+    return 1
+  fi
+
+  echo "[OK] MR !$mr_iid reopened by $agent"
+  echo "  State: $state_after"
+  echo "  Head:  $sha_after"
+  echo "  Note:  reopen records no approval or verdict; consent must be recorded separately"
+}
+
 # ── #230: issue-audit linkage + pagination ──────────────────────────────────
 # The post-merge issue audit must detect an OPEN issue whose linked merge
 # request was MERGED. Two defects made it unreliable (#230):
@@ -12026,10 +12117,17 @@ COMMANDS:
     Close a merge request without merging (e.g. superseded, obsolete).
     Example: oelite-gitlab.sh mr-close uranus/origin-auth 15 emma
 
+  mr-reopen <project-path> <mr-iid> <agent>
+    Reopen a CLOSED merge request at the same head (#276) — the sanctioned
+    inverse of mr-close. Refuses a merged MR; a no-op on an already-open MR.
+    Records no approval or verdict: consent must be rebuilt after a reopen.
+    Example: oelite-gitlab.sh mr-reopen uranus/origin-auth 15 emma
+
   identity-audit [--last N] [--identity NAME] [--target SUBSTRING]
     READ-ONLY, value-free view of the durable local identity audit (#254).
     Every identity-bearing command (mr-approve, mr-unapprove, mr-comment,
-    mr-note-edit, mr-merge, mr-create, mr-close, issue-comment, issue-status)
+    mr-note-edit, mr-merge, mr-create, mr-close, mr-reopen, issue-comment,
+    issue-status)
     appends an
     append-only record BEFORE its API call: UTC timestamp, subcommand, claimed
     identity, invoking session id (OPENCODE_SESSION_ID/CLAUDE_SESSION_ID or
@@ -12172,6 +12270,7 @@ case "$command" in
   pipeline-run) cmd_pipeline_run "$@" ;;
   mr-merge)       cmd_mr_merge "$@" ;;
   mr-close)       cmd_mr_close "$@" ;;
+  mr-reopen)      cmd_mr_reopen "$@" ;;
   mr-check-eligible) cmd_mr_check_eligible "$@" ;;
   mr-auto-approve)  cmd_mr_auto_approve "$@" ;;
   issue-audit)    cmd_issue_audit "$@" ;;
