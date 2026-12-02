@@ -285,6 +285,7 @@ scripts-regression:
     - zsh scripts/tests/test-pipeline-jobs-fail-closed.sh
     - zsh scripts/tests/test-worktree-identity-guard.sh
     - zsh scripts/tests/test-identity-audit.sh
+    - zsh scripts/tests/test-oe-scope-portability.sh
     - zsh tests/regression/test_issue177_guarded_approval.zsh
     - python3 -m unittest discover -s tests/regression -p 'test_requirements_authority.py' -v
     - |
