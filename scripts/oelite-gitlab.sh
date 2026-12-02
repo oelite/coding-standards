@@ -615,17 +615,91 @@ url_encode_query() {
   python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$1"
 }
 
-# FIX #48: escapes a value for safe use in the *replacement* half of a sed
-# s|pat|repl| expression: backslash first, then `&` (whole-match), then the
-# `|` delimiter itself. Quotes, backticks and `$` in the value are safe
-# because the shell expands the variable exactly once and sed does not
-# re-evaluate the replacement text.
-scope_kv_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//&/\\&}"
-  s="${s//|/\\|}"
-  printf '%s' "$s"
+# scope_kv_set — portable, fail-closed KEY=VALUE line update for .oe-scope.
+#
+# Rewrites the line `KEY=...` to `KEY=<value>` in $scope_file without using
+# `sed -i ''` (BSD-only syntax; a hard error on GNU sed). Behaves identically
+# on BSD userland (macOS) and GNU userland (Linux).
+#
+# Behaviour:
+#   - Fails non-zero, naming the file and the reason, when the update cannot
+#     be performed (missing file, read-only file/directory, missing key,
+#     unwritable temp path).
+#   - Writes to a temp file beside the target, then renames it over the
+#     target, so a partial file is never left behind.
+#   - Verifies the written value by re-reading the file; never reports
+#     success unless the key really carries the new value.
+#
+# Args: scope_file key value
+scope_kv_set() {
+  local scope_file="$1" key="$2" value="$3"
+  local tmp_file found=0 line orig_mode=""
+
+  if [[ ! -f "$scope_file" ]]; then
+    echo "[ERROR] scope file not found: $scope_file" >&2
+    return 1
+  fi
+  if [[ ! -w "$scope_file" ]]; then
+    echo "[ERROR] scope file is not writable: $scope_file" >&2
+    return 1
+  fi
+  if [[ ! -w "${scope_file:h}" ]]; then
+    echo "[ERROR] scope directory is not writable: ${scope_file:h}" >&2
+    return 1
+  fi
+  # A multi-line value cannot be stored as a single KEY=VALUE line; refuse it
+  # before touching the file so a corrupt anchor is never written.
+  if [[ "$value" == *$'\n'* ]]; then
+    echo "[ERROR] cannot store a multi-line value for '$key' in $scope_file" >&2
+    return 1
+  fi
+
+  tmp_file="$(mktemp "${scope_file}.XXXXXX")" || {
+    echo "[ERROR] cannot create temp file beside $scope_file" >&2
+    return 1
+  }
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$key="* ]]; then
+      printf '%s=%s\n' "$key" "$value" >> "$tmp_file"
+      found=1
+    else
+      printf '%s\n' "$line" >> "$tmp_file"
+    fi
+  done < "$scope_file"
+
+  if [[ "$found" -eq 0 ]]; then
+    rm -f "$tmp_file"
+    echo "[ERROR] key '$key' not found in $scope_file" >&2
+    return 1
+  fi
+
+  # Verify the rewritten content BEFORE installing it: a failed rewrite must
+  # never replace a good anchor with a broken one.
+  if ! grep -Fqx "$key=$value" "$tmp_file"; then
+    rm -f "$tmp_file"
+    echo "[ERROR] rewrite of $scope_file did not produce '$key' with the requested value" >&2
+    return 1
+  fi
+
+  # Preserve the original mode (mktemp creates 0600). GNU stat first, BSD fallback.
+  if orig_mode=$(stat -c '%a' "$scope_file" 2>/dev/null) || orig_mode=$(stat -f '%Lp' "$scope_file" 2>/dev/null); then
+    [[ -n "$orig_mode" ]] && chmod "$orig_mode" "$tmp_file" 2>/dev/null || true
+  fi
+
+  if ! mv -f "$tmp_file" "$scope_file"; then
+    rm -f "$tmp_file"
+    echo "[ERROR] cannot replace $scope_file" >&2
+    return 1
+  fi
+
+  # Round-trip assertion on the installed file (AC: the echoed scope shows the
+  # new value). -F = fixed string, -x = whole line: values may contain regex
+  # metacharacters, so no pattern expansion is allowed here.
+  if ! grep -Fqx "$key=$value" "$scope_file"; then
+    echo "[ERROR] $scope_file not updated: '$key' does not carry the requested value" >&2
+    return 1
+  fi
 }
 
 get_pat() {
@@ -11418,15 +11492,25 @@ cmd_oe_scope() {
   done
 
   if [[ -n "$task_type" || -n "$issue" || -n "$desc" ]]; then
-    # FIX #48: quote-safe KEY=VALUE line updates (see scope_kv_escape above).
+    # FIX #48: quote-safe KEY=VALUE line updates.
+    # FIX #255: portable + fail-closed. The previous BSD-only
+    # `sed -i ''` calls errored on GNU sed while the caller still
+    # printed [OK], leaving a stale compaction anchor behind.
+    # scope_kv_set rewrites KEY=VALUE in pure shell (no sed) and fails
+    # non-zero with a message naming the file and the reason.
+    local update_failed=0
     if [[ -n "$task_type" ]]; then
-      sed -i '' "s|^TASK_TYPE=.*|TASK_TYPE=$(scope_kv_escape "$task_type")|" "$scope_file"
+      scope_kv_set "$scope_file" TASK_TYPE "$task_type" || update_failed=1
     fi
     if [[ -n "$issue" ]]; then
-      sed -i '' "s|^ISSUE=.*|ISSUE=$(scope_kv_escape "$issue")|" "$scope_file"
+      scope_kv_set "$scope_file" ISSUE "$issue" || update_failed=1
     fi
     if [[ -n "$desc" ]]; then
-      sed -i '' "s|^TASK_DESCRIPTION=.*|TASK_DESCRIPTION=$(scope_kv_escape "$desc")|" "$scope_file"
+      scope_kv_set "$scope_file" TASK_DESCRIPTION "$desc" || update_failed=1
+    fi
+    if [[ "$update_failed" -ne 0 ]]; then
+      echo "[ERROR] scope update failed for $wt_id; .oe-scope may be stale: $scope_file" >&2
+      return 1
     fi
     echo "[OK] Scope updated for $wt_id:"
   else
