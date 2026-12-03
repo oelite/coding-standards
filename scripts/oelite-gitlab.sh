@@ -7942,27 +7942,33 @@ SCOPE_START = re.compile(r"^ at (?:exact head\b|[0-9a-f]{7,}\b)", re.I)
 # to sit immediately before "withheld" (only optional "is/was"), so genuine
 # retractions that interpose an adverb, auxiliary, progressive, active voice or
 # a colon became inert and could NOT displace an earlier clearing record when
-# one was in force (Marcus !291 note 160497). The phrase is now built from four
+# one was in force (Marcus !291 note 160497). The phrase is now built from five
 # affirmative consent-retraction shapes plus the unchanged negated forms; every
 # shape still anchors on the CONSENT object, so the bare descriptive participle
 # ("the withheld head", "a previously withheld approval") never matches.
+# Defect 1 (Maya !291 note 160562): connective set must cover common retention
+# verbs stands/stood/stayed/stays/continues/continued/keeps/kept and auxiliaries
+# to be (to/infinitives) so no genuine retraction is left inert.
+# Defect 2 (Maya !291 note 160562): shape 4 is now statement-anchored and
+# terminated — only the phrase that starts and ends a statement with optional
+# "at <sha>", "until …", or "pending …" tail. Descriptive prose cannot match
+# because a noun after "withheld" ("still withheld from…") is not a permitted
+# tail. A blocklist of descriptive nouns was replaced by this structural guard.
 _CONSENT_OBJECT = r"(?:approvals?|verdicts?|consents?|sign[- ]?offs?)"
-# A short, CLOSED set of connectives that ordinary English may place between the
-# consent object and the participle: copulas/auxiliaries (is/was/has been),
-# progressives (is being), and retention adverbs (remains/still/currently).
+# A closed set of retention verbs / auxiliaries / copulas / connectives that
+# ordinary English may place between the consent object and the participle.
+# Expanded from the merged #253 set to cover the verbs Maya flagged as Defect 1.
 _CONSENT_CONNECTIVE = (
-    r"(?:is|was|are|were|has|have|had|remains?|stays?|keeps?|being|been|still|now|currently)")
-# Nouns that follow a descriptive participle ("the withheld head/diff/sha ...").
-# Used only to keep the bare adverb shape ("still withheld") from reclaiming the
-# #253 false positive on an explicitly descriptive object.
-_DESCRIPTIVE_OBJECT = (
-    r"(?:head|sha|commit|commits|diff|patch|hunk|file|files|line|lines|note|notes"
-    r"|pipeline|ci|test|tests|job|jobs|stage|range|section|scope|worktree|branch|page)")
+    r"(?:is|was|are|were|has|have|had|be|been|being|to"
+    r"|remains?|remained|stands?|stood|stays?|stayed|keeps?|kept"
+    r"|continues?|continued|persists?|persisted"
+    r"|still|now|currently|presently)")
 WITHHELD_PHRASE = re.compile(
-    # 1. Consent object first, then up to three connectives, then "withheld":
+    # 1. Consent object first, then up to five connectives, then "withheld".
     #    "approval withheld", "approval remains withheld", "approval has been
-    #    withheld", "approval is being withheld", "verdict currently withheld".
-    r"\b" + _CONSENT_OBJECT + r"(?:\s+" + _CONSENT_CONNECTIVE + r"){0,3}\s+withheld\b"
+    #    withheld", "approval is being withheld", "approval continues to be
+    #    withheld", "consent still withheld", "approval currently withheld".
+    r"\b" + _CONSENT_OBJECT + r"(?:\s+" + _CONSENT_CONNECTIVE + r"){0,5}\s+withheld\b"
     # 2. Active voice with a pronominal subject: "I withheld approval",
     #    "we have withheld consent". ("the withheld approval" stays descriptive.)
     r"|\b(?:i|we|he|she|they|you)(?:\s+(?:have|had|has))?\s+withheld\s+"
@@ -7970,9 +7976,14 @@ WITHHELD_PHRASE = re.compile(
     # 3. Label form: "withheld: approval" / "withheld - approval". A colon/dash
     #    directly after the participle is a verb/label, never a descriptive adjective.
     r"|\bwithheld\s*[:\u2014\u2013-]\s*(?:the\s+|my\s+|our\s+|their\s+)?" + _CONSENT_OBJECT + r"\b"
-    # 4. Bare retention-adverb statement: "still withheld", "now withheld". An
-    #    explicitly descriptive object after it is excluded so the #253 fix holds.
-    r"|\b(?:still|currently|now)\s+withheld\b(?!\s+" + _DESCRIPTIVE_OBJECT + r"\b)"
+    # 4. Standalone retention-adverb statement: the phrase must START the
+    #    statement and END it (only punctuation, or an "at <40-hex>" /
+    #    "until …" / "pending …" tail). Structural guard replacing a blocklist
+    #    of descriptive nouns — descriptive prose cannot match because a noun
+    #    after "withheld" ("still withheld from the previous round") is not a
+    #    permitted tail. Statement-initial `^` prevents mid-line matches.
+    r"|^[ \t]*(?:still|currently|now|presently)\s+withheld\b\s*[.!;,:\u2014\u2013-]*"
+    r"(?:(?:at\s+(?:exact head\s+)?[0-9a-f]{40}|until\b|pending\b)[^.;!?]*)?[ \t]*$"
     # 5. Negated consent forms are unchanged (#253 scope was 'withheld' only).
     r"|\b(?:no approval|not approved|without approval)\b",
     re.I)

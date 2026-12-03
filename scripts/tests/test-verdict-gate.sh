@@ -1614,6 +1614,76 @@ F=$(fixture "$(note 2960 2026-12-04T10:00:00Z grace.phanes 'consent remains with
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2960 grace' \
   "B32-alone #291 retraction withholds with no prior clear (fail-closed)"
 
+# B47 (Defect 1, Maya !291 note 160562, PAIRED): the merged #253 set and the
+# first #291 set both omitted common retention verbs, so genuine retractions
+# using stands/stayed/continues were INERT — paired with an earlier scoped clear
+# at the same head they classified PROCEED (a real retraction silently ignored,
+# merge allowed). Each is PAIRED with the prior clear so the fail-open defect is
+# observable: the withhold must displace the clear.
+B47_PAIRS=(
+  "approval stands withheld|stands"
+  "approval stood withheld|stood"
+  "approval stayed withheld|stayed"
+  "approval stays withheld|stays"
+  "approval continues to be withheld|continues to be"
+  "approval continued to be withheld|continued to be"
+  "approval keeps being withheld|keeps being"
+  "approval kept being withheld|kept being"
+  "consent persists withheld|persists"
+)
+b47_id=2980
+for b47_pair in "${B47_PAIRS[@]}"; do
+  b47_form="${b47_pair%%|*}"
+  b47_label="${b47_pair#*|}"
+  b47_id=$((b47_id + 2))
+  F=$(fixture \
+    "$(note $((b47_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b47_id 2026-12-04T11:00:00Z grace.phanes "$b47_form")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+    "REFUSE verdict_prose_only_withhold $b47_id grace" \
+    "B47 D1 #291 [$b47_form] displaces the prior clear (retention verb: $b47_label)"
+done
+
+# B48 (Defect 2, Maya !291 note 160562, PAIRED): shape 4 used to be the only
+# shape with no consent-object anchor, guarded by a fixed noun blocklist. Any
+# descriptive object outside that list matched, so a reviewer note that merely
+# referenced material retained from an earlier round PLUS a final scoped clear
+# line classified verdict_ambiguous and was REFUSED — the lost-review-round
+# symptom #253 fixed. These cases pair the descriptive sentence with a real
+# scoped clear and require PROCEED (the clear survives). Each noun below was
+# chosen to sit OUTSIDE the old blocklist (from/under/report/embargo/round).
+B48_PROSE=(
+  "Evidence still withheld from the previous review round is not re-examined here."
+  "The artifacts still withheld under the embargo are out of scope for this round."
+  "Screenshots currently withheld from the public report are tracked separately."
+  "Still withheld from the previous round are the evidence bundles."
+  "Retainers still withheld for the next audit cycle."
+)
+b48_id=3010
+for b48_prose in "${B48_PROSE[@]}"; do
+  b48_id=$((b48_id + 2))
+  F=$(fixture \
+    "$(note $((b48_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b48_id 2026-12-04T11:00:00Z grace.phanes "$b48_prose
+
+Verdict: PASS at $REVIEWED_SHA")")
+  gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+    "B48 D2 #291 descriptive-retention prose stays inert (clear survives) [$b48_prose]"
+done
+# B48-inert-alone: the same descriptive sentences with NO clear must be
+# verdict_absent, never a withhold record (shape 4 must not match prose at all).
+F=$(fixture "$(note 3030 2026-12-04T10:00:00Z grace.phanes 'Evidence still withheld from the previous review round is not re-examined here.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "B48-inert-alone #291 descriptive-retention prose creates no withhold record"
+# B48-standalone: the standalone retention-adverb statement still withholds
+# (AC7 preserved) — including the terminated/scoped tails the new structure allows.
+F=$(fixture "$(note 3031 2026-12-04T10:00:00Z grace.phanes 'Still withheld.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3031 grace' \
+  "B48-standalone #291 'Still withheld.' standalone still withholds"
+F=$(fixture "$(note 3032 2026-12-04T10:00:00Z grace.phanes 'still withheld pending the security addendum')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3032 grace' \
+  "B48-standalone-b #291 'still withheld pending …' still withholds"
+
 # B27 (#196 + #209): a roster-member MR author's own verdict statement is
 # excluded from the consent set and surfaced as a SELF_VERDICT record; it
 # neither clears nor blocks THE AUTHOR — and since it is not reviewer consent,
