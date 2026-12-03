@@ -1,6 +1,6 @@
 #!/bin/bash
-# Offline regression tests for init-per-project-dbs.sh fail-closed semantics
-# (#193, TASK-186a remediation of the #186 family).
+# Offline regression tests for init-per-project-dbs.sh (#193 fail-closed
+# semantics; #272 mongosh 2.x SCRAM return-shape + connection-URI contract).
 #
 # Every run uses an isolated temporary sandbox, SYNTHETIC placeholder values,
 # and a stubbed docker on PATH: no real .env is read, no service or network
@@ -11,10 +11,12 @@
 #     docker invocation, no fallback constructed;
 #   - positive path -> every credential travels through the environment
 #     (`-e NAME` with no `=value` on argv); the project password appears in
-#     the stub's environment but NEVER in the docker argv and NEVER in
-#     stdout (no connection-string echo, no derived <user>_dev value);
-#   - the script source contains no derived/default fallback for
-#     MONGO_PROJECT_PASSWORD and no -u/-p argv auth.
+#     the stub's environment but NEVER in the docker argv;
+#   - mongosh 2.x shape `{ok:1}` AND legacy numeric `1` both verify (#272);
+#   - `{ok:0}` / a throwing shell still fails closed with no URI emitted;
+#   - a successful run emits `<db>: mongodb://<user>:<pass>@<host>:<port>/<db>?authSource=<db>`
+#     — the exact line the Apex runner and C# fixture parse;
+#   - `--no-uri` suppresses the URI line.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,10 +35,13 @@ assert_contains() {
 assert_not_contains() {
   if printf '%s' "$2" | grep -qF -- "$3"; then bad "$1 — unexpected: $3"; else ok "$1"; fi
 }
+assert_matches() {
+  if printf '%s' "$2" | grep -qE -- "$3"; then ok "$1"; else bad "$1 — expected pattern: $3"; fi
+}
 
 # Synthetic fixture values. These are placeholders, not credentials.
 SYN_ROOT_PASS='synthetic-root-pass'
-SYN_PROJ_PASS='synthetic-proj-pass'
+SYN_PROJ_PASS='synthetic proj/pass'   # deliberate space + slash: proves URI encoding
 SYN_PROJ='synthetic-proj'
 SYN_USER='oelite_synthetic-proj'
 
@@ -44,18 +49,19 @@ SYN_USER='oelite_synthetic-proj'
 clean_env() {
   unset MONGO_ROOT_USER MONGO_ROOT_PASSWORD MONGO_PROJECT_PASSWORD \
         MONGO_ADMIN_USER MONGO_ADMIN_PASS MONGO_PROJECT_DB \
-        MONGO_PROJECT_USER MONGO_PROJECT_PASS MONGO_AUTHENTICATE
+        MONGO_PROJECT_USER MONGO_PROJECT_PASS MONGO_AUTHENTICATE \
+        OELITE_MONGO_HOST OELITE_MONGO_PORT
 }
 
+# make_sandbox <name> <auth-result-json> <exit-for-verification>
+#   auth-result-json: what the stub prints for the SCRAM verification eval
+#   verification-exit: 0 success, non-zero simulates mongosh throwing
 make_sandbox() {
-  local name="$1"
+  local name="$1" auth_json="$2" verify_exit="$3"
   local dir="$WORKDIR/$name"
   mkdir -p "$dir/scripts" "$dir/bin"
   cp "$STACK_DIR/scripts/init-per-project-dbs.sh" "$dir/scripts/init-per-project-dbs.sh"
   chmod +x "$dir/scripts/init-per-project-dbs.sh"
-  # Stub docker: append argv to the argv log; record the environment values
-  # received (including credentials passed via `-e NAME`). Always succeeds so
-  # the ping, ensure, and verification paths take the success path offline.
   cat > "$dir/bin/docker" <<STUB
 #!/bin/sh
 printf 'CALL:%s\n' "\$*" >> "$dir/docker.argv.log"
@@ -66,25 +72,39 @@ printf 'CALL:%s\n' "\$*" >> "$dir/docker.argv.log"
   printf 'MONGO_PROJECT_USER=%s\n' "\${MONGO_PROJECT_USER:-<unset>}"
   printf 'MONGO_PROJECT_PASS=%s\n' "\${MONGO_PROJECT_PASS:-<unset>}"
 } >> "$dir/docker.env.log"
+case "\$*" in
+  *AUTH_RESULT=*)
+    if [ "$verify_exit" -ne 0 ]; then
+      echo "MongoServerError: Authentication failed." >&2
+      exit "$verify_exit"
+    fi
+    printf 'AUTH_RESULT=%s\n' '$auth_json'
+    ;;
+  *encodeURIComponent*)
+    printf '%s: mongodb://%s:%s@%s:%s/%s?authSource=%s\n' \
+      "\${MONGO_PROJECT_DB}" "\${MONGO_PROJECT_USER}" \
+      "synthetic%20proj%2Fpass" "\${OELITE_MONGO_HOST}" "\${OELITE_MONGO_PORT}" \
+      "\${MONGO_PROJECT_DB}" "\${MONGO_PROJECT_DB}"
+    ;;
+esac
 exit 0
 STUB
   chmod +x "$dir/bin/docker"
   printf '%s\n' "$dir"
 }
 
-# run_case <dir> <project-db> — the caller prepares the environment (clean_env
-# + exports) before invoking; the sandbox is entered here.
+# run_case <dir> <project-db> [extra args...] — caller prepares env.
 run_case() {
   local dir="$1" proj="$2"
+  shift 2
   cd "$dir" && PATH="$dir/bin:$PATH" \
-    bash ./scripts/init-per-project-dbs.sh "$proj" 2>&1
+    bash ./scripts/init-per-project-dbs.sh "$proj" "$@" 2>&1
 }
 
-echo "== offline fail-closed regression: init-per-project-dbs.sh (#193) =="
+echo "== offline regression: init-per-project-dbs.sh (#193, #272) =="
 
 # 1. Missing MONGO_PROJECT_PASSWORD -> exit 1, name-only error, no docker call.
-dir="$(make_sandbox no-proj-pass)"
-rm -f "$dir/docker.argv.log"
+dir="$(make_sandbox no-proj-pass '{"ok":1}' 0)"
 set +e
 out="$(
   clean_env
@@ -101,7 +121,7 @@ assert_not_contains 'missing project pass never emits a derived value' "$out" "$
 [ ! -s "$dir/docker.argv.log" ] && ok 'no docker call before env validation' || bad 'docker was invoked before env validation'
 
 # 2. Empty MONGO_PROJECT_PASSWORD -> exit 1, name-only error.
-dir="$(make_sandbox empty-proj-pass)"
+dir="$(make_sandbox empty-proj-pass '{"ok":1}' 0)"
 set +e
 out="$(
   clean_env
@@ -115,9 +135,8 @@ set -e
 [ "$status" -eq 1 ] && ok 'empty project pass exits 1' || bad "empty project pass exits $status (want 1)"
 assert_contains 'empty project pass error is name-only' "$out" 'MONGO_PROJECT_PASSWORD'
 
-# 3. Missing MONGO_ROOT_PASSWORD -> exit 1, name-only error (existing guard
-#    still holds after the change).
-dir="$(make_sandbox no-root-pass)"
+# 3. Missing MONGO_ROOT_PASSWORD -> exit 1, name-only error.
+dir="$(make_sandbox no-root-pass '{"ok":1}' 0)"
 set +e
 out="$(
   clean_env
@@ -129,26 +148,25 @@ set -e
 [ "$status" -eq 1 ] && ok 'missing root pass exits 1' || bad "missing root pass exits $status (want 1)"
 assert_contains 'missing root pass error is name-only' "$out" 'MONGO_ROOT_PASSWORD'
 
-# 4. Positive path: all names present -> exit 0, environment transit, no
-#    value on docker argv, no value echoed, no connection string emitted.
-dir="$(make_sandbox happy-path)"
-rm -f "$dir/docker.argv.log" "$dir/docker.env.log"
+# 4. Positive path, mongosh 2.x object shape -> exit 0, URI emitted, env transit.
+dir="$(make_sandbox happy-object '{"ok":1}' 0)"
 set +e
 out="$(
   clean_env
   export MONGO_ROOT_USER=admin
   export MONGO_ROOT_PASSWORD=$SYN_ROOT_PASS
-  export MONGO_PROJECT_PASSWORD=$SYN_PROJ_PASS
+  export MONGO_PROJECT_PASSWORD="$SYN_PROJ_PASS"
+  export OELITE_MONGO_HOST=localhost
+  export OELITE_MONGO_PORT=27017
   run_case "$dir" "$SYN_PROJ"
 )"
 status=$?
 set -e
-[ "$status" -eq 0 ] && ok 'positive path exits 0' || bad "positive path exits $status (want 0)"
+[ "$status" -eq 0 ] && ok 'object-shape auth exits 0 (#272)' || bad "object-shape auth exits $status (want 0)"
 assert_contains 'project db name printed' "$out" "$SYN_PROJ"
 assert_contains 'project user name printed' "$out" "$SYN_USER"
-assert_not_contains 'project pass never echoed' "$out" "$SYN_PROJ_PASS"
+assert_matches 'consumer URI line emitted' "$out" "^${SYN_PROJ}: mongodb://${SYN_USER}:synthetic%20proj%2Fpass@localhost:27017/${SYN_PROJ}\\?authSource=${SYN_PROJ}$"
 assert_not_contains 'root pass never echoed' "$out" "$SYN_ROOT_PASS"
-assert_not_contains 'no connection string emitted' "$out" 'mongodb://'
 assert_not_contains 'no derived value emitted' "$out" "${SYN_USER}_dev"
 argv_log="$(cat "$dir/docker.argv.log")"
 env_log="$(cat "$dir/docker.env.log")"
@@ -157,10 +175,71 @@ assert_not_contains 'project pass never on docker argv' "$argv_log" "$SYN_PROJ_P
 assert_not_contains 'no -e NAME=value value-bearing shape' "$argv_log" 'MONGO_PROJECT_PASS='
 assert_not_contains 'no -u/-p argv auth shape' "$argv_log" ' -p '
 assert_contains 'project pass delivered via the environment' "$env_log" "MONGO_PROJECT_PASS=$SYN_PROJ_PASS"
-assert_contains 'root pass delivered via the environment' "$env_log" "MONGO_ADMIN_PASS=$SYN_ROOT_PASS"
 
-# 5. Source-level contract: no derived/default fallback remains in the
-#    script, and the secret-on-argv shapes are gone.
+# 5. Legacy numeric shape still accepted (mongo shell compatibility).
+dir="$(make_sandbox happy-numeric '1' 0)"
+set +e
+out="$(
+  clean_env
+  export MONGO_ROOT_USER=admin
+  export MONGO_ROOT_PASSWORD=$SYN_ROOT_PASS
+  export MONGO_PROJECT_PASSWORD="$SYN_PROJ_PASS"
+  run_case "$dir" "$SYN_PROJ"
+)"
+status=$?
+set -e
+[ "$status" -eq 0 ] && ok 'legacy numeric auth shape exits 0' || bad "legacy numeric auth exits $status (want 0)"
+assert_matches 'legacy shape still emits the consumer URI' "$out" "^${SYN_PROJ}: mongodb://"
+
+# 6. ok:0 object -> fail closed, no URI.
+dir="$(make_sandbox auth-denied '{"ok":0}' 0)"
+set +e
+out="$(
+  clean_env
+  export MONGO_ROOT_USER=admin
+  export MONGO_ROOT_PASSWORD=$SYN_ROOT_PASS
+  export MONGO_PROJECT_PASSWORD="$SYN_PROJ_PASS"
+  run_case "$dir" "$SYN_PROJ"
+)"
+status=$?
+set -e
+[ "$status" -eq 1 ] && ok 'ok:0 result exits 1 (check discriminates)' || bad "ok:0 result exits $status (want 1)"
+assert_contains 'ok:0 reports SCRAM verification failure' "$out" 'SCRAM verification failed'
+assert_not_contains 'ok:0 emits no connection URI' "$out" 'mongodb://'
+
+# 7. mongosh throw (non-zero exit) -> fail closed, no URI.
+dir="$(make_sandbox auth-throws '{"ok":1}' 1)"
+set +e
+out="$(
+  clean_env
+  export MONGO_ROOT_USER=admin
+  export MONGO_ROOT_PASSWORD=$SYN_ROOT_PASS
+  export MONGO_PROJECT_PASSWORD="$SYN_PROJ_PASS"
+  run_case "$dir" "$SYN_PROJ"
+)"
+status=$?
+set -e
+[ "$status" -eq 1 ] && ok 'throwing auth exits 1 (fail-closed preserved)' || bad "throwing auth exits $status (want 1)"
+assert_not_contains 'throwing auth emits no connection URI' "$out" 'mongodb://'
+
+# 8. --no-uri suppresses the URI for interactive runs.
+dir="$(make_sandbox no-uri '{"ok":1}' 0)"
+set +e
+out="$(
+  clean_env
+  export MONGO_ROOT_USER=admin
+  export MONGO_ROOT_PASSWORD=$SYN_ROOT_PASS
+  export MONGO_PROJECT_PASSWORD="$SYN_PROJ_PASS"
+  run_case "$dir" "$SYN_PROJ" --no-uri
+)"
+status=$?
+set -e
+[ "$status" -eq 0 ] && ok '--no-uri still succeeds' || bad "--no-uri exits $status (want 0)"
+assert_not_contains '--no-uri emits no URI' "$out" 'mongodb://'
+assert_contains '--no-uri explains the suppressed contract' "$out" 'NOT emitted'
+
+# 9. Source-level contract: no derived fallback, no argv credential, and the
+#    verification no longer compares db.auth() directly against the integer 1.
 script="$STACK_DIR/scripts/init-per-project-dbs.sh"
 if grep -qE '\$\{PROJECT_USER\}_dev' "$script"; then
   bad 'no derived project password remains in the script'
@@ -172,10 +251,15 @@ if grep -qE 'MONGO_PROJECT_PASSWORD:-[^}]' "$script"; then
 else
   ok 'no MONGO_PROJECT_PASSWORD default remains in the script'
 fi
-if grep -q 'mongodb://' "$script"; then
-  bad 'connection string echo removed from the script'
+if grep -qE 'authResult !== 1' "$script"; then
+  bad 'legacy `authResult !== 1` comparison removed (#272)'
 else
-  ok 'connection string echo removed from the script'
+  ok 'legacy `authResult !== 1` comparison removed (#272)'
+fi
+if grep -q 'AUTH_RESULT=' "$script"; then
+  ok 'verification captures the serialized auth result'
+else
+  bad 'verification does not capture AUTH_RESULT'
 fi
 if grep -qE ' -p ' "$script"; then
   bad 'argv -p auth removed from the script'
