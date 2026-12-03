@@ -2159,53 +2159,160 @@ print(json.dumps({'labels': labels}))
 # body with an independent read-only read-back before claiming success, and
 # never prints PAT material (credentials are passed only inside request
 # headers, which are never echoed).
+#
+# #237 (title support): an issue description can outlive its truth, and a
+# comment is too easy for the next reader to skim past — the body itself must
+# be correctable. `--title` is the additive surface that amends the title
+# too. It is deliberately an option, not a new positional: the shipped #178
+# form is `<description>` first, so reinterpreting argument 4 as a title
+# would silently turn every existing description-only call into a title
+# change (the exact silent-drop failure mode this verb must not have).
+#
+# Field contract (nothing is ever cleared by omission):
+#   description omitted/empty  -> preserved (verified against a pre-read
+#                                 when a title change is being made)
+#   --title omitted/empty      -> preserved (never sent)
+#   both omitted/empty         -> refused before any API call (fail closed)
+# Legacy description-only invocations keep their exact API effect and their
+# exact [OK] line; the field block below is additive output.
 # ---------------------------------------------------------------------------
 cmd_issue_update() {
-  local project_path="$1"
-  local iid="$2"
-  local agent="$3"
-  local description="$4"
+  local project_path="${1:-}"
+  local iid="${2:-}"
+  local agent="${3:-}"
+  local description=""
+  local title=""
+  local title_invoked=false
+  local description_invoked=false
+  local -a args=("$@")
+  local i arg
 
   # Malformed invocation: non-zero exit, clear diagnostic, no API mutation.
   validate_agent "$agent" || return 1
   [[ -z "$project_path" ]] && { echo "[ERROR] issue-update: project path required" >&2; return 1; }
   [[ -z "$iid" ]] && { echo "[ERROR] issue-update: issue IID required" >&2; return 1; }
-  [[ -z "$description" ]] && { echo "[ERROR] issue-update: description required" >&2; return 1; }
-  [[ -n "${5:-}" ]] && {
-    echo "[ERROR] issue-update: unexpected argument '$5'; usage: issue-update <project-path> <iid> <agent> <description>" >&2
+
+  # Only --title / --title=<value> are options; a leading '---' in a body is
+  # still a description (front-matter is a real issue-body shape).
+  for (( i = 4; i <= $#; i++ )); do
+    arg="${args[$i]}"
+    case "$arg" in
+      --title)
+        if (( i == $# )); then
+          echo "[ERROR] issue-update: --title requires a value" >&2
+          return 1
+        fi
+        i=$(( i + 1 ))
+        title="${args[$i]}"
+        title_invoked=true
+        ;;
+      --title=*)
+        title="${arg#--title=}"
+        title_invoked=true
+        ;;
+      *)
+        if $description_invoked; then
+          echo "[ERROR] issue-update: unexpected argument '$arg'; usage: issue-update <project-path> <iid> <agent> [description] [--title <title>]" >&2
+          return 1
+        fi
+        description="$arg"
+        description_invoked=true
+        ;;
+    esac
+  done
+
+  if [[ -z "$description" && -z "$title" ]]; then
+    if $title_invoked; then
+      echo "[ERROR] issue-update: nothing to update — --title is empty and no description was given; refusing to send an empty update (fail closed)." >&2
+    else
+      echo "[ERROR] issue-update: description required" >&2
+    fi
     return 1
-  }
+  fi
 
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
 
-  local data
-  data=$(python3 -c "import json; print(json.dumps({'description': $(json_encode_value "$description")}))")
-
   local pat
   pat=$(get_pat "$agent")
+
+  # A title change is the additive path. Capture the current body first so the
+  # "preserved" claim can be verified rather than assumed. The legacy
+  # description-only path performs no extra GET (its behaviour is frozen).
+  local pre_description="" pre_rc=0
+  if [[ -n "$title" ]]; then
+    api_get "/projects/$encoded_path/issues/$iid" "$pat" || pre_rc=$?
+    if (( pre_rc != 0 )) || [[ "$_API_STATUS" != "200" ]]; then
+      echo "[ERROR] issue-update: could not read the current issue before a title change (HTTP ${_API_STATUS:-none}); refusing to proceed (fail closed)." >&2
+      api_error_hint "$_API_STATUS" "$project_path"
+      return 1
+    fi
+    pre_description=$(printf '%s' "$_API_RESPONSE" | json_get "description" "")
+  fi
+
+  # Only the fields the caller actually asked to change are sent; a body can
+  # contain any quoting, so values travel through argv, never Python source.
+  local data
+  data=$(python3 -c '
+import json, sys
+title = sys.argv[1]
+description = sys.argv[2]
+payload = {}
+if description:
+    payload["description"] = description
+if title:
+    payload["title"] = title
+print(json.dumps(payload))
+' "$title" "$description")
+
   api_put "/projects/$encoded_path/issues/$iid" "$pat" "$data"
 
   if [[ "$_API_STATUS" -ge 200 && "$_API_STATUS" -lt 300 ]]; then
     # Independent read-back: re-fetch the issue under the same PAT and
-    # require the persisted description to match exactly. Both sides are
-    # captured via command substitution so trailing-newline stripping is
-    # identical on sent and read-back values.
-    local readback_rc=0 readback_desc expected_desc
+    # require every sent field to match exactly, and every preserved field to
+    # be unchanged. Both sides are captured via command substitution so
+    # trailing-newline stripping is identical on sent and read-back values.
+    local readback_rc=0 readback_title readback_desc expected_desc
     api_get "/projects/$encoded_path/issues/$iid" "$pat" || readback_rc=$?
     if (( readback_rc != 0 )) || [[ "$_API_STATUS" != "200" ]]; then
       echo "[ERROR] issue-update: description PUT returned HTTP 2xx but the read-back GET failed before a usable response (HTTP ${_API_STATUS:-none}); refusing to claim success (fail closed)." >&2
       return 1
     fi
+    readback_title=$(printf '%s' "$_API_RESPONSE" | json_get "title" "")
     readback_desc=$(printf '%s' "$_API_RESPONSE" | json_get "description" "")
-    expected_desc=$(printf '%s' "$description")
-    if [[ "$readback_desc" != "$expected_desc" ]]; then
-      echo "[ERROR] issue-update: read-back mismatch — the persisted description does not match what was sent; refusing to claim success (fail closed)." >&2
+    if [[ -n "$title" && "$readback_title" != "$title" ]]; then
+      echo "[ERROR] issue-update: read-back mismatch — the persisted title does not match what was sent; refusing to claim success (fail closed)." >&2
       return 1
     fi
-    echo "[OK] Issue #$iid description updated by $agent (verified by read-back)"
+    if [[ -n "$description" ]]; then
+      expected_desc=$(printf '%s' "$description")
+      if [[ "$readback_desc" != "$expected_desc" ]]; then
+        echo "[ERROR] issue-update: read-back mismatch — the persisted description does not match what was sent; refusing to claim success (fail closed)." >&2
+        return 1
+      fi
+    elif [[ -n "$title" && "$readback_desc" != "$pre_description" ]]; then
+      echo "[ERROR] issue-update: read-back mismatch — no description was sent but the persisted description changed; refusing to claim success (fail closed)." >&2
+      return 1
+    fi
+    if [[ -n "$title" && -n "$description" ]]; then
+      echo "[OK] Issue #$iid title and description updated by $agent (verified by read-back)"
+      echo "  Replaced:  title, description"
+    elif [[ -n "$title" ]]; then
+      echo "[OK] Issue #$iid title updated by $agent (verified by read-back)"
+      echo "  Replaced:  title"
+      echo "  Preserved: description (verified unchanged)"
+    else
+      echo "[OK] Issue #$iid description updated by $agent (verified by read-back)"
+      echo "  Replaced:  description"
+      echo "  Preserved: title (not sent)"
+    fi
+    echo "  Title:     $readback_title"
   else
-    echo "[ERROR] Failed to update issue #$iid description (HTTP $_API_STATUS)" >&2
+    if [[ -n "$description" ]]; then
+      echo "[ERROR] Failed to update issue #$iid description (HTTP $_API_STATUS)" >&2
+    else
+      echo "[ERROR] Failed to update issue #$iid title (HTTP $_API_STATUS)" >&2
+    fi
     api_error_hint "$_API_STATUS" "$project_path"
     echo "$_API_RESPONSE" >&2
     return 1
@@ -11709,11 +11816,14 @@ COMMANDS:
     Update issue status (opened or closed) as the specified agent.
     Example: oelite-gitlab.sh issue-status uranus/origin-auth 42 emma closed
 
-  issue-update <project-path> <iid> <agent> <description>
-    Amend an issue description (body) as the specified agent via the
-    sanctioned single-issue PUT endpoint. The persisted body is verified
-    by an independent read-back; fails closed on HTTP errors.
+  issue-update <project-path> <iid> <agent> [description] [--title <title>]
+    Amend an issue description and/or title as the specified agent via the
+    sanctioned single-issue PUT endpoint. Fields that are omitted (or given
+    as an empty --title) are PRESERVED, never cleared; the command names
+    which fields it replaced and which it kept, and verifies the persisted
+    state by an independent read-back. Fails closed on HTTP errors.
     Example: oelite-gitlab.sh issue-update oelite/jupiter/apex 919 isabella "## Goal ..."
+    Example: oelite-gitlab.sh issue-update oelite/jupiter/apex 919 isabella --title "fix: corrected closure criterion"
 
   worktree-create <agent> <branch> [--base <branch>] [--issue <iid>] [--no-issue] [--owner <team-member>] [--force]
     Create a git worktree for an agent with per-worktree identity.

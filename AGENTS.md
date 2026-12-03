@@ -561,6 +561,7 @@ The wrapper is the only supported interface for issues, worktrees, MRs, comments
 | `mr-note-edit <project> <iid> <agent> <note-id> <msg>` | Author-only note edit (PUT replaces the body; cross-author edits refused client-side). The sanctioned correction for an out-of-roster verdict statement (#235) or any note-body fix: the note's own author removes ONLY the verdict statement, keeping the assessment — no note deletion, no history rewrite. Identity-bound (`GET /user` probe) and fail-closed. |
 | `mr-approve <project> <iid> <agent>` | Approve MR as agent |
 | `mr-unapprove <project> <iid> <agent>` | Revoke the caller's own approval on an MR (self-revocation only — GitLab does not allow revoking another user's approval) |
+| `issue-update <project> <iid> <agent> [desc] [--title <title>]` | Amend an issue's description and/or title as the named agent; omitted or empty fields are preserved (never cleared) and named in the output, and the persisted state is read back before success is claimed. |
 | `mr-update <project> <iid> <agent> <title> [desc] [target-branch]` | Update title, description, or a verifiably non-protected, existing target; protected, qualified-ref, cross-project, nonexistent, or unverifiable targets fail closed. |
 | `mr-status <project> <iid>` | Report merge readiness, pipeline evidence, and approvals independently (fail-closed) — used for merge verification |
 | `mr-show <project> <iid> [--raw]` | Read MR description and authoritative status fields through the wrapper |
