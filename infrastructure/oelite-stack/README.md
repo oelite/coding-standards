@@ -123,7 +123,24 @@ historical data only and must not be used by new consumers (#184).
 The scripts are idempotent and accept the project slug as the only argument.
 The MongoDB onboarding script reads the shared root credentials, creates or repairs
 the project user, and verifies SCRAM authentication through mongos. Authentication
-or provisioning errors stop the script. Project credentials are stored in the
+or provisioning errors stop the script.
+
+**MongoDB connection-URI output contract (#272).** After a successful SCRAM
+verification the MongoDB script prints exactly one line on stdout:
+
+```
+<project-db>: mongodb://<user>:<password>@<host>:<port>/<db>?authSource=<db>
+```
+
+That line is parsed by the canonical Apex integration runner
+(`scripts/run-shared-integration-tests.py --provision-local`) and by the
+`SharedStackTestConfiguration` C# fixture, so it is the supported programmatic
+contract — one contract, not two. Callers must capture stdout privately and must
+not log it. The password is URL-encoded and only ever reaches `mongosh` through
+the container environment, never the command line. Run with `--no-uri` for an
+interactive session that must not print the URI. The SCRAM check accepts both
+the legacy numeric `1` and the mongosh 2.x `{ ok: 1 }` return shape; a wrong
+credential still throws and the script exits non-zero without emitting a URI. Project credentials are stored in the
 project's own gitignored secrets (`appsettings.init.json`, `.env`, etc.) —
 **never** in the shared `infrastructure/oelite-stack/.env` — except the
 required per-project password names (`MONGO_PROJECT_PASSWORD`,
