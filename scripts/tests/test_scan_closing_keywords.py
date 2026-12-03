@@ -195,6 +195,70 @@ class RulebookNamespaceExclusionTests(unittest.TestCase):
                 self.assertEqual(len(findings), 1, findings)
 
 
+class RequirementNamespaceExclusionTests(unittest.TestCase):
+    """#288: the workspace's requirement IDs are citations, not tracker keys.
+
+    A closing verb followed by a requirement ID (`implements US-1005 …`) is
+    normal commit prose in this workspace — requirement IDs are cited in commit
+    messages and branch names, and GitLab closes issues only on `#NNN`,
+    `group/project#NNN` or an issue URL. The pre-fix detector read the ID as a
+    JIRA-style tracker key and failed the gate on a legitimate commit message.
+    The exclusion pins each namespace's DOCUMENTED arity, so a generic key of a
+    different shape still fails closed.
+    """
+
+    def test_requirement_ids_after_closing_keyword_are_not_references(self):
+        for text in (
+            "implements US-1005 onboarding",              # #288 AC
+            "implement BR-58 mail routing",               # #288 AC (!283 covers it)
+            "resolves BR-29-013 alias count",             # multi-segment rule ID
+            "Resolves US-001 auth token refresh",
+            "Closes AC-002 acceptance criterion",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scanner.find_closing_keywords(text), [])
+
+    def test_documented_requirement_shapes_pass(self):
+        for text in (
+            "Closes US-511",                              # US-XXX
+            "Closes US-1005",                             # US-NNNN
+            "Closes AC-002",                              # AC-NNN
+            "Closes BUG-366",                             # BUG-XXX
+            "Closes BUG-1677",                            # BUG-NNNN
+            "Closes TASK-031",                            # TASK-NN
+            "Closes TASK-315",                            # TASK-NNN
+            "Closes FR-001",                              # FR-NNN
+            "Closes NFR-002",                             # NFR-NNN
+            "Closes OE-007",                              # OE-XXX
+            "closes us-015 checkout payment flow",        # (?i) covers lowercase
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scanner.find_closing_keywords(text), [])
+
+    def test_requirement_series_ids_are_not_references(self):
+        # Multi-series story IDs (`US-A11Y`, `US-44xx`) never match the
+        # contiguous `KEY-NNN` shape; pin that so a future widening cannot
+        # resurrect the false positive.
+        for text in ("Implements US-A11Y-001 keyboard navigation",
+                     "close US-44xx series"):
+            with self.subTest(text=text):
+                self.assertEqual(scanner.find_closing_keywords(text), [])
+
+    def test_generic_keys_of_other_shapes_still_fail_closed(self):
+        # The exclusion is arity-pinned: a key that is NOT a documented
+        # requirement shape remains a tracker reference.
+        for text in ("Closes BUG-12",       # BUG is documented as BUG-XXX
+                     "Closes US-12345",     # US is documented as US-XXX/US-NNNN
+                     "Closes PROJ-123",     # unknown namespace
+                     "Closes FIXIT-999999",  # JIRA-style positive control
+                     "Fixes #999999",
+                     "Closes group/project#999999",
+                     "Resolves https://code.phanes.ltd/oelite/x/y/issues/999999"):
+            with self.subTest(text=text):
+                findings = scanner.find_closing_keywords(text)
+                self.assertEqual(len(findings), 1, findings)
+
+
 class RawDescriptionParityTests(unittest.TestCase):
     """F2: GitLab scans the RAW description — fences do NOT suppress."""
 
