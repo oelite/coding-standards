@@ -7936,12 +7936,45 @@ SCOPE_START = re.compile(r"^ at (?:exact head\b|[0-9a-f]{7,}\b)", re.I)
 # #253: the phrase must be a CONSENT phrase, not the bare descriptive participle.
 # The old alternation matched any "\bwithheld\b", so ordinary re-review prose
 # ("Delta from the withheld head 82d6e1d8") opened a HOLD record (or made the
-# note verdict_ambiguous) before the real PASS line. Only a withhold whose object
-# is the consent itself ("approval/verdict/consent/sign-off withheld", optionally
-# with "is/was") is a withholding statement; the negated forms are unchanged.
+# note verdict_ambiguous) before the real PASS line.
+#
+# #291 (BUG-253-FU): the first narrowing OVERSHOT — it required the consent noun
+# to sit immediately before "withheld" (only optional "is/was"), so genuine
+# retractions that interpose an adverb, auxiliary, progressive, active voice or
+# a colon became inert and could NOT displace an earlier clearing record when
+# one was in force (Marcus !291 note 160497). The phrase is now built from four
+# affirmative consent-retraction shapes plus the unchanged negated forms; every
+# shape still anchors on the CONSENT object, so the bare descriptive participle
+# ("the withheld head", "a previously withheld approval") never matches.
+_CONSENT_OBJECT = r"(?:approvals?|verdicts?|consents?|sign[- ]?offs?)"
+# A short, CLOSED set of connectives that ordinary English may place between the
+# consent object and the participle: copulas/auxiliaries (is/was/has been),
+# progressives (is being), and retention adverbs (remains/still/currently).
+_CONSENT_CONNECTIVE = (
+    r"(?:is|was|are|were|has|have|had|remains?|stays?|keeps?|being|been|still|now|currently)")
+# Nouns that follow a descriptive participle ("the withheld head/diff/sha ...").
+# Used only to keep the bare adverb shape ("still withheld") from reclaiming the
+# #253 false positive on an explicitly descriptive object.
+_DESCRIPTIVE_OBJECT = (
+    r"(?:head|sha|commit|commits|diff|patch|hunk|file|files|line|lines|note|notes"
+    r"|pipeline|ci|test|tests|job|jobs|stage|range|section|scope|worktree|branch|page)")
 WITHHELD_PHRASE = re.compile(
-    r"\b(?:(?:approvals?|verdicts?|consents?|sign[- ]?offs?)\s+(?:is\s+|was\s+)?withheld"
-    r"|no approval|not approved|without approval)\b",
+    # 1. Consent object first, then up to three connectives, then "withheld":
+    #    "approval withheld", "approval remains withheld", "approval has been
+    #    withheld", "approval is being withheld", "verdict currently withheld".
+    r"\b" + _CONSENT_OBJECT + r"(?:\s+" + _CONSENT_CONNECTIVE + r"){0,3}\s+withheld\b"
+    # 2. Active voice with a pronominal subject: "I withheld approval",
+    #    "we have withheld consent". ("the withheld approval" stays descriptive.)
+    r"|\b(?:i|we|he|she|they|you)(?:\s+(?:have|had|has))?\s+withheld\s+"
+    r"(?:the\s+|my\s+|our\s+|their\s+|your\s+|its\s+)?" + _CONSENT_OBJECT + r"\b"
+    # 3. Label form: "withheld: approval" / "withheld - approval". A colon/dash
+    #    directly after the participle is a verb/label, never a descriptive adjective.
+    r"|\bwithheld\s*[:\u2014\u2013-]\s*(?:the\s+|my\s+|our\s+|their\s+)?" + _CONSENT_OBJECT + r"\b"
+    # 4. Bare retention-adverb statement: "still withheld", "now withheld". An
+    #    explicitly descriptive object after it is excluded so the #253 fix holds.
+    r"|\b(?:still|currently|now)\s+withheld\b(?!\s+" + _DESCRIPTIVE_OBJECT + r"\b)"
+    # 5. Negated consent forms are unchanged (#253 scope was 'withheld' only).
+    r"|\b(?:no approval|not approved|without approval)\b",
     re.I)
 # #190b: a consent-withholding phrase that is explicitly scoped to a
 # pipeline-pending qualifier (a red/queued/unfinished pipeline) is a statement
