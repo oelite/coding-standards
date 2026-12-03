@@ -7938,53 +7938,56 @@ SCOPE_START = re.compile(r"^ at (?:exact head\b|[0-9a-f]{7,}\b)", re.I)
 # ("Delta from the withheld head 82d6e1d8") opened a HOLD record (or made the
 # note verdict_ambiguous) before the real PASS line.
 #
-# #291 (BUG-253-FU): the first narrowing OVERSHOT — it required the consent noun
-# to sit immediately before "withheld" (only optional "is/was"), so genuine
-# retractions that interpose an adverb, auxiliary, progressive, active voice or
-# a colon became inert and could NOT displace an earlier clearing record when
-# one was in force (Marcus !291 note 160497). The phrase is now built from five
-# affirmative consent-retraction shapes plus the unchanged negated forms; every
-# shape still anchors on the CONSENT object, so the bare descriptive participle
-# ("the withheld head", "a previously withheld approval") never matches.
-# Defect 1 (Maya !291 note 160562): connective set must cover common retention
-# verbs stands/stood/stayed/stays/continues/continued/keeps/kept and auxiliaries
-# to be (to/infinitives) so no genuine retraction is left inert.
-# Defect 2 (Maya !291 note 160562): shape 4 is now statement-anchored and
-# terminated — only the phrase that starts and ends a statement with optional
-# "at <sha>", "until …", or "pending …" tail. Descriptive prose cannot match
-# because a noun after "withheld" ("still withheld from…") is not a permitted
-# tail. A blocklist of descriptive nouns was replaced by this structural guard.
-_CONSENT_OBJECT = r"(?:approvals?|verdicts?|consents?|sign[- ]?offs?)"
-# A closed set of retention verbs / auxiliaries / copulas / connectives that
-# ordinary English may place between the consent object and the participle.
-# Expanded from the merged #253 set to cover the verbs Maya flagged as Defect 1.
-_CONSENT_CONNECTIVE = (
-    r"(?:is|was|are|were|has|have|had|be|been|being|to"
-    r"|remains?|remained|stands?|stood|stays?|stayed|keeps?|kept"
-    r"|continues?|continued|persists?|persisted"
-    r"|still|now|currently|presently)")
+# #291 (BUG-253-FU) STRUCTURAL RULE (replaces the closed enumeration).
+# Successive reviews (Maya !291 notes 160562, 160640; Grace !291 note 160589)
+# showed the "enumerated retraction shapes + connective list" approach is
+# provably unbounded: every finite list of English retraction phrasings leaves a
+# gap — first retention verbs (stands/stayed/continues), then modals
+# (shall/will/must), interposed adverbs (explicitly/formally/deliberately/hereby/
+# intentionally) and active progressive voice (are withholding / continue to
+# withhold). Adding the missing forms only moves the gap. So detection is now
+# lexical and total, not phrase-enumerated:
+#
+#   CONSENT_OBJECT = approval(s) | consent(s) | verdict(s) | sign-off(s) | signoff(s)
+#   WITHHOLD_WORD  = withhold | withholds | withheld | withholding
+#
+# A note WITHDRAWS consent when, on any non-fenced, non-code-span line, a
+# CONSENT_OBJECT and a WITHHOLD_WORD co-occur — in EITHER order, with any
+# intervening words, and in any voice / mood / adverb / negation. That single
+# rule covers "approval shall remain withheld", "approval explicitly withheld",
+# "I continue to withhold approval", "we are withholding approval", "approval has
+# not been lifted but is withheld", "the approval hereby stands withheld", etc.,
+# because none of those variants change the two anchor words. There is NO
+# negation exemption: a reviewer who means "nothing is withheld" must post a bare
+# clearing verdict line to clear (consent must be explicit).
+#
+# Closing condition (applied in verdicts_in, not here): the prose is DESCRIPTIVE,
+# not a retraction, when the note's final non-empty line is a bare scoped clearing
+# verdict (`Verdict: PASS/APPROVED/CLEARED/RELEASED at <40-hex>`). The explicit
+# final clear re-establishes consent, so a consent+withhold sentence earlier in the
+# note ("The approval was withheld from the published report for privacy.") must
+# not open a withhold record. See note_ends_with_bare_scoped_clear().
+#
+# Fail-closed tradeoff (accepted, Marcus ruling): "the withheld approval" /
+# "a previously withheld approval" — a withhold word before the consent object —
+# now matches even when it is descriptive. A reviewer who writes it must end the
+# note with a bare scoped clear, which the #253 descriptive scenarios always do.
+# Bare descriptive objects that are NOT consent nouns ("the withheld head",
+# "a previously withheld head", "the diff was withheld") never match — the #253
+# scope is preserved.
+_CONSENT_OBJECT = r"(?:approvals?|consents?|verdicts?|sign[- ]?offs?)"
+_WITHHOLD_WORD = r"(?:withhold|withholds|withheld|withholding)"
 WITHHELD_PHRASE = re.compile(
-    # 1. Consent object first, then up to five connectives, then "withheld".
-    #    "approval withheld", "approval remains withheld", "approval has been
-    #    withheld", "approval is being withheld", "approval continues to be
-    #    withheld", "consent still withheld", "approval currently withheld".
-    r"\b" + _CONSENT_OBJECT + r"(?:\s+" + _CONSENT_CONNECTIVE + r"){0,5}\s+withheld\b"
-    # 2. Active voice with a pronominal subject: "I withheld approval",
-    #    "we have withheld consent". ("the withheld approval" stays descriptive.)
-    r"|\b(?:i|we|he|she|they|you)(?:\s+(?:have|had|has))?\s+withheld\s+"
-    r"(?:the\s+|my\s+|our\s+|their\s+|your\s+|its\s+)?" + _CONSENT_OBJECT + r"\b"
-    # 3. Label form: "withheld: approval" / "withheld - approval". A colon/dash
-    #    directly after the participle is a verb/label, never a descriptive adjective.
-    r"|\bwithheld\s*[:\u2014\u2013-]\s*(?:the\s+|my\s+|our\s+|their\s+)?" + _CONSENT_OBJECT + r"\b"
-    # 4. Standalone retention-adverb statement: the phrase must START the
-    #    statement and END it (only punctuation, or an "at <40-hex>" /
-    #    "until …" / "pending …" tail). Structural guard replacing a blocklist
-    #    of descriptive nouns — descriptive prose cannot match because a noun
-    #    after "withheld" ("still withheld from the previous round") is not a
-    #    permitted tail. Statement-initial `^` prevents mid-line matches.
-    r"|^[ \t]*(?:still|currently|now|presently)\s+withheld\b\s*[.!;,:\u2014\u2013-]*"
-    r"(?:(?:at\s+(?:exact head\s+)?[0-9a-f]{40}|until\b|pending\b)[^.;!?]*)?[ \t]*$"
-    # 5. Negated consent forms are unchanged (#253 scope was 'withheld' only).
+    # A. STRUCTURAL consent-retraction rule: consent object and withhold word
+    #    co-occurring on one line, EITHER order, any intervening words. This is
+    #    the total replacement for the enumerated retraction shapes.
+    r"\b" + _CONSENT_OBJECT + r"\b[^\n]*?\b" + _WITHHOLD_WORD + r"\b"
+    r"|\b" + _WITHHOLD_WORD + r"\b[^\n]*?\b" + _CONSENT_OBJECT + r"\b"
+    # B. Negated consent forms are unchanged (#253 scope was 'withheld' only).
+    #    These are a fail-closed superset beyond the co-occurrence rule: they name
+    #    no withhold word ("no approval", "not approved", "without approval") but
+    #    are retained because a lone negated-consent note is itself a retraction
+    #    signal and must not silently clear an earlier record.
     r"|\b(?:no approval|not approved|without approval)\b",
     re.I)
 # #190b: a consent-withholding phrase that is explicitly scoped to a
@@ -8117,6 +8120,43 @@ def classify_statement(statement, quoted):
     return token, sha, conditions, None
 
 
+def note_ends_with_bare_scoped_clear(lines):
+    """#291 structural rule closing condition: True when the note's FINAL
+    non-empty, non-fenced line is a bare, unquoted, SCOPED clearing verdict
+    (`Verdict: PASS/APPROVED/CLEARED/RELEASED at <40-hex>`, or the same token
+    leading its own line with the same scope).
+
+    When this holds, a consent+withhold prose line earlier in the note is
+    DESCRIPTIVE — the explicit final clear re-establishes consent — so it must
+    not open a HOLD record. This helper is consulted ONLY for the prose branch
+    of verdicts_in; a WITHHOLDING *token* line (`## HOLD`) is never affected, so
+    a real HOLD followed by a bare PASS still fails closed as multi-distinct.
+    """
+    last = None
+    for raw, fenced in lines:
+        if fenced or not raw.strip():
+            continue
+        last = raw
+    if last is None:
+        return False
+    text = decorate(last)
+    # Mask inline code exactly as verdicts_in does: a backticked verdict token is
+    # documentation, never a decision (a backticked full SHA stays scope-visible).
+    visible = re.sub(r"(`+)(.+?)\1",
+                     lambda m: m[0] if re.fullmatch(HEX_SHA, m[2], re.I) else "\ufffc",
+                     text)
+    quoted = last.startswith(("    ", "\t")) or last.lstrip().startswith(">")
+    label = LABEL.search(visible)
+    if label and label.start() == 0:
+        statement = label[1]
+    elif LEADING.match(visible):
+        statement = visible
+    else:
+        return False
+    token, sha, _conditions, refusal = classify_statement(statement, quoted)
+    return refusal is None and token in CLEARING and sha is not None and not quoted
+
+
 def parse_ts(value):
     if not isinstance(value, str) or not value.strip():
         return None
@@ -8188,6 +8228,14 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False):
     pending = False
     seen_clear = False
     explicit_seen = False
+    # `lines` is normally a generator (note_lines); the closing-condition helper
+    # must inspect it too, so materialise it once to avoid consuming it.
+    lines = list(lines)
+    # #291 structural closing condition: when the note's FINAL non-empty line is
+    # a bare scoped clearing verdict, a consent+withhold PROSE line is descriptive
+    # (the explicit final clear re-establishes consent) and must not open a HOLD.
+    # Token-led withholding (`## HOLD`) is deliberately NOT suppressed by this.
+    ends_bare_clear = note_ends_with_bare_scoped_clear(lines)
     for raw, fenced in lines:
         if fenced:
             if pending:
@@ -8237,6 +8285,13 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False):
             # "approval withheld" is an unambiguous consent-withholding phrase
             # even when it is not in the canonical verdict position (house
             # style: "*OFFLINE PASS; approval withheld on CI.*"). Fail closed.
+            # #291 closing condition: if the note's FINAL non-empty line is a bare
+            # scoped clearing verdict, this consent+withhold PROSE is descriptive
+            # (the explicit final clear re-establishes consent) — no HOLD record.
+            # Token-led withholding never reaches this branch (it is classified
+            # by the LEADING/LABEL paths above), so a real `## HOLD` is untouched.
+            if ends_bare_clear:
+                continue
             # #190b: if the note already carries an explicit verdict and this
             # line scopes the withhold to a pipeline-pending qualifier, it is
             # commentary about CI, not a second verdict.
@@ -8271,7 +8326,9 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False):
         # arrive via the `Verdict:`/bare-label path — classify_statement()
         # would classify these as HOLD only because WITHHELD_PHRASE matched
         # (no leading token, no scope). Token/scoped statements are untouched.
-        if author_is_mr_author and withheld_prose(statement):
+        # #291: the same prose statements are descriptive (not a HOLD) when the
+        # note ends with a bare scoped clearing verdict.
+        if withheld_prose(statement) and (author_is_mr_author or ends_bare_clear):
             continue
         token, sha, conditions, refusal = classify_statement(statement, quoted)
         # #190a: after an explicit clean clear, ANY later clearing-token line
@@ -9359,8 +9416,8 @@ body = (
     "## Merge record — reviewer exception (#190 AC4; Emma note 132808)\n\n"
     "Merged at head `" + sha + "` by " + agent + " under a time-bounded reviewer exception. "
     "The exception waives reviewer unavailability only; the two-approval coverage floor, the "
-    "verdict gate and every other gate were satisfied at this head. The fail-closed refusal "
-    "rules (recorded withhold, security-path reviewer, head move after recording, >24h window) "
+    "decision gate and every other gate were satisfied at this head. The fail-closed refusal "
+    "rules (an already-recorded hold, security-path reviewer, head move after recording, >24h window) "
     "were enforced before the merge PUT.\n\n"
     "```\n" + record + "\n```\n\n"
     "Recorded automatically by `oelite-gitlab.sh mr-merge`; the waiver line is the durable record."
