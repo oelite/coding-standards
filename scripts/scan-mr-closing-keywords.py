@@ -10,7 +10,7 @@ auto-close the issue. This scanner mirrors that raw-text behaviour (never
 strips fences) so a fenced example cannot become a false clean.
 
 The detector is a SUPERSET of GitLab's default pattern family (narrowed only
-by the rulebook-namespace exclusion below):
+by the requirement-ID namespace exclusion below):
 
   (?i)\\b(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving|
           implement(?:s|ed|ing)?)\\b:?\\s+(?:issues?\\s+)?
@@ -86,6 +86,25 @@ _LOCALIZED = (
 )
 _KEYWORDS = tuple(dict.fromkeys(_ENGLISH_FORMS + _LOCALIZED))
 
+# The workspace's requirement/rule ID namespaces (documented in
+# 6_documentation_standards/REQUIREMENTS-AUTHORITY.md, DOC-STANDARDS.md and the
+# issue templates). These are CITATIONS, not tracker keys: GitLab only auto-closes
+# on `#NNN`, `group/project#NNN` or an issue URL, so a `BR-`/`US-`/`BUG-` ID after
+# a closing verb can never close an issue — but the JIRA-key branch of the detector
+# read it as one (coding-standards#288). Each entry pins the DOCUMENTED arity so a
+# genuine generic key of another shape (e.g. BR-123, TASK-1991, PROJ-123) stays caught.
+_REQUIREMENT_ID_SHAPES = (
+    r"BR-\d{2}(?:-\d{3})?",   # BR-NN document, BR-NN-NNN rule  (#250)
+    r"US-\d{3,4}",            # US-XXX / US-NNNN user story
+    r"AC-\d{3}",              # AC-NNN acceptance criterion
+    r"BUG-\d{3,4}",           # BUG-XXX bug issue
+    r"TASK-\d{2,3}",          # TASK-NN / TASK-NNN task issue
+    r"FR-\d{3}",              # FR-NNN functional requirement
+    r"NFR-\d{3}",             # NFR-NNN nonfunctional requirement
+    r"OE-\d{3}",              # OE-XXX OElite issue reference
+)
+_REQUIREMENT_ID_EXCLUSION = r"(?!(?:" + "|".join(_REQUIREMENT_ID_SHAPES) + r")\b)"
+
 # keyword + optional colon + spaces + optional "issues?" + reference.
 # `\b` (not a lookbehind excluding '-') mirrors the extractor, so "auto-fix"
 # and "hot-fix" are caught. Spaces are literal `[ \t]+`, mirroring the
@@ -97,15 +116,16 @@ _CLOSING_RE = re.compile(
     + r")\b:?[ \t]+(?:issues?[ \t]+)?(?:"
     + r"https?://[^\s>]+/(?:issues|work_items)/\d+"      # full issue URL
     + r"|(?:[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*)?#\d+"  # #123 / grp/proj#123
-    # JIRA-style key, with two evidence-derived guards (coding-standards#250,
-    # origin-auth#2035): (1) the workspace's rulebook IDs are NOT tracker keys
-    # — `BR-NN` (document) and `BR-NN-NNN` (rule) are cited after closing verbs
-    # by the rulebook-mandated citation convention, and issues are referenced
-    # as `#NNN` only; (2) the match must consume the WHOLE token, so the first
-    # segment of a multi-segment ID can never be reported as a prefix-only key
-    # (the pre-fix under-match). A genuine single-segment key such as BR-123,
-    # PROJ-123 or TASK-1991 stays caught (fail closed).
-    + r"|(?!BR-\d{2}(?:-\d{3})?\b)[A-Z][A-Z0-9_]+-\d+(?![-\w])"
+    # JIRA-style key, with evidence-derived guards (coding-standards#250,
+    # origin-auth#2035, coding-standards#288):
+    # (1) the workspace's requirement/rule ID namespaces (_REQUIREMENT_ID_SHAPES)
+    #     are NOT tracker keys;
+    # (2) the match must consume the WHOLE token, so the first segment of a
+    #     multi-segment ID can never be reported as a prefix-only key (the
+    #     pre-fix under-match) — `US-1005` cannot match as `US-10`.
+    # A genuine single-segment key such as BR-123, PROJ-123 or TASK-1991 stays
+    # caught (fail closed).
+    + r"|" + _REQUIREMENT_ID_EXCLUSION + r"[A-Z][A-Z0-9_]+-\d+(?![-\w])"
     + r")"
 )
 
