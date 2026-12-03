@@ -8917,7 +8917,7 @@ cmd_mr_merge_impl() {
   [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
   mr_merge_validate_agent "$agent" "$mr_iid" || return 1
 
-  local encoded_path endpoint pat observed_sha data merge_http state
+  local encoded_path endpoint pat observed_sha data merge_http state merge_verified_post_hoc
   encoded_path=$(url_encode_path "$project_path") || return 1
   endpoint="/projects/$encoded_path/merge_requests/$mr_iid"
   pat=$(get_pat "$agent") || return 1
@@ -9195,23 +9195,49 @@ print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=h
     return 1
   fi
   merge_http="$_API_STATUS"
+  merge_verified_post_hoc=0
   if [[ "$merge_http" != 200 && "$merge_http" != 201 ]]; then
+    # #282: GitLab answers the merge PUT with 405 Method Not Allowed when the MR
+    # is ALREADY merged (the PUT landed but its response was lost, or a
+    # concurrent merge won the race). Classifying every non-2xx PUT as failure
+    # therefore reported "[ERROR] Failed to merge" for merges that verifiably
+    # succeeded (origin-auth !1564 / !1565). Before failing, re-read the MR and
+    # claim success ONLY when state=merged AND the source SHA is the reviewed
+    # one. The PUT is NEVER retried and no success is reported without this
+    # verified read-back — fail-closed semantics are unchanged.
     observed_sha=unavailable
-    if [[ "$merge_http" == 409 ]] && api_get "$endpoint" "$pat" && [[ "$_API_STATUS" == 200 ]]; then
-      # Diagnostic only; never use the refreshed HEAD for another merge PUT.
-      observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || observed_sha=unavailable
+    if [[ "$merge_http" == 405 ]] && api_get "$endpoint" "$pat" && [[ "$_API_STATUS" == 200 ]]; then
+      local reread_state reread_sha
+      reread_state=$(printf '%s' "$_API_RESPONSE" | json_scalar state '')
+      reread_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || reread_sha=""
+      observed_sha="${reread_sha:-unavailable}"
+      if [[ "$reread_state" == merged && "$reread_sha" == "$expected_sha" ]]; then
+        merge_verified_post_hoc=1
+        state="merged"
+        observed_sha="$reread_sha"
+      fi
     fi
-    echo "[ERROR] Failed to merge MR !$mr_iid via PUT $endpoint/merge (HTTP $merge_http): expected SHA $expected_sha; observed SHA $observed_sha. No retry attempted; no cleanup performed." >&2
-    if [[ "$merge_http" == 409 ]]; then
-      echo "[HINT] GitLab rejected the source HEAD precondition. Review the current head before merging." >&2
-    elif [[ "$merge_http" == 404 ]]; then
-      echo "[HINT] Verify the MR IID and the agent's access to $project_path." >&2
+    if (( merge_verified_post_hoc == 0 )); then
+      if [[ "$merge_http" == 409 ]] && api_get "$endpoint" "$pat" && [[ "$_API_STATUS" == 200 ]]; then
+        # Diagnostic only; never use the refreshed HEAD for another merge PUT.
+        observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || observed_sha=unavailable
+      fi
+      echo "[ERROR] Failed to merge MR !$mr_iid via PUT $endpoint/merge (HTTP $merge_http): expected SHA $expected_sha; observed SHA $observed_sha. No retry attempted; no cleanup performed." >&2
+      if [[ "$merge_http" == 405 ]]; then
+        echo "[HINT] 405 is only proof of failure when the MR is NOT merged at the reviewed SHA; re-read state (mr-status) before concluding. The merge PUT was not retried." >&2
+      elif [[ "$merge_http" == 409 ]]; then
+        echo "[HINT] GitLab rejected the source HEAD precondition. Review the current head before merging." >&2
+      elif [[ "$merge_http" == 404 ]]; then
+        echo "[HINT] Verify the MR IID and the agent's access to $project_path." >&2
+      fi
+      return 1
     fi
-    return 1
   fi
 
-  state=$(printf '%s' "$_API_RESPONSE" | json_scalar state '')
-  observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || observed_sha=unavailable
+  if (( merge_verified_post_hoc == 0 )); then
+    state=$(printf '%s' "$_API_RESPONSE" | json_scalar state '')
+    observed_sha=$(printf '%s' "$_API_RESPONSE" | mr_merge_response_sha) || observed_sha=unavailable
+  fi
   if [[ "$state" != merged || "$observed_sha" != "$expected_sha" ]]; then
     echo "[ERROR] Merge not confirmed for MR !$mr_iid: expected SHA $expected_sha; observed SHA $observed_sha. Check mr-status; no retry attempted; no cleanup performed." >&2
     return 1
@@ -9219,6 +9245,16 @@ print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=h
   echo "[OK] MR !$mr_iid merged by $agent"
   echo "  State:      $state"
   echo "  Source SHA: $observed_sha"
+  # AC (#282): surface the merge commit SHA for the audit record when the API
+  # exposes it on the confirming JSON (PUT response or post-hoc re-read).
+  local merge_commit_sha
+  merge_commit_sha=$(printf '%s' "$_API_RESPONSE" | json_scalar merge_commit_sha '')
+  if [[ -n "$merge_commit_sha" ]]; then
+    echo "  Merge commit: $merge_commit_sha"
+  fi
+  if (( merge_verified_post_hoc == 1 )); then
+    echo "  Verification: verified post-hoc (merge PUT returned HTTP 405; MR re-read as merged at the expected SHA; PUT not retried)"
+  fi
   echo "  Source branch and local worktrees preserved."
   if (( ${#self_verdict_lines[@]} > 0 )); then
     # Condition B (#196, Emma 130446): the SELF_VERDICT marker is part of this
