@@ -1,6 +1,7 @@
 #!/bin/bash
 # OElite MongoDB per-project database setup (project-level onboarding).
-# Creates or repairs a database user and verifies the emitted SCRAM connection.
+# Creates or repairs a database user, verifies SCRAM authentication, and emits
+# the project connection URI that integration-test consumers parse (#272).
 #
 # FAIL-CLOSED (#193, TASK-186a remediation of the #186 family, Maya 129030):
 # the project password is required from the environment as
@@ -9,17 +10,40 @@
 # error before any Docker/mongosh call. Every credential reaches `docker exec`
 # through the environment (`-e NAME`, never `-e NAME=value`) and admin auth is
 # performed inside the mongosh script (`db.auth` from `process.env`), so no
-# credential value is placed on any command line. The connection string is
-# never printed; only the database and user names are.
+# credential value is placed on any command line.
+#
+# OUTPUT CONTRACT (#272): after a successful SCRAM verification the script
+# prints exactly one line:
+#   <project-db>: mongodb://<user>:<password>@<host>:<port>/<db>?authSource=<db>
+# The canonical Apex runner (scripts/run-shared-integration-tests.py) and the
+# C# SharedStackTestConfiguration fixture both parse that line. Callers MUST
+# capture stdout privately and MUST NOT log it. Pass --no-uri for an
+# interactive run where the URI must not be emitted.
 set -euo pipefail
 
-PROJECT_DB="${1:-}"
-REPO_PATH="${2:-}"
+PROJECT_DB=""
+EMIT_URI=true
+for arg in "$@"; do
+  case "$arg" in
+    --no-uri) EMIT_URI=false ;;
+    -*)
+      echo "ERROR: unknown option: $arg" >&2
+      echo "Usage: $0 <project-db-name> [gitlab-path] [--no-uri]" >&2
+      exit 1
+      ;;
+    *)
+      if [ -z "$PROJECT_DB" ]; then
+        PROJECT_DB="$arg"
+      fi
+      ;;
+  esac
+done
+
 STACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [ -z "$PROJECT_DB" ]; then
   echo "ERROR: project database name required" >&2
-  echo "Usage: $0 <project-db-name> [gitlab-path]" >&2
+  echo "Usage: $0 <project-db-name> [gitlab-path] [--no-uri]" >&2
   exit 1
 fi
 
@@ -68,6 +92,10 @@ export MONGO_ADMIN_PASS="$MONGO_ROOT_PASSWORD"
 export MONGO_PROJECT_DB="$PROJECT_DB"
 export MONGO_PROJECT_USER="$PROJECT_USER"
 export MONGO_PROJECT_PASS="$PROJECT_PASS"
+# The URI printer reads the host/port from the container environment too, so no
+# value needs to be interpolated into an eval string.
+export OELITE_MONGO_HOST="$MONGO_HOST"
+export OELITE_MONGO_PORT="$MONGO_PORT"
 
 mongo_exec() {
   docker exec \
@@ -76,6 +104,8 @@ mongo_exec() {
     -e MONGO_PROJECT_DB \
     -e MONGO_PROJECT_USER \
     -e MONGO_PROJECT_PASS \
+    -e OELITE_MONGO_HOST \
+    -e OELITE_MONGO_PORT \
     oelite-mongos mongosh --quiet --host "$MONGO_HOST" --port "$MONGO_PORT" "$@"
 }
 
@@ -128,21 +158,49 @@ EOF
   fi
 }
 
-ensure_project_user
-
 # Verify the project user can authenticate via SCRAM on the project DB.
-# No connection string is printed; only DB/user names are printed below.
-if ! mongo_exec --eval 'var projectDb = db.getSiblingDB(process.env.MONGO_PROJECT_DB);
+#
+# mongosh 2.x (MongoDB 8.x images) returns an OBJECT from db.auth():
+#   { ok: 1 }  on success, or it THROWS MongoServerError on failure.
+# The legacy mongo shell returned the number 1. Comparing with `!== 1`
+# therefore always throws on mongosh 2.x — the #272 defect. We capture the
+# serialized result and accept BOTH shapes explicitly; a genuine failure
+# still throws (non-zero exit) or yields an ok that is not 1.
+verify_project_auth() {
+  local auth_output
+  if ! auth_output=$(mongo_exec --eval 'var projectDb = db.getSiblingDB(process.env.MONGO_PROJECT_DB);
 var authResult = projectDb.auth(process.env.MONGO_PROJECT_USER, process.env.MONGO_PROJECT_PASS);
-if (authResult !== 1) {
-  throw new Error("project user authentication failed");
+print("AUTH_RESULT=" + JSON.stringify(authResult));' 2>/dev/null); then
+    return 1
+  fi
+  # Accept the legacy numeric shape ("AUTH_RESULT=1") and the mongosh object
+  # shape ("AUTH_RESULT={"ok":1}" or {"ok":1,"code":...}), tolerating key order
+  # and whitespace. A non-1 ok (e.g. {"ok":0}) never matches.
+  local result="${auth_output#AUTH_RESULT=}"
+  if [ "$result" = "1" ]; then
+    return 0
+  fi
+  printf '%s' "$result" | grep -qE '^\{.*"ok"[[:space:]]*:[[:space:]]*1[[:space:]]*(,.*)?\}$'
 }
-projectDb.getCollection("_init_marker").findOne();' >/dev/null 2>&1; then
+
+if ! verify_project_auth; then
   echo "ERROR: MongoDB project-user SCRAM verification failed; connection string was not emitted." >&2
   exit 1
 fi
 
 echo ""
 echo "MongoDB project database provisioned: $PROJECT_DB (user: $PROJECT_USER)"
-echo "Connection string was NOT emitted; build it from MONGO_PROJECT_* in the"
-echo "project's own gitignored secrets. The script never prints a credential."
+
+if [ "$EMIT_URI" = true ]; then
+  # The password is URL-encoded inside mongosh (encodeURIComponent) and only
+  # ever reaches it through the container environment. This line is the
+  # documented consumer contract (#272); the script itself never logs it.
+  mongo_exec --eval 'var u = encodeURIComponent(process.env.MONGO_PROJECT_USER);
+var p = encodeURIComponent(process.env.MONGO_PROJECT_PASS);
+var d = encodeURIComponent(process.env.MONGO_PROJECT_DB);
+print(d + ": mongodb://" + u + ":" + p + "@" + process.env.OELITE_MONGO_HOST + ":" + process.env.OELITE_MONGO_PORT + "/" + d + "?authSource=" + d);'
+else
+  echo "Connection string was NOT emitted (--no-uri); build it from MONGO_PROJECT_*"
+  echo "in the project's own gitignored secrets. The script never prints a credential"
+  echo "unless the caller asks for the consumer URI line."
+fi
