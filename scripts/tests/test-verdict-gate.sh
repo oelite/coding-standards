@@ -1505,6 +1505,41 @@ F=$(fixture "$(note 222 2026-11-25T21:52:00Z grace.phanes "Approval withheld on 
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 222 grace' \
   "B26 #190b lead withhold phrase unchanged (withholds; #222 names prose-only cause)"
 
+# B29 (#253): WITHHELD_PHRASE must be a CONSENT phrase, not the bare descriptive
+# participle. Ordinary re-review prose ("Delta from the withheld head <sha>")
+# used to open a HOLD record (verdict_prose_only_withhold) and made the note
+# verdict_ambiguous alongside a real PASS line — two lost re-review rounds
+# (Maya note 140878, Olivia note 140782). It must now create NO record.
+F=$(fixture "$(note 2531 2026-12-04T10:00:00Z grace.phanes 'Delta from the withheld head 82d6e1d8 is mechanical only.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "B29 #253 descriptive 'withheld' creates no withhold record (absence, not HOLD)"
+# ... and the AC5 shape: descriptive 'withheld' in the body plus a final bare,
+# scoped PASS line must classify PASS, never verdict_ambiguous.
+F=$(fixture "$(note 2532 2026-12-04T10:01:00Z grace.phanes "## Re-review round 2
+
+Delta from the withheld head 82d6e1d8 evaluated; the delta is mechanical only.
+
+Verdict: PASS at $REVIEWED_SHA")")
+OUT29B=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT29B" == PROCEED*CLEARING*PASS* ]]; then
+  pass "B29b #253 descriptive 'withheld' + final scoped PASS classifies PASS (not ambiguous)"
+else
+  fail "B29b #253 got: $OUT29B"
+fi
+# Fail-closed guards: a GENUINE consent-withholding phrase still withholds.
+F=$(fixture "$(note 2533 2026-12-04T10:02:00Z grace.phanes "Approval withheld at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2533 grace' \
+  "B29c #253 'Approval withheld at <sha>' still withholds"
+F=$(fixture "$(note 2534 2026-12-04T10:03:00Z grace.phanes 'verdict is withheld')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2534 grace' \
+  "B29d #253 'verdict is withheld' still withholds"
+# The negated forms are unchanged (#253 scope is 'withheld' only).
+for neg_form in 'No approval cast at this head.' 'This head is not approved.' 'Merging without approval is not sanctioned.'; do
+  F=$(fixture "$(note 2535 2026-12-04T10:04:00Z grace.phanes "$neg_form")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2535 grace' \
+    "B29e #253 negated form [$neg_form] still withholds"
+done
+
 # B27 (#196 + #209): a roster-member MR author's own verdict statement is
 # excluded from the consent set and surfaced as a SELF_VERDICT record; it
 # neither clears nor blocks THE AUTHOR — and since it is not reviewer consent,

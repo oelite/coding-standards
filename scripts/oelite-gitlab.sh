@@ -7933,7 +7933,16 @@ FENCE = re.compile(r"^(?:[ \t]*>[ \t]*)*[ \t]*(?:[-+*] +)?(`{3,}|~{3,})(.*)$")
 HEX_SHA = r"[0-9a-f]{40}"
 SCOPE = re.compile(r"^ at (?:exact head )?(?P<sha>" + HEX_SHA + r")(?P<tail>\.?|:.*)$", re.I)
 SCOPE_START = re.compile(r"^ at (?:exact head\b|[0-9a-f]{7,}\b)", re.I)
-WITHHELD_PHRASE = re.compile(r"\b(?:withheld|no approval|not approved|without approval)\b", re.I)
+# #253: the phrase must be a CONSENT phrase, not the bare descriptive participle.
+# The old alternation matched any "\bwithheld\b", so ordinary re-review prose
+# ("Delta from the withheld head 82d6e1d8") opened a HOLD record (or made the
+# note verdict_ambiguous) before the real PASS line. Only a withhold whose object
+# is the consent itself ("approval/verdict/consent/sign-off withheld", optionally
+# with "is/was") is a withholding statement; the negated forms are unchanged.
+WITHHELD_PHRASE = re.compile(
+    r"\b(?:(?:approvals?|verdicts?|consents?|sign[- ]?offs?)\s+(?:is\s+|was\s+)?withheld"
+    r"|no approval|not approved|without approval)\b",
+    re.I)
 # #190b: a consent-withholding phrase that is explicitly scoped to a
 # pipeline-pending qualifier (a red/queued/unfinished pipeline) is a statement
 # about CI state, not a second verdict. Only consulted AFTER the note has
