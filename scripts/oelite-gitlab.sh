@@ -8238,11 +8238,22 @@ def classify_statement(statement, quoted):
     return token, sha, conditions, None
 
 
-def note_ends_with_bare_scoped_clear(lines):
+def note_ends_with_bare_scoped_clear(lines, expected_sha):
     """#291 structural rule closing condition: True when the note's FINAL
     non-empty, non-fenced line is a bare, unquoted, SCOPED clearing verdict
     (`Verdict: PASS/APPROVED/CLEARED/RELEASED at <40-hex>`, or the same token
-    leading its own line with the same scope).
+    leading its own line with the same scope) AND that scope is the reviewed
+    head.
+
+    #293 (BUG-253-FU): the closing clear must be scoped to the reviewed head.
+    A clear at any other 40-hex SHA is NOT consent at this head, so it must not
+    re-establish consent and suppress a genuine retraction. Before this check
+    the helper only required `sha is not None`, so a note that retracted at the
+    reviewed head but ended with a clear at an older head silently PROCEEDed
+    (fail-open). Measured refusal for an off-head closing clear; the same-head
+    case keeps the intended #291 behaviour. When `expected_sha` is None there
+    is no head to compare against, so the closing condition does not hold
+    (fail-closed: the prose line still classifies).
 
     When this holds, a consent+withhold prose line earlier in the note is
     DESCRIPTIVE — the explicit final clear re-establishes consent — so it must
@@ -8272,7 +8283,15 @@ def note_ends_with_bare_scoped_clear(lines):
     else:
         return False
     token, sha, _conditions, refusal = classify_statement(statement, quoted)
-    return refusal is None and token in CLEARING and sha is not None and not quoted
+    if refusal is not None or token not in CLEARING or sha is None or quoted:
+        return False
+    # #293: scope-blindness fix. classify_statement() returns a lower-cased,
+    # full 40-hex scope (a short/ambiguous scope already refused above), so a
+    # case-insensitive equality against the reviewed head is the gate's own
+    # normalisation — no other form reaches here.
+    if expected_sha is None:
+        return False
+    return sha.lower() == expected_sha.lower()
 
 
 def parse_ts(value):
@@ -8308,7 +8327,8 @@ def pipeline_scoped_withhold(text):
     return False
 
 
-def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False):
+def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
+                expected_sha=None):
     """Yield (token, sha, conditions, refusal) per verdict statement found in
     the note's (line, fenced) pairs. Bare `Verdict` labels consume the next
     non-empty line as the statement; inline code spans are masked with a
@@ -8342,7 +8362,14 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False):
     to a pipeline-pending qualifier ("... pipeline remains failed ... so no
     approval is cast at this head", apex !648 note 129980) is a CI-qualified
     statement, not a second HOLD. A note that LEADS with a withhold phrase is
-    classified exactly as before."""
+    classified exactly as before.
+
+    #293 (BUG-253-FU): `expected_sha` is the reviewed head. It threads into the
+    #291 closing-clear condition so a final bare scoped clear re-establishes
+    consent ONLY when its scope equals the reviewed head; a clear at any other
+    head never suppresses a retraction. Callers without a head (the #235
+    `--scan-body` probe) pass None, which keeps the prose line classified
+    (the probe reports the token, warn-only)."""
     pending = False
     seen_clear = False
     explicit_seen = False
@@ -8353,7 +8380,7 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False):
     # a bare scoped clearing verdict, a consent+withhold PROSE line is descriptive
     # (the explicit final clear re-establishes consent) and must not open a HOLD.
     # Token-led withholding (`## HOLD`) is deliberately NOT suppressed by this.
-    ends_bare_clear = note_ends_with_bare_scoped_clear(lines)
+    ends_bare_clear = note_ends_with_bare_scoped_clear(lines, expected_sha)
     for raw, fenced in lines:
         if fenced:
             if pending:
@@ -8603,7 +8630,7 @@ def scan_body(path):
     except Exception:
         refuse("verdict_notes_malformed")
     seen = []
-    for token, _sha, _conditions, _refusal in verdicts_in(note_lines(body)):
+    for token, _sha, _conditions, _refusal in verdicts_in(note_lines(body), expected_sha=None):
         if token and token not in seen:
             seen.append(token)
     for token in seen:
@@ -8720,7 +8747,8 @@ def main():
         author_prose_exempt = author_is_mr_author or (
             mr_author is not None and reviewer is not None
             and reviewer not in ROSTER)
-        records = list(verdicts_in(lines, author_is_mr_author, author_prose_exempt))
+        records = list(verdicts_in(lines, author_is_mr_author, author_prose_exempt,
+                                   expected_sha))
         if not records:
             continue
         if author_is_mr_author and reviewer in ROSTER:
