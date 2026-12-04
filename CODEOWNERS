@@ -1,0 +1,64 @@
+# CODEOWNERS — the deploy-gating guard's own inputs are the most protected
+# files in this repository, not the least (helios/nexus#266, coding-standards#266).
+#
+# WHY THIS FILE EXISTS
+# The guard (scripts/ci/deploy-gating-matrix.py) asserts that every deploy/
+# publish job depends on it and carries no truthy effective `allow_failure`, and
+# it is pinned by scripts/ci/deploy-gating-matrix.sha256. Both the assertion and
+# the pin are writable by the same commit they are meant to constrain, so a
+# single commit can delete the assertions, neuter the selftest cases, rewrite
+# the pin, and set `allow_failure: true` — green but disarmed (Grace, MR !282
+# notes 160655/160782). A required reviewer who is not the author is the only
+# control on this side of the repo that the commit cannot rewrite.
+#
+# WHERE GITLAB READS IT
+# GitLab uses exactly one CODEOWNERS file, checked in this order and stopping at
+# the first it finds: ./CODEOWNERS, then docs/CODEOWNERS, then
+# .gitlab/CODEOWNERS. The two copies in this repository (./CODEOWNERS and
+# .gitlab/CODEOWNERS) carry byte-identical rules on purpose: the root file is
+# found first and is authoritative, and the .gitlab copy is a fallback for the
+# case where the root file is ever relocated. If the two ever diverge, the root
+# file wins.
+#
+# USERS
+# Owners are named by their exact GitLab username (verified with
+# `scripts/oelite-gitlab.sh setup`): @emma.phanes and @marcus.phanes. The MR
+# author for the guard work is ethan.phanes, so neither named owner is the
+# author. On a rule with several owners, the default `[1]` means ONE approval
+# from ANY listed owner satisfies the section, so a single non-author reviewer
+# is enough.
+#
+# ENFORCEMENT CAVEAT — READ BEFORE RELYING ON THIS FILE
+# A CODEOWNERS file only *requests* review. It becomes a required approval only
+# when ALL of the following hold:
+#   1. the instance is Premium or Ultimate (Code Owners is not a CE feature);
+#   2. the protected branch has the "Code owner approval" toggle turned on;
+#   3. the section requires >= 1 approval and the project can record approvals.
+# On this project `Approvals required` is currently 0 and the count is not
+# settable through scripts/oelite-gitlab.sh (the EE approval-setting surface does
+# not declare `approvals_before_merge`). Until an Owner enables code-owner
+# approval and raises the approval floor, this file records intent, not a
+# barrier: the digest remains self-rewritable by a determined committer. See
+# scripts/ci/MATRIX-SYNC.md § "Tamper resistance: what is closed and what is
+# still open".
+
+# The pipeline definition itself.
+/.gitlab-ci.yml            @emma.phanes @marcus.phanes
+
+# The guard, its pin, the sync checker, and the invariant document. A directory
+# rule (trailing slash = recursive) rather than four lines, so a new file added
+# here is covered automatically instead of silently unowned. A trailing `/**`
+# would match only one level deep, so the directory form is deliberate.
+/scripts/ci/               @marcus.phanes @emma.phanes
+
+# The wrapper the merge gate and every identity-bearing command live in.
+/scripts/oelite-gitlab.sh  @marcus.phanes @emma.phanes
+
+# The guard and wrapper test suites: deleting a test is one way to disarm a
+# control, so the tests are as protected as the code they test.
+/scripts/tests/            @marcus.phanes @emma.phanes
+
+# This file and its mirror. An ownership rule that does not own itself is
+# removable by the cheapest possible commit.
+/CODEOWNERS                @emma.phanes @marcus.phanes
+/.gitlab/CODEOWNERS        @emma.phanes @marcus.phanes

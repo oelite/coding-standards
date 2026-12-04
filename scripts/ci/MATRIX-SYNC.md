@@ -118,8 +118,9 @@ coding-standards/scripts/ci/check-matrix-sync.sh   # must print MATCH for every 
 Commit the copies and their pins together, in one reviewed change per repository
 (the pin is verified by that repository's own guard job). Because a repository's
 own `.sha256` is writable by the same author as the script, the pin is a drift
-detector, not a tamper detector — see helios/nexus#266 for the out-of-band
-canonical digest and reviewer-requirement direction.
+detector, not a tamper detector — see helios/nexus#266, and § "Tamper resistance:
+what is closed and what is still open" below for the reviewer-requirement
+direction and its residual.
 
 ## Current rollout state
 
@@ -197,3 +198,51 @@ jobs carry `allow_failure: true`, so the new assertion fails on all three refs
 pre-existing defect on its first run; re-syncing around it by exempting those
 jobs would delete the assertion that found it. `uranus/orion` is clear (its
 `deploy_packages` carries no `allow_failure`).
+
+## Tamper resistance: what is closed and what is still open
+
+The guard is asserted, and the assertion is pinned, but both the assertion and
+the pin live in files the same commit can rewrite. This section states exactly
+how far the in-repo controls reach, so nothing below is read as more than it is.
+
+### Closed by this change (verified, not asserted)
+
+- **Fail-closed drift census.** `check-matrix-sync.sh` exits `2` ("cannot
+  prove") whenever it measures nothing or cannot find the workspace. A verifier
+  that reports success after verifying nothing is refused by construction
+  (`scripts/tests/test-check-matrix-sync.sh`, 5 cases).
+- **Effective `allow_failure`, not just the key.** The checker computes the
+  value GitLab actually uses: an explicit truthy key, or a job-level
+  `when: manual` with no key (GitLab's default there is `true`). Both the guard
+  job and every deploy/publish job are checked
+  (`scripts/tests/test-deploy-gating-allow-failure.sh`, 5 cases; `--selftest`
+  case 12).
+- **The guard's own tests run in CI.** `.gitlab-ci.yml`'s `matrix-sync-regression`
+  job runs `test-check-matrix-sync.sh`, `test-deploy-gating-allow-failure.sh`,
+  `--selftest`, and `sha256sum -c` on the pin. Before this, every one of those
+  ran only by hand, so the pin was a claim no pipeline verified.
+- **A non-author reviewer is named for the guard's inputs.** `CODEOWNERS` (root,
+  mirrored at `.gitlab/CODEOWNERS`) lists `@emma.phanes` and `@marcus.phanes`
+  on `/.gitlab-ci.yml`, `/scripts/ci/`, `/scripts/oelite-gitlab.sh`, and
+  `/scripts/tests/`. The guard-work author is `ethan.phanes`, so neither owner
+  is the author.
+
+### Still open (owner / platform action, not in-repo)
+
+A `CODEOWNERS` file *requests* review; GitLab only *requires* it when the
+project is Premium/Ultimate, the protected branch has "Code owner approval"
+enabled, and the section requires an approval the project can record. On this
+project **`Approvals required` is currently 0**, and the count is not settable
+through `scripts/oelite-gitlab.sh` (the EE approval-setting surface does not
+declare `approvals_before_merge`). Until an Owner raises the floor and enables
+code-owner approval:
+
+- the `.sha256` pin remains **self-rewritable** by a committed author — it is a
+  drift detector, not a tamper detector;
+- the `allow_failure` assertion remains deletable by the same commit that
+  benefit from its absence;
+- `CODEOWNERS` records intent, not a barrier.
+
+So this change closes the **fail-closed / drift half** and the **CODEOWNERS
+half** of #266. It does **not** make the guard tamper-resistant, and the
+`Approvals required >= 1` half is an Owner-level action that remains open.
