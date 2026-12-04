@@ -1,0 +1,93 @@
+# Hermetic selftest fixture for scripts/ci/deploy-gating-matrix.py.
+#
+# This is NOT a deploy pipeline and is not run by GitLab. It is the canonical
+# config that `--selftest` is pointed at, because `oelite/coding-standards`' own
+# `.gitlab-ci.yml` publishes and deploys nothing — the checker (correctly)
+# refuses a pipeline with no publish job, so it cannot self-test against that
+# file. Keeping the fixture here means the selftest is exercised in CI against a
+# config this repository owns, with no other repository cloned and no network.
+#
+# The shape is the one every vendored copy is supposed to have, and it is
+# deliberately complete enough for every selftest mutation to stay reachable:
+#
+#   * branch-push-only publish jobs, each gated by the `.pre` guard;
+#   * a tag-only release lane that is manual at JOB level, which is exactly the
+#     shape GitLab defaults to `allow_failure: true` — so it must say
+#     `allow_failure: false` explicitly (#266 defect 1);
+#   * a web-only rollback lane (manual, but through `rules:`, where the default
+#     stays false — the negative control for that distinction);
+#   * a non-publish job with a script, which selftest cases 7 and 8 mutate into
+#     an ungated trigger and an unrecognised publisher.
+#
+# Run it exactly as the CI job does:
+#
+#   python3 scripts/ci/deploy-gating-matrix.py \
+#     --require scripts/ci/selftest-pipeline.yml \
+#     --allow-tag-publish publish_sdk --allow-web-only rollback_app --selftest
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "api"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+
+stages:
+  - test
+  - deploy
+  - release
+
+verify_deploy_gating:
+  stage: .pre
+  script:
+    - python3 scripts/ci/deploy-gating-matrix.py --require scripts/ci/selftest-pipeline.yml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "api"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - when: never
+
+unit_test:
+  stage: test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - python3 -m unittest discover -s tests
+
+# Branch-push only. `$CI_COMMIT_BRANCH` is undefined in tag and MR pipelines, so
+# a tag named `develop` cannot reach it.
+deploy_app:
+  stage: deploy
+  script:
+    - docker push registry.example/oelite/app:latest
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "develop"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "uat"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+
+# Tag-only release lane. Job-level `when: manual` makes GitLab default
+# allow_failure to TRUE, so the lane must opt out explicitly or it cannot block
+# the pipeline (#266).
+publish_sdk:
+  stage: release
+  script:
+    - npm publish --access public
+  only:
+    - tags
+  when: manual
+  allow_failure: false
+
+# Web-only rollback. Manual through `rules:`, where GitLab's default stays
+# false — this is the negative control that keeps the implicit-default rule
+# from over-reaching.
+rollback_app:
+  stage: deploy
+  script:
+    - helm upgrade app oelite/app
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual

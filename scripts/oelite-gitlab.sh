@@ -7171,6 +7171,17 @@ DEFAULT_SECURITY_PATTERNS = (
     # #217 D3: the gate's own readiness helper is a security-relevant path
     # (it produces the DEFICIT/coverage report) and had no matching glob.
     "scripts/mr_readiness.py",
+    # #265/#266: the deploy-gating checker and its pin ARE deploy semantics in
+    # executable form — they decide whether a tag named `main` can reach a
+    # deploy. They sat outside every pattern while `.gitlab-ci.yml` sat inside
+    # it, so the one file a change could weaken without a security verdict was
+    # the guard itself (#265 measurement: occ !8 and oesterling !9 touched only
+    # `scripts/ci/*` and triggered nothing). The pin and the sync document are
+    # part of the same control: a rewritten digest or a reworded invariant is
+    # the tamper #266 describes.
+    "scripts/ci/deploy-gating-matrix.py",
+    "scripts/ci/deploy-gating-matrix.sha256",
+    "scripts/ci/MATRIX-SYNC.md",
 )
 
 
