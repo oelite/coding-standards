@@ -1540,6 +1540,321 @@ for neg_form in 'No approval cast at this head.' 'This head is not approved.' 'M
     "B29e #253 negated form [$neg_form] still withholds"
 done
 
+# B32 (#291, BUG-253-FU): the #253 narrowing OVERSHOT. It required the consent
+# noun IMMEDIATELY before "withheld" (only optional is/was), so genuine
+# retractions that interpose an adverb, auxiliary, progressive, active voice or
+# a colon/comma stopped matching. In isolation they merely fell through to
+# verdict_absent (still fail-closed); the live defect is the PAIRED case — with
+# a clearing record already in force, an inert retraction does NOT displace it,
+# so a reviewer's withdrawn consent is silently ignored and the merge PROCEEDS.
+# EVERY case below therefore PAIRS the retraction with a prior scoped clear from
+# the same reviewer at the same head: the assertion is that the withhold record
+# displaces the clear (REFUSE), which is only observable in the paired shape.
+#
+# Falsifiability control FIRST (B32-pair-control): a paired note carrying NO
+# verdict vocabulary is inert and must NOT displace the clear, so a suite that
+# reported REFUSE for everything could not pass this case.
+F=$(fixture \
+  "$(note 2910 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 2911 2026-12-04T11:00:00Z grace.phanes 'Rebased onto develop and re-ran the suite; no code change.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B32-pair-control #291 inert paired note does not displace the prior clear (pairing is observable)"
+
+# AC1-AC7 + AC10: each retraction shape, PAIRED with a prior clear in force,
+# must produce a withhold record that displaces that clear.
+B32_PAIRS=(
+  "approval remains withheld|AC1 adverb/copula 'remains'"
+  "approval has been withheld|AC2 auxiliary perfect 'has been'"
+  "approval is being withheld|AC3 progressive 'is being'"
+  "I withheld approval|AC4 active voice with pronominal subject"
+  "withheld: approval|AC5 colon label form"
+  "consent remains withheld|AC6 retention adverb on the consent object"
+  "approval withheld at $REVIEWED_SHA|AC10 'approval withheld at <sha>'"
+)
+b32_id=2920
+for b32_pair in "${B32_PAIRS[@]}"; do
+  b32_form="${b32_pair%%|*}"
+  b32_label="${b32_pair#*|}"
+  b32_id=$((b32_id + 2))
+  F=$(fixture \
+    "$(note $((b32_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b32_id 2026-12-04T11:00:00Z grace.phanes "$b32_form")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+    "REFUSE verdict_prose_only_withhold $b32_id grace" \
+    "B32 #291 [$b32_form] displaces the prior clear ($b32_label)"
+done
+
+# B32-standalone (#291 AC7, Emma ruling): a bare retention-adverb statement
+# ("still withheld") carries no consent object, so the co-occurrence rule alone
+# leaves it inert. AC7 requires it to WITHDRAW when a prior scoped clear is in
+# force, so WITHHELD_PHRASE carries a THIRD, statement-anchored alternative that
+# matches the adverb + "withheld" only when it starts (^) and ends ($) the line.
+# PAIRED: it must displace the earlier clear. Alone: it must withhold (fail closed).
+F=$(fixture \
+  "$(note 2960 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 2961 2026-12-04T11:00:00Z grace.phanes 'still withheld')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2961 grace' \
+  "B32-standalone #291 AC7 bare 'still withheld' displaces the prior clear"
+F=$(fixture "$(note 2962 2026-12-04T11:00:00Z grace.phanes 'still withheld')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2962 grace' \
+  "B32-standalone-alone #291 AC7 bare 'still withheld' alone withholds (fail closed)"
+
+# B32-preserve (#253 guard, PAIRED): the descriptive participle in ordinary
+# re-review prose must still create NO record — so it must NOT displace the
+# prior clear either. This is the regression the narrowing was introduced for.
+F=$(fixture \
+  "$(note 2950 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 2951 2026-12-04T11:00:00Z grace.phanes 'Delta from the withheld head 82d6e1d8 is mechanical only.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B32-preserve #253 paired descriptive 'withheld head' creates no record (clear survives)"
+F=$(fixture \
+  "$(note 2952 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 2953 2026-12-04T11:00:00Z grace.phanes 'The withheld approval (note 11) is still the governing state; the diff at the head is unchanged.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2953 grace' \
+  "B32-preserve-b #291 'the withheld approval' now matches (consent object + withhold word) and displaces the clear"
+# The same prose WITH a final bare scoped clear re-establishes consent (clear survives).
+F=$(fixture \
+  "$(note 2954 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 2955 2026-12-04T11:00:00Z grace.phanes "The withheld approval (note 11) is still the governing state; the diff at the head is unchanged.
+
+Verdict: PASS at $REVIEWED_SHA")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B32-preserve-b-clear #291 'the withheld approval' prose + final bare scoped PASS (clear survives)"
+
+# B32-closing (AC9, PAIRED): "Fixes #123" is closing-keyword vocabulary, not
+# consent vocabulary — it creates no withhold record and leaves the clear in
+# force. The closing-keyword gate itself is unaffected (test_scan_closing_keywords.py).
+F=$(fixture \
+  "$(note 2954 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 2955 2026-12-04T11:00:00Z grace.phanes 'Fixes #123')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B32-closing #291 paired 'Fixes #123' is not withheld prose (clear survives; scanner unaffected)"
+
+# B32-alone: the retraction shapes still withhold with NO prior clear — the
+# isolation shape stays fail-closed (it must not depend on a paired clear).
+F=$(fixture "$(note 2960 2026-12-04T10:00:00Z grace.phanes 'consent remains withheld')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2960 grace' \
+  "B32-alone #291 retraction withholds with no prior clear (fail-closed)"
+
+# B47 (Defect 1, Maya !291 note 160562, PAIRED): the merged #253 set and the
+# first #291 set both omitted common retention verbs, so genuine retractions
+# using stands/stayed/continues were INERT — paired with an earlier scoped clear
+# at the same head they classified PROCEED (a real retraction silently ignored,
+# merge allowed). Each is PAIRED with the prior clear so the fail-open defect is
+# observable: the withhold must displace the clear.
+B47_PAIRS=(
+  "approval stands withheld|stands"
+  "approval stood withheld|stood"
+  "approval stayed withheld|stayed"
+  "approval stays withheld|stays"
+  "approval continues to be withheld|continues to be"
+  "approval continued to be withheld|continued to be"
+  "approval keeps being withheld|keeps being"
+  "approval kept being withheld|kept being"
+  "consent persists withheld|persists"
+)
+b47_id=2980
+for b47_pair in "${B47_PAIRS[@]}"; do
+  b47_form="${b47_pair%%|*}"
+  b47_label="${b47_pair#*|}"
+  b47_id=$((b47_id + 2))
+  F=$(fixture \
+    "$(note $((b47_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b47_id 2026-12-04T11:00:00Z grace.phanes "$b47_form")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+    "REFUSE verdict_prose_only_withhold $b47_id grace" \
+    "B47 D1 #291 [$b47_form] displaces the prior clear (retention verb: $b47_label)"
+done
+
+# B48 (Defect 2, Maya !291 note 160562, PAIRED): shape 4 used to be the only
+# shape with no consent-object anchor, guarded by a fixed noun blocklist. Any
+# descriptive object outside that list matched, so a reviewer note that merely
+# referenced material retained from an earlier round PLUS a final scoped clear
+# line classified verdict_ambiguous and was REFUSED — the lost-review-round
+# symptom #253 fixed. These cases pair the descriptive sentence with a real
+# scoped clear and require PROCEED (the clear survives). Each noun below was
+# chosen to sit OUTSIDE the old blocklist (from/under/report/embargo/round).
+B48_PROSE=(
+  "Evidence still withheld from the previous review round is not re-examined here."
+  "The artifacts still withheld under the embargo are out of scope for this round."
+  "Screenshots currently withheld from the public report are tracked separately."
+  "Still withheld from the previous round are the evidence bundles."
+  "Retainers still withheld for the next audit cycle."
+)
+b48_id=3010
+for b48_prose in "${B48_PROSE[@]}"; do
+  b48_id=$((b48_id + 2))
+  F=$(fixture \
+    "$(note $((b48_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b48_id 2026-12-04T11:00:00Z grace.phanes "$b48_prose
+
+Verdict: PASS at $REVIEWED_SHA")")
+  gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+    "B48 D2 #291 descriptive-retention prose stays inert (clear survives) [$b48_prose]"
+done
+# B48-inert-alone: the same descriptive sentences with NO clear must be
+# verdict_absent, never a withhold record (shape 4 must not match prose at all).
+F=$(fixture "$(note 3030 2026-12-04T10:00:00Z grace.phanes 'Evidence still withheld from the previous review round is not re-examined here.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "B48-inert-alone #291 descriptive-retention prose creates no withhold record"
+# B48-standalone (#291 AC7, Emma ruling — supersedes the iteration-4 form): the
+# statement-anchored third alternative in WITHHELD_PHRASE makes a bare
+# retention-adverb statement a retraction in its own right, even though it names
+# no consent object. Alone it WITHHOLDS (fail closed); paired with a prior scoped
+# clear it DISPLACES it. The anchoring is what keeps the #253 over-match out —
+# see B50-guard, where the same words mid-sentence stay inert.
+F=$(fixture "$(note 3031 2026-12-04T10:00:00Z grace.phanes 'Still withheld.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3031 grace' \
+  "B48-standalone #291 AC7 'Still withheld.' withholds alone"
+F=$(fixture "$(note 3032 2026-12-04T10:00:00Z grace.phanes 'still withheld pending the security addendum')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3032 grace' \
+  "B48-standalone-b #291 AC7 'still withheld pending …' withholds alone (anchor + pending tail)"
+F=$(fixture \
+  "$(note 3033 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3034 2026-12-04T11:00:00Z grace.phanes 'Still withheld.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3034 grace' \
+  "B48-standalone-paired #291 AC7 'Still withheld.' displaces the prior clear"
+
+# B50 (#291 AC7, Emma ruling): every retention-adverb form, PAIRED with a prior
+# scoped clear at the same head. Withdrawal must be observable — the clear must
+# NOT survive. These are the forms the statement-anchored third alternative is
+# specifically responsible for, since none of them names a consent object.
+B50_BARE=(
+  'still withheld'
+  'Still withheld.'
+  "still withheld at $REVIEWED_SHA"
+  'currently withheld'
+  'now withheld'
+  'presently withheld'
+)
+b50_id=3200
+for b50 in "${B50_BARE[@]}"; do
+  b50_id=$((b50_id + 2))
+  F=$(fixture \
+    "$(note $((b50_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b50_id 2026-12-04T11:00:00Z grace.phanes "$b50")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+    "REFUSE verdict_prose_only_withhold $b50_id grace" \
+    "B50 AC7 bare [$b50] displaces the prior clear"
+done
+# B50-guard (#253 over-match guard): the same words mid-sentence are descriptive
+# prose, not a statement — the line starts with "Material", not the adverb — and
+# there is no consent anchor. No record; a final bare scoped clear survives.
+F=$(fixture \
+  "$(note 3240 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3241 2026-12-04T11:00:00Z grace.phanes "Material from the earlier round is still withheld pending archive.
+
+Verdict: PASS at $REVIEWED_SHA")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B50-guard mid-sentence 'still withheld' is not a statement; clear survives"
+# B50-guard-alone: the same mid-sentence prose with NO clear creates no record
+# (it must not become a withhold merely because the words appear).
+F=$(fixture "$(note 3242 2026-12-04T11:00:00Z grace.phanes 'Material from the earlier round is still withheld pending archive.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "B50-guard-alone mid-sentence 'still withheld' creates no withhold record"
+# B50-253: the documented #253 originals stay inert even with the anchor active.
+F=$(fixture \
+  "$(note 3250 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3251 2026-12-04T11:00:00Z grace.phanes 'Delta from the withheld head 82d6e1d8 is mechanical only.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B50-253 'Delta from the withheld head' creates no record; clear survives"
+F=$(fixture \
+  "$(note 3252 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3253 2026-12-04T11:00:00Z grace.phanes 'the diff was withheld pending archive review.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B50-253b 'the diff was withheld' creates no record; clear survives"
+
+# B49 (iteration-4 structural rule, Marcus !291 ruling): PAIRED matrix. Every
+# retraction below is paired with a PRIOR scoped clear by the same reviewer at
+# the same head, so the fail-open defect is observable: withdrawn consent must
+# displace the clear (REFUSE). The co-occurrence rule requires BOTH a consent
+# object and a withhold word on one non-fenced line; the final-line bare scoped
+# clear is the SOLE re-establishment of consent.
+#
+# Part 1 — Maya's 15 fail-open probes from note 160640, verbatim. Each MUST
+# REFUSE and displace the prior clear (15/15 required).
+B49_PROBES=(
+  "approval shall remain withheld"
+  "approval will stay withheld"
+  "approval must remain withheld"
+  "approval is retained as withheld"
+  "approval explicitly withheld"
+  "approval remains formally withheld"
+  "the approval hereby stands withheld"
+  "I continue to withhold approval"
+  "we are withholding approval"
+  "approval is deliberately withheld"
+  "approval has not been lifted but is withheld"
+  "approval is both formally and explicitly withheld"
+  "consent must be withheld"
+  "the verdict is intentionally being withheld"
+  "sign-off is hereby withheld"
+)
+b49_id=3050
+for b49_probe in "${B49_PROBES[@]}"; do
+  b49_id=$((b49_id + 2))
+  F=$(fixture \
+    "$(note $((b49_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b49_id 2026-12-04T11:00:00Z grace.phanes "$b49_probe")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+    "REFUSE verdict_prose_only_withhold $b49_id grace" \
+    "B49 Maya probe [$b49_probe] displaces the prior clear"
+done
+
+# Part 2 — descriptive-prose cases paired with a FINAL bare scoped clear:
+# MUST PROCEED (the clear survives; prose is descriptive).
+B49_DESCRIPTIVE=(
+  "Evidence still withheld from the previous review round is not re-examined here."
+  "The artifacts still withheld under the embargo are out of scope for this round."
+  "Screenshots currently withheld from the public report are tracked separately."
+  "Still withheld from the previous round are the evidence bundles."
+  "Retainers still withheld for the next audit cycle."
+  "The approval was withheld from the published report for privacy."
+)
+b49_id=3100
+for b49_desc in "${B49_DESCRIPTIVE[@]}"; do
+  b49_id=$((b49_id + 2))
+  F=$(fixture \
+    "$(note $((b49_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b49_id 2026-12-04T11:00:00Z grace.phanes "$b49_desc
+
+Verdict: PASS at $REVIEWED_SHA")")
+  gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+    "B49 descriptive [$b49_desc] + final bare scoped PASS → clear survives"
+done
+
+# Part 3 — #253 originals: inert-or-clear. No consent object (head/diff), so
+# the structural rule never matches — paired with a clear they must NOT displace it.
+B49_253=(
+  "Delta from the withheld head 82d6e1d8 is mechanical only."
+  "a previously withheld head is unchanged."
+  "the diff was withheld pending archive review."
+)
+b49_id=3150
+for b49_253 in "${B49_253[@]}"; do
+  b49_id=$((b49_id + 2))
+  F=$(fixture \
+    "$(note $((b49_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b49_id 2026-12-04T11:00:00Z grace.phanes "$b49_253")")
+  gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+    "B49 #253 [$b49_253] creates no record; clear survives"
+done
+
+# Part 4 — falsifiable pair-control: a note that does NOT mention consent+withhold
+# must not displace the clear, proving the pairing itself is observable.
+F=$(fixture \
+  "$(note 3180 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3181 2026-12-04T11:00:00Z grace.phanes 'Rebased onto develop and re-ran the suite; no code change.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B49 pair-control inert note does not displace the prior clear"
+# ...and the same control body WITH consent+withhold WOULD displace it:
+F=$(fixture \
+  "$(note 3182 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3183 2026-12-04T11:00:00Z grace.phanes 'Rebased onto develop; approval withheld; re-ran the suite.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+  "REFUSE verdict_prose_only_withhold 3183 grace" \
+  "B49 pair-control same body + consent+withhold displaces the clear"
+
 # B27 (#196 + #209): a roster-member MR author's own verdict statement is
 # excluded from the consent set and surfaced as a SELF_VERDICT record; it
 # neither clears nor blocks THE AUTHOR — and since it is not reviewer consent,
