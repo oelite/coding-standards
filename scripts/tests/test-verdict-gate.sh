@@ -1584,19 +1584,20 @@ for b32_pair in "${B32_PAIRS[@]}"; do
     "B32 #291 [$b32_form] displaces the prior clear ($b32_label)"
 done
 
-# B32-standalone (#291 iteration-4 ruling, Marcus): the OLD shape 4 matched a
-# bare retention-adverb statement ("still withheld") with NO consent object. The
-# structural contract requires BOTH a consent object AND a withhold word, so a
-# bare "still withheld" now names no consent and is INERT — it must not displace
-# an earlier scoped clear. (It remains fail-closed alone: verdict_absent.)
+# B32-standalone (#291 AC7, Emma ruling): a bare retention-adverb statement
+# ("still withheld") carries no consent object, so the co-occurrence rule alone
+# leaves it inert. AC7 requires it to WITHDRAW when a prior scoped clear is in
+# force, so WITHHELD_PHRASE carries a THIRD, statement-anchored alternative that
+# matches the adverb + "withheld" only when it starts (^) and ends ($) the line.
+# PAIRED: it must displace the earlier clear. Alone: it must withhold (fail closed).
 F=$(fixture \
   "$(note 2960 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
   "$(note 2961 2026-12-04T11:00:00Z grace.phanes 'still withheld')")
-gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
-  "B32-standalone #291 bare 'still withheld' names no consent object and is inert (clear survives)"
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2961 grace' \
+  "B32-standalone #291 AC7 bare 'still withheld' displaces the prior clear"
 F=$(fixture "$(note 2962 2026-12-04T11:00:00Z grace.phanes 'still withheld')")
-gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
-  "B32-standalone-alone #291 bare 'still withheld' alone creates no record (verdict_absent)"
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 2962 grace' \
+  "B32-standalone-alone #291 AC7 bare 'still withheld' alone withholds (fail closed)"
 
 # B32-preserve (#253 guard, PAIRED): the descriptive participle in ordinary
 # re-review prose must still create NO record — so it must NOT displace the
@@ -1696,22 +1697,72 @@ done
 F=$(fixture "$(note 3030 2026-12-04T10:00:00Z grace.phanes 'Evidence still withheld from the previous review round is not re-examined here.')")
 gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
   "B48-inert-alone #291 descriptive-retention prose creates no withhold record"
-# B48-standalone: the standalone retention-adverb statement names NO consent
-# object, so under the structural contract ("BOTH a consent object AND a
-# withhold word") it is now INERT — alone it is verdict_absent, paired with a
-# clear it does not displace it. This is Marcus's ruling (iteration-4), which
-# removed the old shape-4 standalone form.
+# B48-standalone (#291 AC7, Emma ruling — supersedes the iteration-4 form): the
+# statement-anchored third alternative in WITHHELD_PHRASE makes a bare
+# retention-adverb statement a retraction in its own right, even though it names
+# no consent object. Alone it WITHHOLDS (fail closed); paired with a prior scoped
+# clear it DISPLACES it. The anchoring is what keeps the #253 over-match out —
+# see B50-guard, where the same words mid-sentence stay inert.
 F=$(fixture "$(note 3031 2026-12-04T10:00:00Z grace.phanes 'Still withheld.')")
-gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
-  "B48-standalone #291 'Still withheld.' names no consent object → verdict_absent"
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3031 grace' \
+  "B48-standalone #291 AC7 'Still withheld.' withholds alone"
 F=$(fixture "$(note 3032 2026-12-04T10:00:00Z grace.phanes 'still withheld pending the security addendum')")
-gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
-  "B48-standalone-b #291 'still withheld pending …' names no consent object → verdict_absent"
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3032 grace' \
+  "B48-standalone-b #291 AC7 'still withheld pending …' withholds alone (anchor + pending tail)"
 F=$(fixture \
   "$(note 3033 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
   "$(note 3034 2026-12-04T11:00:00Z grace.phanes 'Still withheld.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3034 grace' \
+  "B48-standalone-paired #291 AC7 'Still withheld.' displaces the prior clear"
+
+# B50 (#291 AC7, Emma ruling): every retention-adverb form, PAIRED with a prior
+# scoped clear at the same head. Withdrawal must be observable — the clear must
+# NOT survive. These are the forms the statement-anchored third alternative is
+# specifically responsible for, since none of them names a consent object.
+B50_BARE=(
+  'still withheld'
+  'Still withheld.'
+  "still withheld at $REVIEWED_SHA"
+  'currently withheld'
+  'now withheld'
+  'presently withheld'
+)
+b50_id=3200
+for b50 in "${B50_BARE[@]}"; do
+  b50_id=$((b50_id + 2))
+  F=$(fixture \
+    "$(note $((b50_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b50_id 2026-12-04T11:00:00Z grace.phanes "$b50")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+    "REFUSE verdict_prose_only_withhold $b50_id grace" \
+    "B50 AC7 bare [$b50] displaces the prior clear"
+done
+# B50-guard (#253 over-match guard): the same words mid-sentence are descriptive
+# prose, not a statement — the line starts with "Material", not the adverb — and
+# there is no consent anchor. No record; a final bare scoped clear survives.
+F=$(fixture \
+  "$(note 3240 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3241 2026-12-04T11:00:00Z grace.phanes "Material from the earlier round is still withheld pending archive.
+
+Verdict: PASS at $REVIEWED_SHA")")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
-  "B48-standalone-paired #291 'Still withheld.' paired with clear does not displace it (clear survives)"
+  "B50-guard mid-sentence 'still withheld' is not a statement; clear survives"
+# B50-guard-alone: the same mid-sentence prose with NO clear creates no record
+# (it must not become a withhold merely because the words appear).
+F=$(fixture "$(note 3242 2026-12-04T11:00:00Z grace.phanes 'Material from the earlier round is still withheld pending archive.')")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" "REFUSE verdict_absent $REVIEWED_SHA" \
+  "B50-guard-alone mid-sentence 'still withheld' creates no withhold record"
+# B50-253: the documented #253 originals stay inert even with the anchor active.
+F=$(fixture \
+  "$(note 3250 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3251 2026-12-04T11:00:00Z grace.phanes 'Delta from the withheld head 82d6e1d8 is mechanical only.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B50-253 'Delta from the withheld head' creates no record; clear survives"
+F=$(fixture \
+  "$(note 3252 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3253 2026-12-04T11:00:00Z grace.phanes 'the diff was withheld pending archive review.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B50-253b 'the diff was withheld' creates no record; clear survives"
 
 # B49 (iteration-4 structural rule, Marcus !291 ruling): PAIRED matrix. Every
 # retraction below is paired with a PRIOR scoped clear by the same reviewer at

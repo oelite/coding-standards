@@ -7983,7 +7983,18 @@ WITHHELD_PHRASE = re.compile(
     #    the total replacement for the enumerated retraction shapes.
     r"\b" + _CONSENT_OBJECT + r"\b[^\n]*?\b" + _WITHHOLD_WORD + r"\b"
     r"|\b" + _WITHHOLD_WORD + r"\b[^\n]*?\b" + _CONSENT_OBJECT + r"\b"
-    # B. Negated consent forms are unchanged (#253 scope was 'withheld' only).
+    # B. Statement-anchored bare retraction (issue AC7): the whole statement is
+    #    a retention adverb + "withheld", optionally tailed by "at <40-hex>" /
+    #    "until …" / "pending …". Anchored at ^ and terminated at $ so that
+    #    descriptive prose with a mid-line "still withheld" (e.g. "Material from
+    #    the earlier round is still withheld pending archive") does NOT match —
+    #    it does not START with the adverb. This is ADDITIVE; the co-occurrence
+    #    branches above are unchanged.
+    r"|^[ \t]*(?:still|currently|now|presently)[ \t]+withheld\b"
+    r"[ \t]*[.!;,:\u2014\u2013-]*"
+    r"(?:(?:at[ \t]+(?:exact[ \t]+head[ \t]+)?[0-9a-f]{40}|until\b|pending\b)"
+    r"[^.;!?]*)?[ \t]*$"
+    # C. Negated consent forms are unchanged (#253 scope was 'withheld' only).
     #    These are a fail-closed superset beyond the co-occurrence rule: they name
     #    no withhold word ("no approval", "not approved", "without approval") but
     #    are retained because a lone negated-consent note is itself a retraction
