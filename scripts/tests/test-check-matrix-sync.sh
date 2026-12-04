@@ -54,8 +54,13 @@ make_repo() {
   done
 }
 
+build_workspace() {   # $1 = root; every censused repository carries CANON_A
+  local root="$1" repo
+  for repo in $REPOS; do make_repo "$root" "$repo" "$CANON_A"; done
+}
+
 WS="$TMP/ws"
-for repo in $REPOS; do make_repo "$WS" "$repo" "$CANON_A"; done
+build_workspace "$WS"
 
 run_checker() {   # $1 = root, $2 = canonical
   set +e
@@ -132,6 +137,96 @@ if print -r -- "$OUT" | grep -q "^workspace: $DEEP$"; then
 else
   fail "workspace resolution did not find the enclosing workspace (rc=$RC)"
   print -r -- "$OUT" | head -2
+fi
+
+# 6. A ref that is legitimately absent (listed on the checker's KNOWN_ABSENT_REF
+#    allow-list) is counted and named, and does not fail the census. uranus/orion
+#    really has no `main`; the earlier fixture gave every repository all three
+#    refs, so the ref-resolution branch was never executed at all.
+WS2="$TMP/ws-known-absent"
+build_workspace "$WS2"
+git -C "$WS2/uranus/orion" update-ref -d refs/remotes/origin/main   # orion has no main
+run_checker "$WS2" "$CANON_A"
+if [ "$RC" -eq 0 ] \
+   && print -r -- "$OUT" | grep -q "uranus/orion *origin/main *- *- *known-absent" \
+   && print -r -- "$OUT" | grep -q "all 29 compared copies are byte-identical"; then
+  pass "an allow-listed missing ref is known-absent: exit 0, 29 compared, named"
+else
+  fail "an allow-listed missing ref should pass and be named known-absent (rc=$RC)"
+  print -r -- "$OUT" | grep -E 'orion|measured|RESULT' | tail -5
+fi
+
+# 6a. The exempted pair is traceable from the summary alone: the allow-list is
+#     listed, and the entry actually skipped is marked. A count with no visible
+#     scope is the untraceable number this change exists to remove.
+if print -r -- "$OUT" | grep -q "uranus/orion:main   \[exempted this run\]" \
+   && print -r -- "$OUT" | grep -q "helios/core:uat" \
+   && ! print -r -- "$OUT" | grep -q "helios/core:uat   \[exempted this run\]"; then
+  pass "the summary lists the allow-list and marks exactly the exempted pair"
+else
+  fail "the summary must list the allow-list and mark only the exempted pair"
+  print -r -- "$OUT" | grep -A8 "known-absent allow-list" | tail -8
+fi
+
+# 6b. The denominator is stated, not silently smaller: both counters appear on
+#     the measured line even when one of them is zero.
+if print -r -- "$OUT" | grep -q "1 known-absent-by-policy, 0 unresolved-ref"; then
+  pass "the measured line states known-absent and unresolved counts"
+else
+  fail "the measured line must state known-absent and unresolved counts"
+  print -r -- "$OUT" | grep "measured" | tail -2
+fi
+
+# 7. A ref that does NOT resolve and is NOT on the allow-list is an unproven
+#    measurement: it is named UNRESOLVED and the census exits 2, never 0. This is
+#    the silent-denominator-shrink regression: a bare `continue` dropped the ref
+#    and still reported "all compared copies match".
+WS3="$TMP/ws-unresolved"
+build_workspace "$WS3"
+git -C "$WS3/jupiter/occ" update-ref -d refs/remotes/origin/uat   # occ's uat is not allow-listed
+run_checker "$WS3" "$CANON_A"
+if [ "$RC" -eq 2 ] \
+   && print -r -- "$OUT" | grep -q "jupiter/occ *origin/uat *- *- *UNRESOLVED" \
+   && print -r -- "$OUT" | grep -q "\[FAIL\] jupiter/occ: origin/uat does not resolve" \
+   && print -r -- "$OUT" | grep -q "the invariant is unproven" \
+   && print -r -- "$OUT" | grep -q "1 unresolved-ref"; then
+  pass "a missing ref outside the allow-list exits 2 and is reported UNRESOLVED"
+else
+  fail "a missing ref outside the allow-list must exit 2 (rc=$RC)"
+  print -r -- "$OUT" | grep -E 'occ|measured|RESULT' | tail -5
+fi
+
+# 8. A failed read is a failed read, not drift. `git show` fails while the blob
+#    exists (cat-file -e still passes). Without pipefail the pipeline hashes empty
+#    input, and the e3b0c442… digest of empty input is then labelled DRIFT —
+#    sending someone to re-sync a file that never moved.
+WS4="$TMP/ws-read-failure"
+build_workspace "$WS4"
+REAL_GIT="$(command -v git)"
+SHIM="$TMP/shim"
+mkdir -p "$SHIM"
+{
+  print -r -- '#!/bin/sh'
+  print -r -- 'if [ "$1" = "-C" ] && [ "$3" = "show" ]; then'
+  print -r -- '  case "${4:-}" in'
+  print -r -- '    *origin/main:*) echo "fatal: simulated read failure" >&2; exit 128 ;;'
+  print -r -- '  esac'
+  print -r -- 'fi'
+  print -r -- "exec \"$REAL_GIT\" \"\$@\""
+} > "$SHIM/git"
+chmod +x "$SHIM/git"
+set +e
+OUT="$(PATH="$SHIM:$PATH" "$CHECKER" --workspace "$WS4" --canonical "$CANON_A" 2>&1)"; RC=$?
+set -e
+if [ "$RC" -eq 2 ] \
+   && print -r -- "$OUT" | grep -q "READ FAILED" \
+   && print -r -- "$OUT" | grep -q "could not be read" \
+   && ! print -r -- "$OUT" | grep -q "DRIFT" \
+   && ! print -r -- "$OUT" | grep -q "e3b0c442"; then
+  pass "an unreadable blob is READ FAILED (exit 2), never DRIFT on empty input"
+else
+  fail "an unreadable blob should be READ FAILED and exit 2 (rc=$RC)"
+  print -r -- "$OUT" | tail -4
 fi
 
 print ""

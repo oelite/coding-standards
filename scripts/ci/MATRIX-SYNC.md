@@ -22,7 +22,7 @@ writes.
 |---|---|
 | `0` | every copy at every deployed ref was read, and all match the canonical |
 | `1` | at least one read copy differs from the canonical digest |
-| `2` | the workspace could not be resolved, or some copies could not be read (not cloned / no checker at all) — the invariant is **unproven**, not satisfied |
+| `2` | the workspace could not be resolved, a deployable ref did not resolve and is not on the known-absent allow-list, or some copies could not be read (not cloned / no checker at all / read failed) — the invariant is **unproven**, not satisfied |
 
 Three refusals exist because the first version of this script was fail-open: run
 from inside a worktree it derived the workspace as `"$HERE/../../.."` (which is
@@ -33,6 +33,18 @@ must be present), refuses a candidate that fails it, and treats `0 compared` as
 exit 2. A copy that is `absent` from a deployed ref is reported per ref and also
 yields exit 2, because a snapshot cannot distinguish "not yet promoted" — the
 normal `develop -> uat -> main` shape of this rollout — from "deleted".
+
+A ref that does not resolve is a fourth refusal, and the one that used to be
+silent: `git rev-parse origin/<ref>` failing hit a bare `continue`, so a ref that
+was never fetched simply left the denominator while the census still reported
+"all compared copies match". The real workspace is ragged (`uranus/orion` has no
+`main`, six repositories have no `uat`), so "legitimately absent" is now an
+explicit, dated `KNOWN_ABSENT_REF` allow-list in the script. Only a listed
+`repo:ref` may be skipped; it is counted as `known-absent` and the allow-list is
+printed in the summary with the entries exempted on that run. Any other
+non-resolving ref is named `UNRESOLVED`, reported as a `[FAIL]` naming the
+`repo:ref`, and makes the census exit 2. The `measured:` line always states both
+counters, so the denominator can never shrink without a trace.
 
 
 ## What is shared, and what is necessarily per-repository
@@ -188,7 +200,7 @@ Both directions of the invariant were exercised, not assumed:
 | `41b2bfe9` (earlier revision of this MR) | 0 matching / 10 differing → exit 1 |
 | `bc111cae` (the generation four copies carry) | **4 MATCH** (origin-auth ×3, orion `uat`) / 6 differing → exit 1 |
 | a full 10-repo workspace whose copies are all canonical | 30 compared / 30 matching → **exit 0** |
-| `scripts/tests/test-check-matrix-sync.sh` (CI, 5 cases) | all-match → exit 0 with a real count; one differing copy → exit 1 `DRIFT`; bad workspace → exit 2; zero copies → exit 2; worktree resolution walks up past `.worktrees` |
+| `scripts/tests/test-check-matrix-sync.sh` (CI, 10 cases) | all-match → exit 0 with a real count; one differing copy → exit 1 `DRIFT`; bad workspace → exit 2; zero copies → exit 2; worktree resolution walks up past `.worktrees`; allow-listed missing ref → exit 0 with the exemption listed; missing ref off the allow-list → exit 2 `UNRESOLVED` + `[FAIL]`; unreadable blob → exit 2 `READ FAILED`, never `DRIFT` |
 
 ### One re-sync is blocked by a finding, not by this document
 
@@ -208,9 +220,11 @@ how far the in-repo controls reach, so nothing below is read as more than it is.
 ### Closed by this change (verified, not asserted)
 
 - **Fail-closed drift census.** `check-matrix-sync.sh` exits `2` ("cannot
-  prove") whenever it measures nothing or cannot find the workspace. A verifier
-  that reports success after verifying nothing is refused by construction
-  (`scripts/tests/test-check-matrix-sync.sh`, 5 cases).
+  prove") whenever it measures nothing, cannot find the workspace, cannot read a
+  copy, or sees a deployable ref that neither resolves nor appears on the dated
+  `KNOWN_ABSENT_REF` allow-list. A verifier that reports success after verifying
+  nothing is refused by construction
+  (`scripts/tests/test-check-matrix-sync.sh`, 10 cases).
 - **Effective `allow_failure`, not just the key.** The checker computes the
   value GitLab actually uses: an explicit truthy key, or a job-level
   `when: manual` with no key (GitLab's default there is `true`). Both the guard
