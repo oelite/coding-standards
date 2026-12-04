@@ -124,11 +124,43 @@ canonical digest and reviewer-requirement direction.
 ## Current rollout state
 
 The canonical copy now also asserts that the guard job and every deploy/publish
-job carry a non-truthy `allow_failure` (helios/nexus#266). It is therefore
-**ahead** of every vendored copy in the table above, by design. Until the
-coordinated re-sync lands, `check-matrix-sync.sh` will report `DRIFT` for the
+job carry a non-truthy **effective** `allow_failure` (helios/nexus#266). It is
+therefore **ahead** of every vendored copy in the table above, by design. Until
+the coordinated re-sync lands, `check-matrix-sync.sh` will report `DRIFT` for the
 copies — that is the true state, and the correct reading is "not yet
 re-synced", not "drift that must be ignored".
+
+### "Effective" `allow_failure`, not just the key
+
+Reading only the `allow_failure` key was a hole in the first version of this
+assertion. GitLab's default is **true** for a job that is manual via the
+*job-level* `when: manual`, so a lane like oesterling's `sdk-publish`
+(`only: [tags]` + `when: manual`, no `allow_failure` key) is
+`allow_failure: true` while an explicit-key-only check passes it. That is
+exactly the sanctioned tag-only release lane, so the blessed lane carried the
+one property the checker exists to reject.
+
+The check now computes the effective value (`effective_allow_failure()`):
+
+| shape | effective `allow_failure` | verdict |
+|---|---|---|
+| `allow_failure: true` (or `"yes"`, `1`, …) | true | **rejected**, names the explicit key |
+| job-level `when: manual`, no `allow_failure` key | true | **rejected**, names the implicit default |
+| job-level `when: manual` + explicit `allow_failure: false` | false | accepted |
+| `rules:` with `when: manual`, no explicit `allow_failure` | false | accepted (rules-level manual defaults to false) |
+
+Inference from a job-level `when` is skipped entirely when the spec carries
+`rules:`, because a matched rule decides both `when` and `allow_failure` and the
+job-level key is then overridden — inferring from it would invent a leak GitLab
+does not have.
+
+**Consequence for every vendored copy:** a correctly-gated tag-only lane must
+carry an explicit `allow_failure: false`. `helios/oesterling`'s `sdk-publish`
+does not (it is only `only: [tags]` + `when: manual`), so re-syncing that repo
+will — correctly — go red on `sdk-publish` until the lane states
+`allow_failure: false`. That is the same class of live finding as
+origin-auth's `sdk:publish:*` jobs below: fixed in the owning repository, not by
+exempting the job here.
 
 Measured 2026-11-28 with the canonical at `41b2bfe9`:
 
@@ -137,13 +169,25 @@ measured: 10 compared (0 matching, 10 differing), 14 absent-on-a-ref,
           0 not cloned, 3 cloned-but-carrying-nothing      -> exit 1
 ```
 
+Re-measured 2026-12-04 with this MR's canonical at `7d77e147` (the
+effective-`allow_failure` revision). More copies have been rolled out since, so
+the count grew and the drift did not shrink:
+
+```
+workspace: /…/oelite
+digest:    7d77e14774c8bc1af37761354cf14a5528490a13f48cc6c05b7413664dbb670a
+measured: 15 compared (0 matching, 15 differing), 9 absent-on-a-ref,
+          0 not cloned, 1 cloned-but-carrying-nothing      -> exit 1
+```
+
 Both directions of the invariant were exercised, not assumed:
 
 | canonical | result |
 |---|---|
-| `41b2bfe9` (this MR) | 0 matching / 10 differing → exit 1 |
+| `41b2bfe9` (earlier revision of this MR) | 0 matching / 10 differing → exit 1 |
 | `bc111cae` (the generation four copies carry) | **4 MATCH** (origin-auth ×3, orion `uat`) / 6 differing → exit 1 |
 | a full 10-repo workspace whose copies are all canonical | 30 compared / 30 matching → **exit 0** |
+| `scripts/tests/test-check-matrix-sync.sh` (CI, 5 cases) | all-match → exit 0 with a real count; one differing copy → exit 1 `DRIFT`; bad workspace → exit 2; zero copies → exit 2; worktree resolution walks up past `.worktrees` |
 
 ### One re-sync is blocked by a finding, not by this document
 

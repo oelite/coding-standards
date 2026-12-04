@@ -56,8 +56,11 @@ reviewer can compare an artefact to the claim.
 
 Two properties of the guard's own definition are asserted here because nothing
 else inspects them (helios/nexus#266): the guard job must not carry a truthy
-`allow_failure`, and neither may any deploy/publish job — a control that can
-fail without blocking the pipeline does not control anything.
+*effective* `allow_failure`, and neither may any deploy/publish job — a control
+that can fail without blocking the pipeline does not control anything. "Effective"
+matters: GitLab defaults a job-level `when: manual` to `allow_failure: true`, so
+the check reads the default, not only the explicit key (a rule-level manual
+defaults to false, and is judged only by its explicit `allow_failure`).
 """
 
 from __future__ import annotations
@@ -385,6 +388,49 @@ def _truthy(value) -> bool:
     return str(value).strip().lower() not in ("false", "no", "0", "")
 
 
+def effective_allow_failure(spec: dict) -> tuple[bool, str]:
+    """Whether GitLab would let this job fail without blocking the pipeline.
+
+    Returns `(truthy, reason)` with reason in `{"explicit", "implicit", ""}`.
+
+    Reading only the `allow_failure` key is a hole, not a strictness: GitLab's
+    default is **true** for a job that is manual via the JOB-LEVEL `when`
+    (the oesterling `sdk-publish` shape: `only: [tags]` + `when: manual`), so a
+    manual release lane with no `allow_failure` key is "cannot block" while an
+    explicit-key-only check passes it. The default is **false** for a manual
+    job created by a `rules:` entry, so a rule's `when: manual` is deliberately
+    NOT an implicit truthy — `rules:` shapes are only judged by their explicit
+    `allow_failure`. That is also why inference is skipped entirely when the
+    spec carries `rules:`: there the matching rule decides `when` and
+    `allow_failure` (job-level `when` is overridden by rules), so inferring
+    from a job-level key would invent a leak GitLab does not have.
+    """
+    if "allow_failure" in spec:
+        if _truthy(spec["allow_failure"]):
+            return True, "explicit"
+        return False, ""
+    if "rules" not in spec and str(spec.get("when", "")).strip().lower() == "manual":
+        return True, "implicit"
+    return False, ""
+
+
+def _allow_failure_error(name: str, spec: dict, role: str) -> str | None:
+    truthy, reason = effective_allow_failure(spec)
+    if not truthy:
+        return None
+    if reason == "implicit":
+        return (
+            f"{name}: effective allow_failure is truthy (implicit via job-level `when: manual` "
+            f"with no explicit allow_failure) — GitLab defaults a job-level manual job to "
+            f"allow_failure: true, so {role} cannot block the pipeline; add an explicit "
+            f"`allow_failure: false` (nexus#266)"
+        )
+    return (
+        f"{name}: allow_failure is truthy ({spec.get('allow_failure')!r}) — {role} "
+        f"that can fail without blocking the pipeline does not gate anything (nexus#266)"
+    )
+
+
 def check_guard(config: dict, publishes: dict[str, str], guard: str) -> list[str]:
     errors: list[str] = []
     if guard not in config:
@@ -393,13 +439,12 @@ def check_guard(config: dict, publishes: dict[str, str], guard: str) -> list[str
     guard_stage = str(guard_spec.get("stage", "test"))
     # helios/nexus#266: nothing else inspects allow_failure, so a one-line
     # `allow_failure: true` turned the guard into a job that reports failure and
-    # blocks nothing. Absent or false are the only accepted shapes; every other
-    # YAML spelling of "may fail" is fatal.
-    if _truthy(guard_spec.get("allow_failure")):
-        errors.append(
-            f"{guard}: allow_failure is truthy ({guard_spec.get('allow_failure')!r}) — a guard "
-            f"that can fail without blocking the pipeline does not gate anything (nexus#266)"
-        )
+    # blocks nothing. Absent or explicit-false are the only accepted shapes;
+    # every other YAML spelling of "may fail" is fatal, and so is the implicit
+    # truthy a job-level `when: manual` carries without saying so.
+    af_error = _allow_failure_error(guard, guard_spec, "a guard")
+    if af_error:
+        errors.append(af_error)
     if guard_spec.get("needs"):
         errors.append(f"{guard}: guard job uses needs: — stage ordering cannot protect the jobs it must block")
     for label, variables in CONTEXTS.items():
@@ -412,12 +457,12 @@ def check_guard(config: dict, publishes: dict[str, str], guard: str) -> list[str
     for name in publishes:
         spec = job_spec(config, name)
         # helios/nexus#266 AC2: a deploy or publish job that cannot fail is not a
-        # gate. This surfaces the shape; it does not silently bless it.
-        if _truthy(spec.get("allow_failure")):
-            errors.append(
-                f"{name}: allow_failure is truthy ({spec.get('allow_failure')!r}) — a deploy/publish "
-                f"job that cannot fail is not a gate (nexus#266)"
-            )
+        # gate. This surfaces the shape; it does not silently bless it. The check
+        # is on the EFFECTIVE value: a job-level manual lane with no explicit
+        # allow_failure is allow_failure: true even though the key is absent.
+        af_error = _allow_failure_error(name, spec, "a deploy/publish job")
+        if af_error:
+            errors.append(af_error)
         needs = spec.get("needs")
         if needs == []:
             errors.append(f"{name}: needs: [] starts the job immediately and bypasses {guard}")
@@ -475,6 +520,17 @@ def check(config: dict, options) -> list[str]:
                 _, when = included(config, name, CONTEXTS[in_tag[0]])
                 if when != "manual":
                     errors.append(f"{name}: tag-only release lane must be manual (when={when})")
+                # A manual tag-only lane is manual at JOB level in every vendored
+                # copy, so GitLab gives it allow_failure: true unless it says
+                # otherwise. `check_guard` asserts that effective value; the
+                # requirement is restated here because this is the branch that
+                # *sanctions* the lane and an author reading only this message
+                # would otherwise not know the lane needs `allow_failure: false`.
+                elif effective_allow_failure(job_spec(config, name))[0]:
+                    errors.append(
+                        f"{name}: tag-only release lane must carry an explicit `allow_failure: false` — "
+                        f"job-level `when: manual` defaults it to true, so the lane cannot block (nexus#266)"
+                    )
             continue
         if name in options.allow_web_only:
             in_web = [
@@ -760,7 +816,82 @@ def selftest(config: dict, options, loader_probe) -> list[str]:
         mutated[af_target]["allow_failure"] = True
         expect(mutated, r"allow_failure is truthy", f"allow_failure on publish job {af_target}")
 
+    # 12. IMPLICIT allow_failure: a publish lane that is manual via the
+    # JOB-LEVEL `when` and carries no `allow_failure` key. GitLab defaults that
+    # to allow_failure: true, so it cannot block the pipeline — but an
+    # explicit-key-only check passes it (the defect this case exists for). It is
+    # built as a self-contained fixture rather than mutated out of the repo's
+    # own pipeline, because the negative control must be a config that really
+    # passes every other assertion: `when: manual` at job level is only legal
+    # for a job whose `only:`/`rules:` already limits it to the tag pipelines.
+    fixture_options = copy.copy(options)
+    fixture_options.guard = "verify_deploy_gating"
+    fixture_options.allow_tag_publish = ["publish_tag"]
+    fixture_options.allow_web_only = []
+    fixture_options.allow_nonpublish = []
+
+    explicit = _implicit_manual_fixture(allow_failure_line="  allow_failure: false")
+    control_errors = check(explicit, fixture_options)
+    if control_errors:
+        problems.append(
+            f"selftest: implicit-manual control (explicit allow_failure: false) does not pass: "
+            f"{control_errors[0]}"
+        )
+    implicit = _implicit_manual_fixture(allow_failure_line="")
+    implicit_errors = check(implicit, fixture_options)
+    if not implicit_errors:
+        problems.append(
+            "selftest: job-level `when: manual` with no allow_failure was not rejected "
+            "(implicit allow_failure: true went unseen)"
+        )
+    elif not any("implicit via job-level `when: manual`" in err for err in implicit_errors):
+        problems.append(
+            f"selftest: implicit job-level manual rejected for the wrong reason: {implicit_errors[0]}"
+        )
+    # The tag-only lane takes its own branch in `check()`, which returns before
+    # `check_guard` runs. That lane must demand the explicit `allow_failure:
+    # false` too, or the sanctioned path would bypass the effective-value check.
+    elif not any("tag-only release lane must carry an explicit `allow_failure: false`" in err
+                 for err in implicit_errors):
+        problems.append(
+            "selftest: implicit job-level manual was rejected, but not by the tag-only-lane "
+            f"requirement: {implicit_errors[0]}"
+        )
+
     return problems
+
+
+def _implicit_manual_fixture(allow_failure_line: str) -> dict:
+    """A minimal, otherwise-clean pipeline with a tag-only manual publish lane.
+
+    `allow_failure_line` is emitted verbatim under the publish job (indented two
+    spaces, no leading newline) or omitted when empty. The lane is manual at JOB
+    level with `only: [tags]` — exactly the oesterling `sdk-publish` shape.
+    """
+    lines = [
+        "workflow:",
+        "  rules:",
+        '    - if: \'$CI_PIPELINE_SOURCE == "push"\'',
+        "stages:",
+        "  - test",
+        "  - deploy",
+        "verify_deploy_gating:",
+        "  stage: test",
+        "  script:",
+        "    - python3 scripts/ci/deploy-gating-matrix.py",
+        "  rules:",
+        '    - if: \'$CI_PIPELINE_SOURCE == "push"\'',
+        "publish_tag:",
+        "  stage: deploy",
+        "  script:",
+        "    - docker push registry.example/oelite/app:$CI_COMMIT_TAG",
+        "  only:",
+        "    - tags",
+        "  when: manual",
+    ]
+    if allow_failure_line:
+        lines.append(allow_failure_line)
+    return yaml.load("\n".join(lines) + "\n", Loader=Loader) or {}
 
 
 def loader_probe() -> list[str]:

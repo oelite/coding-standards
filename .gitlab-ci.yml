@@ -320,6 +320,37 @@ gate-regression:
   timeout: 12m
   interruptible: true
 
+# Deploy-gating guard self-tests (#264/#266). Two suites that previously ran
+# only by hand:
+#   * test-check-matrix-sync.sh — the census must refuse every "measured
+#     nothing, reported success" shape (#264). Offline: builds throwaway git
+#     repositories under $TMPDIR, never touches a real workspace.
+#   * --selftest — re-introduces each historical guard-bypass shape (including
+#     the implicit `allow_failure: true` a job-level `when: manual` carries) and
+#     asserts the checker rejects it with the named reason. Run against
+#     scripts/ci/selftest-pipeline.yml, not this repo's own .gitlab-ci.yml:
+#     coding-standards publishes nothing, so the checker refuses that file with
+#     "no deploy/publish job detected" — correctly — and cannot self-test on it.
+# Plus the pin check: the .sha256 claim is only a claim while something verifies
+# it. Both suites are hermetic (no network, no credentials, no Docker stack).
+# Measured 4.9s total (sync suite 4.6s, selftest 0.3s); cap 5m.
+matrix-sync-regression:
+  stage: test
+  image: alpine:3.20
+  # Serialize get_sources with all other jobs/pipelines of this project (#168).
+  resource_group: git-template-build-lock
+  before_script:
+    - apk add --no-cache git bash zsh python3 py3-yaml
+  script:
+    - zsh scripts/tests/test-check-matrix-sync.sh
+    - python3 scripts/ci/deploy-gating-matrix.py --require scripts/ci/selftest-pipeline.yml --allow-tag-publish publish_sdk --allow-web-only rollback_app --selftest
+    - sha256sum -c scripts/ci/deploy-gating-matrix.sha256
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+  timeout: 5m
+  interruptible: true
+
 # Doc/secret scanners. Measured ~21s total (session-secret scan 8.5s,
 # closing-keyword unit tests 4.2s, scanner shell suite 3.4s); cap 5m.
 scanners-regression:
