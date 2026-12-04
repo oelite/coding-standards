@@ -229,6 +229,28 @@ else
   print -r -- "$OUT" | tail -4
 fi
 
+# 11. A copy whose file is ABSENT on one RESOLVING ref (present on the others) must
+#     exit 2 and be named absent-on-a-ref, never a silent success: a commit could
+#     otherwise delete the file on one ref to evade comparison (the #264 shape one
+#     level down; Grace note 161372).
+WS5="$TMP/ws5"
+build_workspace "$WS5"
+repo5="$WS5/helios/core"
+git -C "$repo5" checkout -q -b tmp-del
+git -C "$repo5" rm -q scripts/ci/deploy-gating-matrix.py
+git -C "$repo5" -c user.email=t@phanes.ltd -c user.name=t commit -qm "del copy"
+del_head="$(git -C "$repo5" rev-parse HEAD)"
+git -C "$repo5" update-ref refs/remotes/origin/uat "$del_head"
+run_checker "$WS5" "$CANON_A"
+if [ "$RC" -eq 2 ] \
+   && print -r -- "$OUT" | grep -q "helios/core.*origin/uat.*absent" \
+   && print -r -- "$OUT" | grep -q "absent on a resolving ref"; then
+  pass "a copy absent on one resolving ref exits 2 (cannot prove), not a silent success"
+else
+  fail "a copy absent on one resolving ref should exit 2 and name it absent (rc=$RC)"
+  print -r -- "$OUT" | grep -E 'helios/core|measured|RESULT' | tail -4
+fi
+
 print ""
 print "  $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

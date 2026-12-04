@@ -157,15 +157,38 @@ The check now computes the effective value (`effective_allow_failure()`):
 
 | shape | effective `allow_failure` | verdict |
 |---|---|---|
-| `allow_failure: true` (or `"yes"`, `1`, …) | true | **rejected**, names the explicit key |
-| job-level `when: manual`, no `allow_failure` key | true | **rejected**, names the implicit default |
-| job-level `when: manual` + explicit `allow_failure: false` | false | accepted |
-| `rules:` with `when: manual`, no explicit `allow_failure` | false | accepted (rules-level manual defaults to false) |
+| `allow_failure: true` (or `"yes"`, `1`, …) at job level | true | **rejected**, names the explicit key |
+| job-level `when: manual`, no `allow_failure` key, no `rules:` | true | **rejected**, names the implicit default |
+| job-level `when: manual` + explicit `allow_failure: false`, no `rules:` | false | accepted |
+| `rules:` with `when: manual` (from the rule itself), no explicit `allow_failure` | false | accepted (rules-level manual defaults to false) |
+| **job-level `when: manual` + a matching rule that omits `when`** | **true** | **rejected**, names the rule-level inheritance (`implicit-rule`) |
+| job-level `allow_failure: true` + a matching rule with `allow_failure: false` | false | accepted (rule-level key overrides job level) |
+| a matching rule with `allow_failure: true` | true | **rejected**, names the rule-level key |
+| a `when: never` rule before the matching rule | — | skipped (cannot match); the next matching rule decides |
 
-Inference from a job-level `when` is skipped entirely when the spec carries
-`rules:`, because a matched rule decides both `when` and `allow_failure` and the
-job-level key is then overridden — inferring from it would invent a leak GitLab
-does not have.
+The model iterates the `rules:` list rather than skipping it. GitLab semantics
+(confirmed against the CI YAML reference):
+
+- **A rule that matches and omits `when` inherits the job-level `when`** (which
+  defaults to `on_success`). So a job-level `when: manual` stays manual through
+  `rules:` and keeps the `allow_failure: true` default — a `rules:` entry does
+  **not** by itself make the job safe. This is the `implicit-rule` shape Grace
+  found live on `uranus/origin-auth` (`deploy:origin-auth:production`,
+  `rollback:origin-auth:*`): job-level `when: manual`, `rules:` present, no
+  `allow_failure` — previously waved through by the "skip when `rules:`" shortcut,
+  now flagged.
+- **A rule's own `when: manual` defaults `allow_failure` to false** — the opposite
+  of the job-level default — so it is accepted unless the rule says
+  `allow_failure: true`.
+- **A rule-level `allow_failure` overrides the job-level one** and applies only
+  when that rule triggers the job.
+- **Rules are evaluated in order; the first match wins.** A `when: never` rule
+  cannot match and is skipped, so the model looks past it to the next rule.
+
+Because any potentially-matching rule that yields a truthy effective
+`allow_failure` makes the result truthy, the check **fails closed**: a malformed
+`rules:` entry (not a mapping) is rejected as `indeterminate` rather than passed,
+since an unproven gate is not a gate.
 
 **Consequence for every vendored copy:** a correctly-gated tag-only lane must
 carry an explicit `allow_failure: false`. `helios/oesterling`'s `sdk-publish`

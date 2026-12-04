@@ -59,8 +59,11 @@ else inspects them (helios/nexus#266): the guard job must not carry a truthy
 *effective* `allow_failure`, and neither may any deploy/publish job — a control
 that can fail without blocking the pipeline does not control anything. "Effective"
 matters: GitLab defaults a job-level `when: manual` to `allow_failure: true`, so
-the check reads the default, not only the explicit key (a rule-level manual
-defaults to false, and is judged only by its explicit `allow_failure`).
+the check reads the default, not only the explicit key. A matching `rules:` entry
+that omits `when` inherits the job-level `when`, so a job-level `manual` stays
+manual (and keeps the true default) even through `rules:`; a `when: manual` that
+comes from the rule itself defaults to false. Rules are evaluated in order and a
+rule-level `allow_failure` overrides the job-level one.
 """
 
 from __future__ import annotations
@@ -391,26 +394,70 @@ def _truthy(value) -> bool:
 def effective_allow_failure(spec: dict) -> tuple[bool, str]:
     """Whether GitLab would let this job fail without blocking the pipeline.
 
-    Returns `(truthy, reason)` with reason in `{"explicit", "implicit", ""}`.
+    Returns `(truthy, reason)` with reason in `{"explicit", "implicit", "rule-explicit",
+    "implicit-rule", ""}`.
 
     Reading only the `allow_failure` key is a hole, not a strictness: GitLab's
     default is **true** for a job that is manual via the JOB-LEVEL `when`
     (the oesterling `sdk-publish` shape: `only: [tags]` + `when: manual`), so a
     manual release lane with no `allow_failure` key is "cannot block" while an
-    explicit-key-only check passes it. The default is **false** for a manual
-    job created by a `rules:` entry, so a rule's `when: manual` is deliberately
-    NOT an implicit truthy — `rules:` shapes are only judged by their explicit
-    `allow_failure`. That is also why inference is skipped entirely when the
-    spec carries `rules:`: there the matching rule decides `when` and
-    `allow_failure` (job-level `when` is overridden by rules), so inferring
-    from a job-level key would invent a leak GitLab does not have.
+    explicit-key-only check passes it.
+
+    The default is **false** for a manual job created by a `rules:` entry, so a
+    rule's `when: manual` is deliberately NOT an implicit truthy — `rules:` shapes
+    are only judged by their explicit `allow_failure`. That is also why inference
+    from a job-level key is skipped entirely when the spec carries `rules:`:
+    there the matching rule decides `when` and `allow_failure` (job-level `when`
+    is overridden by rules), so inferring from it would invent a leak GitLab does
+    not have.
+
+    The model: for each potentially-matching rule (i.e. not `when: never`), compute
+    effective `allow_failure`. A matching rule that omits `when` inherits the
+    job-level `when`; if that is `manual`, allow_failure defaults true and is
+    flagged. A rules-level `when: manual` defaults allow_failure to false and is
+    deliberately not flagged. If any potentially-matching rule yields a truthy
+    effective value, we fail closed and flag it.
     """
-    if "allow_failure" in spec:
-        if _truthy(spec["allow_failure"]):
-            return True, "explicit"
-        return False, ""
-    if "rules" not in spec and str(spec.get("when", "")).strip().lower() == "manual":
-        return True, "implicit"
+    job_when = str(spec.get("when", "")).strip().lower() or "on_success"
+    job_af_present = "allow_failure" in spec
+    job_af = _truthy(spec.get("allow_failure")) if job_af_present else False
+
+    rules = spec.get("rules")
+    if not rules:
+        if job_af_present:
+            return (True, "explicit") if job_af else (False, "")
+        return (True, "implicit") if job_when == "manual" else (False, "")
+
+    # rules present: consider each rule that can match (when != never).
+    # Fail closed: if any potentially-matching rule yields truthy effective allow_failure,
+    # flag it.
+    for rule in rules:
+        if not isinstance(rule, dict):
+            # malformed rule — fail closed
+            return True, "indeterminate"
+        rule_when_raw = rule.get("when")
+        if rule_when_raw is not None and str(rule_when_raw).strip().lower() == "never":
+            continue  # cannot match
+        # effective when for this rule: rule's own when, else job-level default
+        eff_when = str(rule_when_raw).strip().lower() if rule_when_raw is not None else job_when
+
+        if "allow_failure" in rule:
+            if _truthy(rule["allow_failure"]):
+                return True, "rule-explicit"
+            # explicit false on the rule: safe for this rule
+            continue
+        if job_af_present:
+            # job-level allow_failure is the default; a matching rule that omits
+            # allow_failure inherits it.
+            if job_af:
+                return True, "explicit"
+            continue  # job-level false applies, and no rule override here
+        # no allow_failure anywhere: default truthy only for job-level manual
+        # inherited by a rule that omits `when` (rule_when_raw is None).
+        if rule_when_raw is None and job_when == "manual":
+            return True, "implicit-rule"
+        # rules-level `when: manual` defaults allow_failure to false;
+        # any other non-manual when is not a manual job.
     return False, ""
 
 
@@ -424,6 +471,25 @@ def _allow_failure_error(name: str, spec: dict, role: str) -> str | None:
             f"with no explicit allow_failure) — GitLab defaults a job-level manual job to "
             f"allow_failure: true, so {role} cannot block the pipeline; add an explicit "
             f"`allow_failure: false` (nexus#266)"
+        )
+    if reason == "implicit-rule":
+        return (
+            f"{name}: effective allow_failure is truthy (implicit: job-level `when: manual` "
+            f"is inherited by a matching rule that omits `when`, and a manual job defaults "
+            f"to allow_failure: true) — {role} that cannot block the pipeline does not gate "
+            f"anything; set an explicit `allow_failure: false` on that rule (or at job level), "
+            f"or give the rule its own non-manual `when` (nexus#266)"
+        )
+    if reason == "indeterminate":
+        return (
+            f"{name}: cannot determine the effective allow_failure statically (malformed "
+            f"`rules:` entry) — failing closed, because an unproven gate is not a gate; "
+            f"fix the `rules:` shape (nexus#266)"
+        )
+    if reason == "rule-explicit":
+        return (
+            f"{name}: a matching rule sets allow_failure truthy — {role} "
+            f"that can fail without blocking the pipeline does not gate anything (nexus#266)"
         )
     return (
         f"{name}: allow_failure is truthy ({spec.get('allow_failure')!r}) — {role} "
@@ -857,6 +923,76 @@ def selftest(config: dict, options, loader_probe) -> list[str]:
             "selftest: implicit job-level manual was rejected, but not by the tag-only-lane "
             f"requirement: {implicit_errors[0]}"
         )
+
+    # 13. rules-level inheritance of a JOB-LEVEL `when: manual` (Grace !282
+    #     note 161372). GitLab: a matching rule that omits `when` inherits the
+    #     job-level `when`; a job-level `manual` then defaults `allow_failure` to
+    #     TRUE and the lane cannot block. A rule's OWN `when: manual` defaults
+    #     allow_failure to FALSE and is deliberately NOT inferred. `when: never`
+    #     never matches; rules are evaluated in order (first match wins), so the
+    #     model must look past an earlier `never` rule.
+    rules_shapes = [
+        (
+            "origin-auth production shape",
+            {"when": "manual", "rules": [{"if": '$CI_COMMIT_BRANCH == "main"'}]},
+            True,
+            "implicit-rule",
+        ),
+        (
+            "rules-level manual only",
+            {"rules": [{"if": '$CI_COMMIT_BRANCH == "main"', "when": "manual"}]},
+            False,
+            "",
+        ),
+        (
+            "job-level manual + rule allow_failure false",
+            {"when": "manual", "rules": [{"if": '$CI_COMMIT_BRANCH == "main"', "allow_failure": False}]},
+            False,
+            "",
+        ),
+        (
+            "never rule before the matching rule",
+            {"when": "manual", "rules": [
+                {"if": '$CI_COMMIT_BRANCH == "main"', "when": "never"},
+                {"if": '$CI_COMMIT_BRANCH == "develop"'},
+            ]},
+            True,
+            "implicit-rule",
+        ),
+        (
+            "job-level allow_failure true overridden by a rule's false",
+            {"allow_failure": True, "rules": [
+                {"if": '$CI_COMMIT_BRANCH == "main"', "allow_failure": False},
+            ]},
+            False,
+            "",
+        ),
+    ]
+    for label, spec, want, want_reason in rules_shapes:
+        got, reason = effective_allow_failure(spec)
+        if got != want or (want and reason != want_reason):
+            problems.append(
+                f"selftest: rules inheritance '{label}' expected ({want}, {want_reason!r}), "
+                f"got ({got}, {reason!r})"
+            )
+
+    # The same shape end-to-end: a branch deploy job that is manual at JOB level
+    # with a matching rule that omits `when` must be rejected with the
+    # implicit-rule message, not pass as clean.
+    mutated = copy.deepcopy(config)
+    for item in job_chain(mutated, "deploy_app"):
+        mutated[item].pop("rules", None)
+        mutated[item].pop("allow_failure", None)
+        mutated[item].pop("when", None)
+    mutated["deploy_app"]["when"] = "manual"
+    mutated["deploy_app"]["rules"] = [
+        {"if": '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'},
+    ]
+    expect(
+        mutated,
+        r"implicit: job-level `when: manual` is inherited by a matching rule",
+        "origin-auth production shape rejected end-to-end",
+    )
 
     return problems
 

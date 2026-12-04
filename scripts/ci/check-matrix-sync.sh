@@ -234,7 +234,7 @@ if [ "$compared" -eq 0 ]; then
   echo "RESULT [FAIL]: no copy was read — the invariant was not tested, so it is not satisfied."
   exit 2
 fi
-if [ "$refs_unresolved" -ne 0 ] || [ "$unreadable" -ne 0 ] || [ "$uncloned" -ne 0 ] || [ "$notfound" -ne 0 ]; then
+if [ "$refs_unresolved" -ne 0 ] || [ "$unreadable" -ne 0 ] || [ "$uncloned" -ne 0 ] || [ "$notfound" -ne 0 ] || [ "$absent" -ne 0 ]; then
   echo "RESULT [PARTIAL]: $matched of $compared compared copies match, but the census is incomplete:"
   if [ "$refs_unresolved" -ne 0 ]; then
     echo "        $refs_unresolved ref(s) did not resolve and are not on the known-absent"
@@ -248,6 +248,11 @@ if [ "$refs_unresolved" -ne 0 ] || [ "$unreadable" -ne 0 ] || [ "$uncloned" -ne 
   fi
   if [ "$notfound" -ne 0 ]; then
     echo "        $notfound repository(ies) carry no checker at all."
+  fi
+  if [ "$absent" -ne 0 ]; then
+    echo "        $absent copy(ies) are absent on a resolving ref where others carry the"
+    echo "        file; a snapshot cannot tell 'not yet promoted' from 'deleted', so the"
+    echo "        invariant is unproven here, not satisfied."
   fi
   if [ "$refs_known_absent" -ne 0 ]; then
     echo "        $refs_known_absent ref(s) were skipped as known-absent by policy:"
