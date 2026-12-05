@@ -4966,6 +4966,63 @@ else
   fail "S21 got: $OUT"
 fi
 
+# S22 — FIRE: two-level extends chain with the BASE template EARLIER in the
+# file than the deploy job (the natural layout). A single file-order pass
+# never reaches back to the base — propagation must run to a fixpoint.
+ci265_s22="$TMPROOT/ci265-s22.yml"
+cat > "$ci265_s22" <<'YMLS22'
+shared_steps:
+  script:
+    - echo shared v2
+
+mid_tier:
+  extends: shared_steps
+  script:
+    - echo mid
+
+deploy_prod:
+  extends: mid_tier
+  stage: deploy
+  script:
+    - make bundle
+YMLS22
+ci265_changes="$(ci_changes_fixture $'@@ -1,3 +1,3 @@\n shared_steps:\n   script:\n-    - echo shared\n+    - echo shared v2\n')"
+ci_new_fixture="$ci265_s22"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: shared_steps'* ]]; then
+  pass "S22 two-level extends chain, base first: base-template edit fires (fixpoint)"
+else
+  fail "S22 got: $OUT"
+fi
+
+# S23 — SAFE: the same chain extended only by a NON-deploy job — no blanket.
+ci265_s23="$TMPROOT/ci265-s23.yml"
+cat > "$ci265_s23" <<'YMLS23'
+shared_steps:
+  script:
+    - echo shared v2
+
+mid_tier:
+  extends: shared_steps
+  script:
+    - echo mid
+
+lint_job:
+  extends: mid_tier
+  stage: test
+  script:
+    - make lint
+YMLS23
+ci265_changes="$(ci_changes_fixture $'@@ -1,3 +1,3 @@\n shared_steps:\n   script:\n-    - echo shared\n+    - echo shared v2\n')"
+ci_new_fixture="$ci265_s23"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'rule security-path matched'* ]]; then
+  pass "S23 two-level chain extended only by a non-deploy job: stays safe"
+else
+  fail "S23 got: $OUT"
+fi
+
 changes_fixture=""
 ci_new_fixture=""
 

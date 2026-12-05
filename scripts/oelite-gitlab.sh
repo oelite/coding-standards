@@ -7732,11 +7732,20 @@ def ci_change_security(changes, ci_new_path):
     # Templates that a deploy-sensitive job `extends:` inherit that job's
     # deploy semantics (E5): a change inside such a template can move the
     # deploy lane even though the template itself carries no deploy marker.
-    for name, a, b, hdr in spans:
-        if name not in sensitive_names:
-            continue
-        for target in _ci_extends_targets([hdr] + lines[a:b]):
-            sensitive_names.add(target)
+    # Propagate to a FIXPOINT (N2, Maya note 163934): the natural layout
+    # `shared_steps <- mid_tier <- deploy_prod` puts the base template EARLIER
+    # in the file than the deploy job, so a single pass in file order marks
+    # mid_tier but never reaches back to shared_steps.
+    changed = True
+    while changed:
+        changed = False
+        for name, a, b, hdr in spans:
+            if name not in sensitive_names:
+                continue
+            for target in _ci_extends_targets([hdr] + lines[a:b]):
+                if target not in sensitive_names:
+                    sensitive_names.add(target)
+                    changed = True
 
     # Walk the unified diff, tracking the new-side line number of context/added
     # lines (and the insertion point of removed lines).
