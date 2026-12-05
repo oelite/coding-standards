@@ -356,6 +356,68 @@ fi
 unset -f api_post
 
 # ────────────────────────────────────────────────────────────────────
+# #259: mr-create refuses a second OPEN MR that references the same issue,
+# unless --allow-parallel-mr "<reason>" is given (recorded in the description).
+print "\nTEST 15b (#259): mr-create duplicate-issue preflight + --allow-parallel-mr"
+MR259_POST_DATA="$TMPROOT/mr259-post-data.txt"; : > "$MR259_POST_DATA"
+api_get() {
+  _API_HEADERS=""
+  case "${1:-}" in
+    *merge_requests*state=opened*)
+      _API_STATUS=200; _API_RESPONSE="$MR259_OPEN_MRS" ;;
+    *)
+      _API_STATUS=404; _API_RESPONSE='{}' ;;
+  esac
+}
+api_post() { _API_STATUS=201; _API_RESPONSE='{"iid":999,"web_url":"https://code.phanes.ltd/oelite/x/-/merge_requests/999"}'; print -r -- "$3" > "$MR259_POST_DATA"; }
+
+# A) conflict, no override → refuse, no POST
+MR259_OPEN_MRS='[{"iid":7,"title":"existing #259 work","description":"Refs #259"}]'
+: > "$MR259_POST_DATA"
+RC=0
+OUT="$(cmd_mr_create oelite/x ethan feature/a develop "title #259" "desc" 2>&1)" || RC=$?
+if [[ ${RC:-0} -ne 0 && "$OUT" == *'OPEN MR already references the same issue'* && "$OUT" == *'!7(#259)'* && ! -s "$MR259_POST_DATA" ]]; then
+  pass "conflict without override refuses and never POSTs"
+else
+  fail "conflict-without-override wrong (rc=$RC): $OUT"
+fi
+
+# B) conflict + override → POST, description records the parallel marker
+: > "$MR259_POST_DATA"
+RC=0
+OUT="$(cmd_mr_create oelite/x ethan feature/a develop "title #259" "desc" --allow-parallel-mr "split delivery" 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && -s "$MR259_POST_DATA" && "$(cat "$MR259_POST_DATA")" == *'[parallel-mr #259]'* && "$(cat "$MR259_POST_DATA")" == *'split delivery'* ]]; then
+  pass "override permits the MR and records the reason"
+else
+  fail "override path wrong (rc=$RC): $OUT"
+fi
+
+# C) no conflict → created normally
+MR259_OPEN_MRS='[{"iid":8,"title":"unrelated","description":"Refs #200"}]'
+: > "$MR259_POST_DATA"
+RC=0
+OUT="$(cmd_mr_create oelite/x ethan feature/a develop "title #259" "desc" 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && -s "$MR259_POST_DATA" && "$OUT" == *'IID:    !999'* ]]; then
+  pass "no conflict creates the MR"
+else
+  fail "no-conflict path wrong (rc=$RC): $OUT"
+fi
+
+# D) preflight read failure → fail closed, no POST
+api_get() { _API_HEADERS=""; _API_STATUS=500; _API_RESPONSE='{}'; }
+: > "$MR259_POST_DATA"
+RC=0
+OUT="$(cmd_mr_create oelite/x ethan feature/a develop "title #259" "desc" 2>&1)" || RC=$?
+if [[ ${RC:-0} -ne 0 && "$OUT" == *'failed to read open MRs'* && ! -s "$MR259_POST_DATA" ]]; then
+  pass "preflight read failure fails closed (no POST)"
+else
+  fail "preflight-failure path wrong (rc=$RC): $OUT"
+fi
+
+unset -f api_get api_post 2>/dev/null || true
+api_get() { _API_STATUS=500; _API_RESPONSE='{}'; }
+
+# ────────────────────────────────────────────────────────────────────
 # #114 method, endpoint, and error assertions run with the #166 fixture below.
 
 print "\nTEST 20 (#131): upstream verification refuses protected tracking"

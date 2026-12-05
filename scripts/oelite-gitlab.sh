@@ -3300,12 +3300,104 @@ cmd_mr_create_impl() {
   local source_branch="$3"
   local target_branch="$4"
   local title="$5"
-  local description="${6:-}"
+  shift 5
+
+  # #259: optional --allow-parallel-mr "<reason>" override. Any non-flag token
+  # left over is the (optional) description, matching the legacy positional API.
+  local description="" allow_parallel=0 parallel_reason="" _arg
+  while (( $# )); do
+    _arg="$1"
+    case "$_arg" in
+      --allow-parallel-mr)
+        allow_parallel=1; shift
+        if (( $# )); then parallel_reason="$1"; shift; fi ;;
+      *)
+        if [[ -z "$description" ]]; then description="$_arg"; fi
+        shift ;;
+    esac
+  done
 
   validate_agent "$agent" || return 1
 
   local encoded_path
   encoded_path=$(url_encode_path "$project_path")
+
+  local pat
+  pat=$(get_pat "$agent")
+
+  # ── #259: refuse a second OPEN MR that references the same issue ──
+  # Extract the issue references (#<iid>) from the NEW title/description; if
+  # none, there is nothing to guard. Fetch the OPEN MR list with the canonical
+  # fail-closed paginated fetcher (audit_fetch_paginated / audit_concat_pages,
+  # the same primitive issue-audit uses) and refuse when an existing open MR
+  # references the same issue, unless the caller explicitly overrides with a
+  # stated reason (recorded in the MR description).
+  local new_refs
+  new_refs=$(python3 -c '
+import re, sys
+text = "\n".join(sys.argv[1:])
+print(" ".join(str(r) for r in sorted({int(m.group(1)) for m in re.finditer(r"#(\d+)\b", text)})))
+' "$title" "$description")
+  if [[ -n "$new_refs" ]]; then
+    local pre_dir pre_result="" pre_rc=0
+    if ! pre_dir=$(mktemp -d); then
+      echo "[ERROR] mr-create preflight: cannot create temp dir; refusing (fail closed, #259)." >&2
+      return 1
+    fi
+    pre_result=$(audit_fetch_paginated "/projects/$encoded_path/merge_requests?scope=all&state=opened" "$pat" "$pre_dir") || pre_rc=$?
+    if (( pre_rc != 0 )); then
+      echo "[ERROR] mr-create preflight: failed to read open MRs (${pre_result:-transport error}); refusing (fail closed, #259)." >&2
+      rm -rf "$pre_dir"
+      return 1
+    fi
+    local _pages _total _overflow
+    read -r _pages _total _overflow <<< "$pre_result"
+    if [[ "${_overflow:-0}" != "0" ]]; then
+      echo "[ERROR] mr-create preflight: open-MR list too large to read completely; refusing (fail closed, #259)." >&2
+      rm -rf "$pre_dir"
+      return 1
+    fi
+    local open_mrs_json
+    if ! open_mrs_json=$(audit_concat_pages "$pre_dir"/page-*.json); then
+      echo "[ERROR] mr-create preflight: malformed open-MR response; refusing (fail closed, #259)." >&2
+      rm -rf "$pre_dir"
+      return 1
+    fi
+    rm -rf "$pre_dir"
+    local conflicts
+    if ! conflicts=$(python3 -c '
+import json, re, sys
+new = {int(x) for x in sys.argv[1].split()}
+try:
+    mrs = json.loads(sys.argv[2])
+except Exception:
+    sys.exit(7)
+if not isinstance(mrs, list):
+    sys.exit(7)
+out = []
+for mr in mrs:
+    if not isinstance(mr, dict):
+        continue
+    text = (mr.get("title") or "") + "\n" + (mr.get("description") or "")
+    refs = {int(m.group(1)) for m in re.finditer(r"#(\d+)\b", text)}
+    inter = refs & new
+    if inter:
+        out.append("!%s(#%s)" % (mr.get("iid"), ",#".join(str(i) for i in sorted(inter))))
+print("; ".join(out))
+' "$new_refs" "$open_mrs_json"); then
+      echo "[ERROR] mr-create preflight: conflict scan failed; refusing (fail closed, #259)." >&2
+      return 1
+    fi
+    if [[ -n "$conflicts" && $allow_parallel -ne 1 ]]; then
+      echo "[ERROR] mr-create: an OPEN MR already references the same issue ($conflicts)." >&2
+      echo "        A second parallel delivery on one issue must be deliberate (#259)." >&2
+      echo "        Re-run with: --allow-parallel-mr \"<reason>\"  (the reason is recorded in the MR description)." >&2
+      return 1
+    fi
+    if [[ -n "$conflicts" && $allow_parallel -eq 1 ]]; then
+      description="${description}${description:+$'\n\n'}[parallel-mr #259] Overlaps open MR(s) $conflicts — reason: ${parallel_reason:-<unspecified>}"
+    fi
+  fi
 
   local data
   data=$(python3 -c "
@@ -3323,8 +3415,6 @@ if desc:
 print(json.dumps(mr))
 ")
 
-  local pat
-  pat=$(get_pat "$agent")
   api_post "/projects/$encoded_path/merge_requests" "$pat" "$data"
 
   if [[ "$_API_STATUS" == "201" ]]; then
