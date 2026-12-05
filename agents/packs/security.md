@@ -76,6 +76,7 @@ Review REQUIRED when ANY apply:
 - [ ] Crypto parameters meet standard
 - [ ] Container scan passes (Trivy in origin-auth)
 - [ ] All auth/security code reviewed by Maya
+- [ ] **Tree-state evidence (#283, §7.2.2)**: any pasted security test/scan output MUST be accompanied by `git -C <review-checkout> rev-parse HEAD` (must equal the reviewed SHA) and `git -C <review-checkout> status --porcelain` (must be empty) — prefer an isolated checkout at the reviewed SHA, never the author's dirty worktree.
 
 ## Handoff Target
 - Grace (code review) → Olivia (testing) → Ethan (deploy + scan) → Isabella (docs + biz validation)

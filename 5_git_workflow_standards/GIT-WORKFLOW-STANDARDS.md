@@ -1059,6 +1059,52 @@ Cited-Rules: BR-24-003, BR-24-049
 | Head commit carries no citations and description is truncated | Gate silently omits citations — reviewer MUST reject the MR and require a `Cited-Rules:` head-commit trailer |
 | Repo has no citation-validation CI gate | Pattern is recommended hygiene but not enforced |
 
+### 7.2.2 Review-Time Tree-State Evidence (#283)
+
+> **Mandatory for every review that pastes command output as evidence.** A
+> reviewer must record the tree state behind any pasted result, because reviewers
+> test from a checkout of the MR branch and that checkout can be contaminated by
+> the author's uncommitted work if it shares the author's worktree.
+
+**The hazard (#283, origin-auth !1563).** Reviewers historically tested from the
+**author's** worktree (`.worktrees/<author>-<iid>`), so a green or red suite
+result could measure the author's uncommitted work-in-progress rather than the
+reviewed head — false evidence in either direction — and the ad-hoc mitigation
+(moving the author's dirty files aside and restoring them) risked destroying work
+that existed nowhere else.
+
+**Rule (Option B — the mandatory minimum).** For every review note that carries
+pasted command output, the reviewer MUST also paste:
+
+```bash
+git -C <review-checkout> rev-parse HEAD     # must equal the reviewed SHA on the MR
+git -C <review-checkout> status --porcelain # MUST be empty (clean tree)
+```
+
+A non-empty `status --porcelain` means the result is **not** attributable to the
+reviewed head — re-run from a clean tree at the reviewed SHA before posting.
+
+**Preferred (Option C — where the platform allows).** Run the review from an
+**isolated checkout at the reviewed SHA**, not the author's worktree:
+
+```bash
+git worktree add --detach /tmp/review-<iid> <reviewed-sha>
+# ... run the suite in /tmp/review-<iid> ...
+```
+
+This removes the contamination hazard and the destruction risk entirely. The
+reviewer's own `.worktrees/<reviewer>-<iid>` created at the branch head is an
+acceptable isolated checkout provided `status --porcelain` is empty at test time.
+Never test in the author's worktree while it is dirty.
+
+**Author responsibility (Option A).** The MR author pushes the reviewed head and
+leaves the worktree clean during the review window (`git status --porcelain`
+empty at review request time). A dirty author worktree is not a valid review
+target.
+
+This section is the **single source of truth**; reviewer packs reference it and
+MUST NOT restate it differently.
+
 ### 7.3 Approvals
 
 - Reviewers approve via `scripts/oelite-gitlab.sh mr-approve` using their own PAT.
