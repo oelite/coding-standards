@@ -152,8 +152,9 @@ check "RabbitMQ node (Erlang diagnostics)" "docker exec oelite-rabbitmq rabbitmq
 
 # RabbitMQ memory watermark (#290). The broker must alarm and BLOCK publishers
 # before the 2g cgroup OOM-kills it (SIGKILL, exit 137). An absolute watermark
-# below mem_limit is set in docker-compose.shared.yml; prove the running broker
-# agrees, because a container booted before that change (or a host-derived
+# below mem_limit is set by the conf.d drop-in
+# infrastructure/oelite-stack/rabbitmq/20-memory-watermark.conf; prove the running
+# broker agrees, because a container booted before that change (or a host-derived
 # watermark) reports a limit far above the cap. Unverifiable evidence warns
 # rather than passing silently.
 rabbit_cap="$(docker inspect -f '{{.HostConfig.Memory}}' oelite-rabbitmq 2>/dev/null || true)"
