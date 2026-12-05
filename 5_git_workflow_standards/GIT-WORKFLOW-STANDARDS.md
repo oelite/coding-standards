@@ -115,7 +115,7 @@ Without issue-first enforcement:
 |----------|--------|
 | Agent asked to start a task with no issue | STOP. Ask Emma to create the issue via `issue-create` using `ISSUE-MR-TEMPLATES.md` |
 | Issue exists but doesn't meet Definition of Ready | STOP. Ask Emma to elaborate before proceeding |
-| MR submitted with no `Closes #<issue>` reference | Reviewer MUST reject and request issue linkage |
+| MR submitted with no `Refs #<issue>` reference | Reviewer MUST reject and request issue linkage |
 | Issue created but not yet assigned | Do not start work — wait for Emma to assign via `issue-assign` |
 
 ```bash
@@ -404,6 +404,16 @@ GitLab authenticates a **token**, not a person, and the wrapper holds all twelve
 - **Scope limitation (not AC1-complete).** Issue #254 AC1 as written asks the wrapper to refuse a cross-identity attempt before any API call. The wrapper **cannot verify a caller's real identity**: any process that holds another identity's PAT can act as that identity. What it does enforce is that named reviewers other than the MR author consent, that non-emma merges are refused, and that every attempt (including a refused one) is durably recorded with the claimed identity and session. Impersonation is therefore visible and attributable after the fact — not prevented. Do not describe this as identity verification.
 - **Cross-references.** Incident records: apex `!679` note 141428, apex `!680` note 142419, issue #254 notes 142434/142659.
 
+### 1.9.14 Dispatch briefs must specify the verdict token form (#273)
+
+A review dispatch that bans verdict vocabulary without prescribing the verdict LINE makes a reviewer's refusal invisible to the gate. This happened on !297: a brief banned the words "withheld, hold, pass, approved, …" and told reviewers to "state the objection above the line and end with the same SHA" — so a correct, well-evidenced objection (note 150587) carried no recognised token and was **inert prose**: the gate read `Approvals: recorded (2 recorded, exact-head)` with no verdict deficit and treated the MR as one green pipeline from merge-ready.
+
+**Every review dispatch MUST contain this instruction verbatim (or stricter):**
+
+> The **last line** is exactly one of `PASS at <40-hex>` or `HOLD at <40-hex>`, with nothing after it. The token appears **only** on that line. The body must contain no verdict vocabulary — no "withheld", "approved", "not approved", "no approval", "holders", "no verdict".
+
+The distinction a brief must preserve: **prose must not carry tokens; the verdict line must.** Banning the vocabulary without specifying the line is the defect this section prevents. Where a dispatch template is reused, the instruction lives in the template (AGENTS.md § "SUBAGENT DELEGATION RULE"), not in each brief.
+
 ---
 
 ## 2. Team Identity Registry
@@ -564,11 +574,11 @@ scripts/oelite-gitlab.sh issue-create oelite/<family>/<repo> ethan \
 
 # Promote develop → uat
 scripts/oelite-gitlab.sh mr-create oelite/<family>/<repo> ethan develop uat \
-  "[REL-00X] Promote to UAT — sprint N release" "Closes #<release-iid>"
+  "[REL-00X] Promote to UAT — sprint N release" "Refs #<release-iid>"
 
 # After UAT validation recorded, promote uat → main
 scripts/oelite-gitlab.sh mr-create oelite/<family>/<repo> ethan uat main \
-  "[REL-00X] Release sprint N to Production" "Closes #<release-iid>"
+  "[REL-00X] Release sprint N to Production" "Refs #<release-iid>"
 ```
 
 #### Enforcement
@@ -1209,7 +1219,7 @@ scripts/oelite-gitlab.sh issue-audit <project>
 
 This flags:
 - Issues with `Done` label but still in `opened` state → close them
-- Issues where the linked MR (via `Closes #<iid>`) is `merged` but the issue is still `opened` → close them
+- Issues where the linked MR (via `Refs #<iid>`) is `merged` but the issue is still `opened` → close them
 
 **Audit cadence**: At minimum, run after every sprint review. Ideally, run at the end of each work session before closing out the day.
 
@@ -1227,6 +1237,7 @@ This flags:
 - **Object ids are verified, not asserted.** Before citing `MR !N`, `#N`, a note id, a head SHA or a pipeline id, confirm that the object exists **and belongs to the claimed object** (the MR for this branch, the note on this issue, the pipeline on that SHA). An id that resolves to a different object — or to nothing — invalidates the whole report.
 - **Destructive or write operations on shared infrastructure require prior authorization and a complete record.** State the exact command, the exact target (database/collection/rows), the time window, and the audit or transaction reference; delete only rows attributable to your own run, using value-free attribution. A bulk cleanup of unattributable state is a separate authorization decision, never a side effect of a test run. A destructive claim without that record is treated as **not performed**.
 - **Reviewers carry the same obligation.** A reviewer's "I reproduced X", "N tests pass", or "the mutation fails without the fix" is evidence of the same weight as an author's "I delivered X" and carries the same pasted-output requirement. If the reviewer could not reproduce, they say so explicitly and name the environment cause — an honest can't-reproduce record with a substitute proof (for example a synthetic-database deletion proof) is acceptable; an unverified "reproduced" is not.
+- **Reviewer secret-material discipline (#260).** A reviewer MUST NEVER print, `cat`, `echo`, or otherwise surface a secret VALUE while verifying it. Verify secrets by metadata — file mode/ownership (`ls -la` → `0600`), size (`wc -c` / decoded byte count), encoding validity, presence/absence, source resolution — never the value. No `set -x` around secret-handling commands, no secret on a command line or in a URL. If a secret is unavoidably surfaced, redact it in the transcript, disclose the disclosure, and trigger rotation (two-key: add new → deploy → re-encrypt → retire); never paste it into a note or verdict. Refs orion MR !406 / #418 (Maya note 143048), orion#429.
 - **Corrections are withdrawn on the record.** A claim later found false MUST be withdrawn where it was made — edit the note in place where the platform allows, or post a correction note that quotes the retracted claim and the evidence disproving it. Silence, deletion or a quiet replacement does not discharge the obligation.
 - **Enforcement — an unmatched claim is a review defect.** Reviewers MUST verify ids and counts against live state before accepting an evidence note; a claim that does not resolve, or that resolves to another object, is a review defect and the MR/issue does not pass the gate on that claim. The platform cannot automatically distinguish a fabricated number from a real one — the control is the author's duty to paste plus the reviewer's independent check.
 - **Orchestration — dispatch text is an input, not evidence.** A delegated brief may contain stale or incorrect premises (wrong MR/issue pairing, approvals that do not exist, substance that belongs to another MR). Receiving lanes MUST re-derive object identity — MR iid ↔ issue ↔ reviewed head ↔ approvers ↔ pipeline — from live GitLab state before writing any record, and MUST correct the record rather than mirror an incorrect brief. Copying a brief's claim into a merge or closure note makes the error attributable to the copying lane.
@@ -1398,7 +1409,7 @@ Verifies all PATs are present in Keychain and accessible. Run this at the start 
 
 ```bash
 scripts/oelite-gitlab.sh issues oelite/helios/core
-scripts/oelite-gitlab.sh issue-create oelite/helios/core emma "feat: add tenant export" "Closes #7"
+scripts/oelite-gitlab.sh issue-create oelite/helios/core emma "feat: add tenant export" "Refs #7"
 scripts/oelite-gitlab.sh issue-assign oelite/helios/core 42 daniel
 scripts/oelite-gitlab.sh issue-comment oelite/helios/core 42 daniel "Implementation started. Working on token refresh logic."
 ```
@@ -1910,7 +1921,7 @@ Before creating an MR, the agent **MUST** verify every item below. No MR should 
 ### Post-MR Actions
 
 - [ ] MR created targeting `develop` with descriptive title
-- [ ] MR description references the linked issue (`Closes #<issue-iid>`)
+- [ ] MR description references the linked issue with `Refs #<issue-iid>` (never a closing keyword; closure is Emma's explicit `issue-status closed` step after merge verification)
 - [ ] Reviewer assigned based on change type (Grace for backend, Felix for frontend, Maya for security, Marcus for architecture)
 - [ ] Reviewer notified via GitLab
 - [ ] After approval + CI green: MR auto-merges (or manual merge if auto-merge disabled)
@@ -1926,7 +1937,7 @@ Before creating an MR, the agent **MUST** verify every item below. No MR should 
 For `develop → uat` and `uat → main` promotion MRs, Ethan or Emma MUST verify:
 
 - [ ] Source branch is correct: `uat` ← `develop` only, `main` ← `uat` only (§2.1.2 rule 1)
-- [ ] Release issue (REL-XXX) exists and is referenced in the MR (`Closes #<rel-iid>`)
+- [ ] Release issue (REL-XXX) exists and is referenced in the MR with `Refs #<rel-iid>` (never a closing keyword; the release issue closes only via the evidence-gated `issue-status closed` step)
 - [ ] For `develop → uat`: `develop` CI pipeline green on the merge SHA, image tagged with commit SHA in registry
 - [ ] For `uat → main`: UAT soak gate satisfied (§2.1.2 rule 3) — UAT pipeline green, UAT health check passed (`./oelite-stack.sh cluster UAT health`), Olivia sign-off recorded **on the release issue**, Isabella sign-off recorded **on the release issue**
 - [ ] `deploy_uat`/`deploy_prod` jobs exist with branch `rules:` and `environment:` declarations (§2.1.2 rule 2)
