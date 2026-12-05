@@ -183,6 +183,15 @@ print("AUTH_RESULT=" + JSON.stringify(authResult));' 2>/dev/null); then
   printf '%s' "$result" | grep -qE '^\{.*"ok"[[:space:]]*:[[:space:]]*1[[:space:]]*(,.*)?\}$'
 }
 
+# #302: create or reconcile the project user BEFORE verifying it. The
+# function existed but was never invoked, so onboarding a NEW project DB
+# always failed SCRAM verification (the user was never created) and the
+# connection string was never emitted; existing DBs only worked because an
+# earlier script revision had created their user. Idempotent: an existing
+# user is updated to the same readWrite grant and password, so existing
+# project DBs see no change.
+ensure_project_user
+
 if ! verify_project_auth; then
   echo "ERROR: MongoDB project-user SCRAM verification failed; connection string was not emitted." >&2
   exit 1
