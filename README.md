@@ -3,6 +3,10 @@
 **Last Updated**: June 2026
 **Authoritative Source**: This `/coding-standards/` directory is the SINGLE SOURCE OF TRUTH for all OElite coding standards.
 
+> **Repository scope:** this is a **standards library plus opt-in compliance tooling**, not the
+> platform's control plane. See [`SCOPE.md`](SCOPE.md) for what belongs here and what belongs to a
+> product or to platform operations. Use it before filing an issue.
+
 ---
 
 ## 📚 Standards Structure
