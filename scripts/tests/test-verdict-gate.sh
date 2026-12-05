@@ -1855,6 +1855,162 @@ gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
   "REFUSE verdict_prose_only_withhold 3183 grace" \
   "B49 pair-control same body + consent+withhold displaces the clear"
 
+# ══════════════════════════════════════════════════════════════════════════
+# B51 (#293, BUG-253-FU): the #291 closing-clear condition is SCOPE-AWARE.
+#
+# note_ends_with_bare_scoped_clear() used to accept a final bare scoped clear at
+# ANY 40-hex SHA (it only checked `sha is not None`). A note that retracts
+# consent at the reviewed head but ENDS with a clear scoped to an older head
+# therefore had its retraction suppressed and a prior same-head clear survived —
+# the merge PROCEEDed. The closing clear now counts only when its scope EQUALS
+# the reviewed head. EVERY case here is PAIRED with a prior same-head clear so
+# the displacement (or its absence) is observable — an unpaired note just falls
+# through to verdict_absent, which is not the defect.
+# ══════════════════════════════════════════════════════════════════════════
+
+# B51-repro (#293, Maya note 161345 exact shape): a retraction at the reviewed
+# head followed by a bare scoped clear at an OLDER head must REFUSE. Pre-MR
+# develop refused this as verdict_ambiguous; the #291 change made it PROCEED.
+F=$(fixture \
+  "$(note 3300 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3301 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
+
+Verdict: PASS at $OLD_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 3301' \
+  "B51-repro #293 off-head closing clear no longer suppresses the retraction (REFUSE)"
+
+# B51-same-head: the SAME note with the closing clear scoped to the reviewed
+# head keeps the intended #291 behaviour — the final clear re-establishes
+# consent, so the prose retraction is descriptive and the note clears.
+F=$(fixture \
+  "$(note 3302 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3303 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
+
+Verdict: PASS at $REVIEWED_SHA")")
+OUT51=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT51" == PROCEED*CLEARING*PASS* ]]; then
+  pass "B51-same-head #293 closing clear scoped to the reviewed head still clears (#291 preserved)"
+else
+  fail "B51-same-head #293 got: $OUT51"
+fi
+
+# B51-verb: the four retention-verb bodies Maya measured (note 161345), each
+# PAIRED with a prior same-head clear AND a trailing OFF-head clear. All four
+# PROCEEDed before the fix; each must now displace the clear (REFUSE).
+B51_VERBS=(
+  "approval stands withheld"
+  "approval stayed withheld"
+  "approval continues to be withheld"
+  "consent stands withheld"
+)
+b51_id=3310
+for b51_verb in "${B51_VERBS[@]}"; do
+  b51_id=$((b51_id + 2))
+  F=$(fixture \
+    "$(note $((b51_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b51_id 2026-12-04T11:00:00Z grace.phanes "$b51_verb.
+
+Verdict: PASS at $OLD_SHA")")
+  gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+    "REFUSE verdict_ambiguous $b51_id" \
+    "B51-verb #293 [$b51_verb] + off-head closing clear refuses"
+done
+
+# B51-verb-same-head control: the SAME four bodies with a closing clear at the
+# reviewed head must still PROCEED — so the refusal above is caused by the
+# off-head SCOPE, not by the retention verb or the pairing.
+b51_id=3320
+for b51_verb in "${B51_VERBS[@]}"; do
+  b51_id=$((b51_id + 2))
+  F=$(fixture \
+    "$(note $((b51_id - 1)) 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+    "$(note $b51_id 2026-12-04T11:00:00Z grace.phanes "$b51_verb.
+
+Verdict: PASS at $REVIEWED_SHA")")
+  gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+    "B51-verb-same-head #293 [$b51_verb] + same-head closing clear still clears"
+done
+
+# B51-scope-normalisation: the reviewed head compared case-insensitively. An
+# UPPERCASE closing scope at the reviewed head is the same head and clears.
+F=$(fixture \
+  "$(note 3330 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3331 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
+
+Verdict: PASS at ${(U)REVIEWED_SHA}")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B51-scope-normalisation #293 uppercase same-head closing scope clears (case-insensitive)"
+
+# ── Negative controls: none of these may regress ──────────────────────────
+# B51-bare: a bare same-head clear on its own clears (the base #291/#173 path).
+F=$(fixture "$(note 3340 2026-12-04T11:00:00Z grace.phanes "## PASS at $REVIEWED_SHA")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B51-bare bare same-head clear clears"
+
+# B51-qualified: a QUALIFIED clear is not a bare closing clear — it must not
+# suppress the retraction (verdict_ambiguous, fail closed).
+F=$(fixture \
+  "$(note 3341 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3342 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
+
+Verdict: PASS: pending checks")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 3342' \
+  "B51-qualified #293 qualified closing clear still refuses (verdict_ambiguous)"
+
+# B51-quoted: an INDENTED (quoted) closing clear is not a decision.
+F=$(fixture \
+  "$(note 3343 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3344 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
+
+    Verdict: PASS at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 3344' \
+  "B51-quoted #293 indented (quoted) closing clear still refuses"
+
+# B51-backticked: a backticked token is documentation, never a decision.
+F=$(fixture \
+  "$(note 3345 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3346 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
+
+\`Verdict: PASS at $REVIEWED_SHA\`")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 3346 grace HOLD' \
+  "B51-backticked #293 backticked closing clear still refuses (HOLD survives)"
+
+# B51-fenced: a fenced closing clear is documentation, never a decision.
+F=$(fixture \
+  "$(note 3347 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3348 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
+
+\`\`\`
+Verdict: PASS at $REVIEWED_SHA
+\`\`\`")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_prose_only_withhold 3348 grace' \
+  "B51-fenced #293 fenced closing clear still refuses (retraction survives)"
+
+# B51-multi-token: two distinct tokens remain ambiguous (one verdict per note).
+F=$(fixture \
+  "$(note 3349 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3350 2026-12-04T11:00:00Z grace.phanes "## HOLD
+
+## PASS at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 3350' \
+  "B51-multi-token #293 multi-token note still refuses (verdict_ambiguous)"
+
+# B51-off-roster: provenance refusal is unchanged.
+F=$(fixture \
+  "$(note 3351 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3352 2026-12-04T11:00:00Z random.contractor "## PASS at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+  'REFUSE verdict_unknown_reviewer 3352 random.contractor' \
+  "B51-off-roster #293 off-roster clear still refuses (verdict_unknown_reviewer)"
+
+# B51-pair-control: an inert paired note (no verdict vocabulary) must NOT
+# displace the prior clear, so a suite that refused everything could not pass.
+F=$(fixture \
+  "$(note 3354 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3355 2026-12-04T11:00:00Z grace.phanes 'Rebased onto develop and re-ran the suite; no code change.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B51-pair-control #293 inert paired note does not displace the prior clear"
+
 # B27 (#196 + #209): a roster-member MR author's own verdict statement is
 # excluded from the consent set and surfaced as a SELF_VERDICT record; it
 # neither clears nor blocks THE AUTHOR — and since it is not reviewer consent,
