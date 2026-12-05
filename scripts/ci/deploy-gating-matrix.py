@@ -37,6 +37,14 @@ This checker therefore:
      checker rejects it *with the expected message* — a mutation that fails for
      the wrong reason is reported as not covered.
 
+Custom YAML tags fail closed (#294). GitLab's `!reference` is a custom tag the
+guard cannot resolve, so any `!`-prefixed tag is refused with a named diagnostic
+(tag + file + line/column) instead of being substituted with `None`. Dropping
+the tag to `None` used to hand the checks an empty spec while GitLab resolved
+the real one, which let a deploy job evade the guard with a one-file change —
+the same class as #266. There is deliberately no `!reference` resolver here; a
+future need for one is a separate issue.
+
 Run from the repository root:
 
     python3 scripts/ci/deploy-gating-matrix.py --require .gitlab-ci.yml --selftest
@@ -72,6 +80,7 @@ import argparse
 import copy
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -633,11 +642,49 @@ def check(config: dict, options) -> list[str]:
 # include: resolution
 # ---------------------------------------------------------------------------
 
+class CustomTagRefused(Exception):
+    """Raised when a pipeline uses a YAML custom tag the guard cannot resolve.
+
+    GitLab's `!reference` is a *custom* tag. The guard cannot resolve one, so
+    it must not guess: silently substituting `None` (the pre-#294 behaviour)
+    hands every check an empty spec while GitLab resolves the real reference,
+    which lets a single-file change re-state the exact exposure the guard
+    exists to catch and still stay green (#294, same class as #266). Refuse
+    with a named diagnostic instead — see `_reject_custom_tag`.
+    """
+
+    def __init__(self, tag: str, mark=None):
+        self.tag = tag
+        self.mark = mark
+        super().__init__(f"custom YAML tag '{tag}'")
+
+
 class Loader(yaml.SafeLoader):
     pass
 
 
-Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+def _reject_custom_tag(loader, suffix, node):
+    """Refuse every `!`-prefixed YAML tag (GitLab `!reference`, unknown tags).
+
+    Nothing is ever substituted: the caller turns this into a named, non-zero
+    exit. Do not "resolve" `!reference` here — that is a separate resolver
+    issue, out of scope for #294.
+    """
+    raise CustomTagRefused("!" + suffix, getattr(node, "start_mark", None))
+
+
+Loader.add_multi_constructor("!", _reject_custom_tag)
+
+
+def _custom_tag_diagnostic(exc: CustomTagRefused, path: Path) -> str:
+    where = str(path)
+    if exc.mark is not None:
+        where += f" at line {exc.mark.line + 1}, column {exc.mark.column + 1}"
+    return (
+        f"custom YAML tag '{exc.tag}' in {where}: the deploy-gating matrix cannot "
+        f"resolve custom tags (GitLab would), so it refuses rather than read the "
+        f"guard's inputs as empty"
+    )
 
 
 def _include_entries(value) -> list[tuple[str, str]]:
@@ -669,6 +716,12 @@ def load_pipeline(path: Path, options, errors: list[str], root: Path | None = No
         return {}
     try:
         data = yaml.load(raw, Loader=Loader) or {}
+    except CustomTagRefused as exc:
+        # Fail closed: never substitute None, never traceback-only. The named
+        # diagnostic carries the tag and the file (plus line/column) so a red
+        # run says exactly what GitLab would have resolved and where.
+        errors.append(_custom_tag_diagnostic(exc, path))
+        return {}
     except yaml.YAMLError as exc:
         errors.append(f"pipeline file is not valid YAML: {path} ({exc})")
         return {}
@@ -994,7 +1047,201 @@ def selftest(config: dict, options, loader_probe) -> list[str]:
         "origin-auth production shape rejected end-to-end",
     )
 
+    # 14. CUSTOM YAML TAGS FAIL CLOSED (#294). GitLab's `!reference` is a
+    #     custom tag. The old multi-constructor resolved every `!`-tag to None,
+    #     so a deploy job that builds `needs:`/`rules:`/`allow_failure:` through
+    #     `!reference` reached the checks as an empty spec while GitLab resolved
+    #     the real one — the guard passed without controlling anything.
+    #
+    #     (a) `!reference` in a deploy job's `needs:` and `rules:` is refused;
+    #     (b) an unknown `!tag` is refused;
+    #     (c) a tag-free pipeline loads cleanly (the base config above already
+    #         proves the tag-free path end-to-end; this pins the loader itself);
+    #     (d) the load-bearing control: substituting None — what the old
+    #         constructor did — makes the same evasive job PASS. It is refused
+    #         only because the loader now refuses instead of dropping the tag.
+    problems += _custom_tag_selftest()
+
     return problems
+
+
+# The evasive job: every gate-relevant key comes from a `!reference`, exactly
+# the shape GitLab resolves and the pre-#294 loader dropped to None. `needs:`
+# is omitted so a None `allow_failure` is the only thing standing between the
+# job and a green run — the narrowest possible demonstration of the defect.
+_EVASIVE_TAG_PIPELINE = """\
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "uat" || $CI_COMMIT_BRANCH == "main")'
+
+stages:
+  - test
+  - deploy
+
+verify_deploy_gating:
+  stage: test
+  script:
+    - python3 scripts/ci/deploy-gating-matrix.py
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+
+deploy_app:
+  stage: deploy
+  script:
+    - docker push registry.example/oelite/app:latest
+  allow_failure: !reference [.deploy_defaults, allow_failure]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+"""
+
+
+def _custom_tag_selftest() -> list[str]:
+    """Prove the loader refuses custom YAML tags (#294 a-d) without filesystem
+    state leaking between runs: everything happens in a throwaway temp dir."""
+    problems: list[str] = []
+    options = argparse.Namespace(allow_external_include=[])
+    check_options = _base_options_for_tag_selftest()
+    with tempfile.TemporaryDirectory(prefix="oelite-custom-tag-selftest.") as tmp:
+        tmp_path = Path(tmp)
+
+        def load(name: str, body: str) -> tuple[dict, list[str]]:
+            path = tmp_path / name
+            path.write_text(body)
+            errors: list[str] = []
+            return load_pipeline(path, options, errors), errors
+
+        def refused(label: str, body: str, tag: str) -> bool:
+            _, errors = load(f"{label}.yml", body)
+            if not errors:
+                problems.append(f"selftest: custom tag {tag} ({label}) was not refused")
+                return False
+            if not any(f"custom YAML tag '{tag}'" in err for err in errors):
+                problems.append(
+                    f"selftest: custom tag {tag} ({label}) refused for the wrong reason: {errors[0]}"
+                )
+                return False
+            if not any(f"{label}.yml" in err for err in errors):
+                problems.append(
+                    f"selftest: custom tag {tag} ({label}) diagnostic does not name the file: {errors[0]}"
+                )
+                return False
+            return True
+
+        # (a) `!reference` assembled keys — needs: and rules: in a deploy job.
+        refused(
+            "tag-reference-needs",
+            """\
+stages: [test, deploy]
+verify_deploy_gating:
+  stage: test
+  script: [python3 scripts/ci/deploy-gating-matrix.py]
+  needs: !reference [.base, needs]
+deploy_app:
+  stage: deploy
+  script: [docker push registry.example/app:latest]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+""",
+            "!reference",
+        )
+        refused(
+            "tag-reference-rules",
+            """\
+stages: [test, deploy]
+verify_deploy_gating:
+  stage: test
+  script: [python3 scripts/ci/deploy-gating-matrix.py]
+deploy_app:
+  stage: deploy
+  script: [docker push registry.example/app:latest]
+  rules: !reference [.base, rules]
+""",
+            "!reference",
+        )
+
+        # (b) an unknown custom tag.
+        refused(
+            "tag-unknown",
+            """\
+stages: [test, deploy]
+verify_deploy_gating:
+  stage: test
+  script: [python3 scripts/ci/deploy-gating-matrix.py]
+deploy_app:
+  stage: deploy
+  script: [docker push registry.example/app:latest]
+  allow_failure: !mystery_tag
+""",
+            "!mystery_tag",
+        )
+
+        # (d, part 1) The evasive job as written carries a `!reference` for
+        #     allow_failure and is refused.
+        refused("tag-evasive", _EVASIVE_TAG_PIPELINE, "!reference")
+
+        # (d, part 2) The same job with the reference resolved to the value
+        #     GitLab would use (`true`) is REJECTED for the named allow_failure
+        #     reason. If it were accepted, the evasive fixture would be
+        #     meaningless (it would be green with or without the tag).
+        resolved = _EVASIVE_TAG_PIPELINE.replace(
+            "!reference [.deploy_defaults, allow_failure]", "true"
+        )
+        resolved_config, resolved_errors = load("tag-evasive-resolved", resolved)
+        resolved_errors = resolved_errors + check(resolved_config, check_options)
+        if not any("allow_failure is truthy" in err for err in resolved_errors):
+            problems.append(
+                "selftest: the evasive fixture's resolved form is not rejected for "
+                f"allow_failure (so the custom-tag refusal proves nothing): {resolved_errors[:1]}"
+            )
+
+        # (d, part 3) THE LOAD-BEARING CONTROL. The pre-#294 loader substituted
+        #     None for the tag. The identical job with `allow_failure:` emptied
+        #     is None, and it PASSES every check — exactly the false green the
+        #     old constructor produced. The refusal in part 1 is the only thing
+        #     that stops that green.
+        substituted = _EVASIVE_TAG_PIPELINE.replace(
+            "allow_failure: !reference [.deploy_defaults, allow_failure]",
+            "allow_failure:",
+        )
+        substituted_config, substituted_errors = load("tag-evasive-none", substituted)
+        if substituted_errors:
+            problems.append(
+                f"selftest: None-substitution control did not load: {substituted_errors[0]}"
+            )
+        else:
+            if substituted_config.get("deploy_app", {}).get("allow_failure", "missing") is not None:
+                problems.append("selftest: None-substitution control did not yield None")
+            control_errors = check(substituted_config, check_options)
+            if control_errors:
+                problems.append(
+                    "selftest: the None-substitution control is not green, so the custom-tag "
+                    f"refusal is not proved load-bearing: {control_errors[0]}"
+                )
+
+        # (c) a tag-free pipeline loads cleanly (the loader does not over-refuse).
+        _, clean_errors = load(
+            "tag-free",
+            """\
+stages: [test]
+verify_deploy_gating:
+  stage: test
+  script: [python3 scripts/ci/deploy-gating-matrix.py]
+""",
+        )
+        if clean_errors:
+            problems.append(f"selftest: a tag-free pipeline was refused: {clean_errors[0]}")
+
+    return problems
+
+
+def _base_options_for_tag_selftest():
+    return argparse.Namespace(
+        guard="verify_deploy_gating",
+        allow_tag_publish=[],
+        allow_web_only=[],
+        allow_nonpublish=[],
+        allow_external_include=[],
+    )
 
 
 def _implicit_manual_fixture(allow_failure_line: str) -> dict:

@@ -323,8 +323,8 @@ gate-regression:
   timeout: 12m
   interruptible: true
 
-# Deploy-gating guard self-tests (#264/#266). Three suites that previously ran
-# only by hand:
+# Deploy-gating guard self-tests (#264/#266/#294). Four suites that previously
+# ran only by hand:
 #   * test-check-matrix-sync.sh — the census must refuse every "measured
 #     nothing, reported success" shape (#264). Offline: builds throwaway git
 #     repositories under $TMPDIR, never touches a real workspace.
@@ -332,16 +332,22 @@ gate-regression:
 #     a minimal clean pipeline and each `allow_failure` mutation (guard, deploy,
 #     empty key, quoted "yes"), proving the assertion is load-bearing rather
 #     than merely failing once. Offline: builds throwaway YAML under $TMPDIR.
+#   * test-deploy-gating-custom-tags.sh — a pipeline using a custom YAML tag
+#     (`!reference`, unknown `!tag`) must be refused with a named diagnostic,
+#     never resolved to None (#294). Includes a synthesized pre-fix control
+#     (the raising constructor replaced by `return None`) that is GREEN on the
+#     evasive fixture, proving the refusal is load-bearing.
 #   * --selftest — re-introduces each historical guard-bypass shape (including
-#     the implicit `allow_failure: true` a job-level `when: manual` carries) and
-#     asserts the checker rejects it with the named reason. Run against
-#     scripts/ci/selftest-pipeline.yml, not this repo's own .gitlab-ci.yml:
-#     coding-standards publishes nothing, so the checker refuses that file with
-#     "no deploy/publish job detected" — correctly — and cannot self-test on it.
+#     the implicit `allow_failure: true` a job-level `when: manual` carries,
+#     and case 14's custom-tag refusal) and asserts the checker rejects it with
+#     the named reason. Run against scripts/ci/selftest-pipeline.yml, not this
+#     repo's own .gitlab-ci.yml: coding-standards publishes nothing, so the
+#     checker refuses that file with "no deploy/publish job detected" —
+#     correctly — and cannot self-test on it.
 # Plus the pin check: the .sha256 claim is only a claim while something verifies
 # it. Every suite is hermetic (no network, no credentials, no Docker stack).
-# Measured 4.9s total (sync suite 4.6s, allow-failure suite ~0.1s, selftest
-# 0.3s); cap 5m.
+# Measured 5.1s total (sync suite 4.6s, allow-failure suite ~0.1s, custom-tag
+# suite ~0.2s, selftest 0.3s); cap 5m.
 matrix-sync-regression:
   stage: test
   image: alpine:3.20
@@ -352,6 +358,7 @@ matrix-sync-regression:
   script:
     - zsh scripts/tests/test-check-matrix-sync.sh
     - zsh scripts/tests/test-deploy-gating-allow-failure.sh
+    - zsh scripts/tests/test-deploy-gating-custom-tags.sh
     - python3 scripts/ci/deploy-gating-matrix.py --require scripts/ci/selftest-pipeline.yml --allow-tag-publish publish_sdk --allow-web-only rollback_app --selftest
     - sha256sum -c scripts/ci/deploy-gating-matrix.sha256
   rules:
