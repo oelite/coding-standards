@@ -404,6 +404,7 @@ stack-infra-tests:
     - bash infrastructure/oelite-stack/scripts/tests/test-repair-rabbitmq-anchored-env-read.sh
     - bash infrastructure/oelite-stack/scripts/tests/test-init-minio-fail-closed.sh
     - bash infrastructure/oelite-stack/scripts/tests/test-init-per-project-dbs-fail-closed.sh
+    - bash infrastructure/oelite-stack/scripts/tests/test-rabbitmq-watermark.sh
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == "develop"'

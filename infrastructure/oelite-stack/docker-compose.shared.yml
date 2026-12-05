@@ -484,6 +484,13 @@ services:
     # (orion-dev connection storms). Raised 2026-11-22 per Obelisk #342.
     mem_limit: 2g
     memswap_limit: 2g
+    environment:
+      # #290: the broker previously derived its memory high watermark from the
+      # HOST total (18.9 gb) while the cgroup cap was 2g, so it was OOMKilled
+      # (exit 137) before it could ever alarm and block publishers. An absolute
+      # watermark below the cap makes it alarm first. health-check.sh verifies
+      # the running broker agrees (get_memory_limit() < HostConfig.Memory).
+      RABBITMQ_VM_MEMORY_HIGH_WATERMARK: "1500MB"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "check_running"]
       interval: 15s

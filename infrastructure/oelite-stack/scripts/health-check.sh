@@ -150,6 +150,30 @@ check "Kafka UI (8080)" "curl -sf http://localhost:8080 >/dev/null 2>&1" || true
 # whether the .env password matches the live broker (see check_env_drift, #153).
 check "RabbitMQ node (Erlang diagnostics)" "docker exec oelite-rabbitmq rabbitmq-diagnostics -q ping >/dev/null 2>&1"
 
+# RabbitMQ memory watermark (#290). The broker must alarm and BLOCK publishers
+# before the 2g cgroup OOM-kills it (SIGKILL, exit 137). An absolute watermark
+# below mem_limit is set in docker-compose.shared.yml; prove the running broker
+# agrees, because a container booted before that change (or a host-derived
+# watermark) reports a limit far above the cap. Unverifiable evidence warns
+# rather than passing silently.
+rabbit_cap="$(docker inspect -f '{{.HostConfig.Memory}}' oelite-rabbitmq 2>/dev/null || true)"
+rabbit_wm="$(docker exec oelite-rabbitmq rabbitmqctl eval 'vm_memory_monitor:get_memory_limit().' 2>/dev/null | tr -dc '0-9' | head -c 20 || true)"
+if [[ "$rabbit_cap" =~ ^[0-9]+$ ]] && [[ "$rabbit_wm" =~ ^[0-9]+$ ]] && (( rabbit_cap > 0 )); then
+  if (( rabbit_wm >= rabbit_cap )); then
+    hard_fail "RabbitMQ memory watermark ${rabbit_wm} >= cgroup cap ${rabbit_cap} — the broker SIGKILLs before it alarms (#290)"
+  else
+    ok "RabbitMQ memory watermark below cgroup cap (${rabbit_wm} < ${rabbit_cap} bytes)"
+  fi
+else
+  warn "RabbitMQ memory watermark unverifiable (cap='${rabbit_cap:-unknown}' watermark='${rabbit_wm:-unknown}') (#290)"
+fi
+rabbit_alarms="$(docker exec oelite-rabbitmq rabbitmq-diagnostics -q alarms 2>/dev/null || true)"
+if printf '%s' "$rabbit_alarms" | grep -q 'no alarms'; then
+  ok "RabbitMQ memory alarms: none"
+else
+  warn "RabbitMQ memory alarms reported: ${rabbit_alarms:-unverifiable}"
+fi
+
 # RabbitMQ Management UI (already built-in, port 15672)
 check "RabbitMQ Management UI (15672)" "curl -sf http://localhost:15672 >/dev/null 2>&1" || true
 
