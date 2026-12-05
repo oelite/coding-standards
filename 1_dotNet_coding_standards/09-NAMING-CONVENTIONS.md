@@ -367,7 +367,19 @@ MongoDB collections MUST use lowercase, plural, snake_case names:
 ```
 
 ### 2. **Field Naming Standards**
-MongoDB fields MUST use snake_case naming when different from property names. DbField is optional when property name matches field name:
+MongoDB fields MUST use snake_case naming when different from property names. `[DbField]` is
+optional **only** when the property name already matches the field name **and** the type is not
+updated through a typed atomic-update builder on a non-camelCase collection (see the trap below).
+
+> **⚠️ Atomic-update trap (#258).** On a `SnakeCase` collection, a multi-word `PascalCase` member
+> is never "safe by coincidence": `UpdateBuilder<T>.ApplyNamingConventions` resolves the element
+> name from the CLR member (camelCase) unless the member carries `[DbField]`/`[BsonElement]`, and
+> it ignores the `[DbCollection]` convention. Without the annotation, `.Set(x => x.LastUsedOnUtc, …)`
+> writes `lastUsedOnUtc` while reads use `last_used_on_utc` — a silent ghost write
+> (`ModifiedCount > 0`, field never set, `SetIgnoreExtraElements` hides it on read). Annotate every
+> multi-word member used in `.Set(...)`/`.Inc(...)`/`.CurrentDate(...)` with `[DbField]`. Enforced by
+> `GhostWriteSourceGuardTests` (orion#422 / MR !400) until restme#36 ships; Refs orion#407,
+> orion#419 (AC-STANDARDS).
 
 ```csharp
 // ✅ Correct field naming patterns

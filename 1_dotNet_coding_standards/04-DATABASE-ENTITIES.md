@@ -559,6 +559,9 @@ public class ProductRepository : DataRepository
                 .Set(p => p.Price, newPrice)
                 .Inc(p => p.ViewCount, 1)
                 .CurrentDate(p => p.UpdatedAt));
+            // ⚠️ Element names come from the CLR member (camelCase) unless annotated. On a
+            // SnakeCase collection every member above MUST carry [DbField]/[BsonElement] or the
+            // write lands on a ghost element (#258).
     }
 
     // Advanced aggregation operations with expression-to-pipeline conversion
@@ -584,6 +587,17 @@ public class ProductRepository : DataRepository
     }
 }
 ```
+
+**⚠️ Atomic-update element-name trap (#258).** `UpdateBuilder<T>.ApplyNamingConventions`
+derives the atomic-update element name from the **CLR member name** (camelCase) unless the member
+carries an explicit `[BsonElement]`/`[DbField]`; it never consults the collection's `[DbCollection]`
+convention. On a `SnakeCase` collection, `u.Set(x => x.LastUsedOnUtc, …)` writes `lastUsedOnUtc`
+while the class map reads `last_used_on_utc` — the update reports `ModifiedCount > 0`, the intended
+field is never set, and `SetIgnoreExtraElements` makes the ghost inert on read, so it is silent.
+Every multi-word member of a `.Set(...)`/`.Inc(...)`/`.CurrentDate(...)` chain on a non-camelCase
+collection MUST carry `[DbField]`/`[BsonElement]`. The mechanical guard is
+`GhostWriteSourceGuardTests` (orion#422 / MR !400) until the provider fix (restme#36) ships, after
+which the per-member annotations are removable. Refs orion#407, orion#419 (AC-STANDARDS).
 
 ### 3. **Region-Aware Sharding & GDPR Compliance**
 ```csharp

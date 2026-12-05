@@ -133,6 +133,24 @@ rg -n "Request\.Uri\?\.Query\|new Uri.*\?" --type cs | rg -i "token\|key\|secret
 
 ---
 
+### A02.1 — Secret-material handling during review (metadata-only verification)
+
+**Rule:** a reviewer MUST NEVER print, `cat`, `echo`, or otherwise surface a secret VALUE while verifying it. Verify by metadata, not by value (origin: orion MR !406 / #418 — a reviewer `cat`'d a 0600 encryption-key file into the session transcript; the key had to be treated as viewed and rotated, orion#418 note 143056).
+
+**Verify secrets by:**
+- file mode/ownership — `ls -la` → `0600`, expected owner;
+- size — `wc -c` (or decoded byte count for base64);
+- encoding validity — base64 decodes to the expected length, not the value;
+- presence/absence and source resolution — the key is read from K8s/CI variables, never committed;
+- **never** the bytes themselves.
+
+**Output discipline:**
+- No `set -x` around secret-handling commands.
+- No secret on a command line (use files/env), no secret in a URL.
+- If a secret is unavoidably surfaced, redact it in the transcript, disclose the disclosure, and trigger rotation — never paste it into a note or verdict.
+
+**Rotation trigger (two-key, never outright replace):** any accidental disclosure of secret material is treated as compromised: add the new key alongside the old → deploy new → re-encrypt → retire the old. Refs orion#418 / MR !406 (Maya note 143048), orion#429.
+
 ### A03 — Injection (SQL/NoSQL/LDAP/Command)
 
 **Definition:** Injection flaws occur when untrusted data is sent to an interpreter as part of a command or query. The attack's hostile data can trick the interpreter into executing unintended commands or accessing data.

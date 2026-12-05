@@ -314,6 +314,15 @@ Load in order:
   - <repo>/.ai/standards/*.md (if repo deviates from OElite patterns)
 
 See AGENTS.md § "UNIVERSAL BOOTSTRAP" for full procedure.
+
+# REVIEW DISPATCHES ONLY — VERDICT LINE (#273)
+The LAST line of a reviewer's verdict note MUST be exactly one of:
+  PASS at <40-hex>
+  HOLD at <40-hex>
+with nothing after it. The token appears ONLY on that line. The body must
+contain no verdict vocabulary (no "withheld", "approved", "not approved",
+"no approval", "holders", "no verdict"). Prose must not carry tokens; the
+verdict line must.
 `
 })
 ```

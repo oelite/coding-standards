@@ -63,6 +63,7 @@ Review REQUIRED when ANY apply:
 - Key material at rest: AES-GCM
 - RSA keys: 2048/4096, rotation support
 - Secrets: K8s secrets / CI variables only — **never committed, never logged**
+- **Secret review is metadata-only (#260)**: never `cat`/`echo`/`printenv` a secret value during review; verify by mode (`ls -la` → 0600), size, encoding validity, presence and source — never the value. Any accidental disclosure → redact, disclose, rotate (two-key).
 
 ### Gateway (Kortex)
 - `[Authorize(Roles=…)]`
@@ -73,6 +74,7 @@ Review REQUIRED when ANY apply:
 - [ ] Tenant isolation cannot be bypassed
 - [ ] Tokens validate/expire/revoke correctly
 - [ ] No secrets committed or logged
+- [ ] Secret verification was metadata-only — no secret value printed in the review transcript (#260)
 - [ ] Crypto parameters meet standard
 - [ ] Container scan passes (Trivy in origin-auth)
 - [ ] All auth/security code reviewed by Maya

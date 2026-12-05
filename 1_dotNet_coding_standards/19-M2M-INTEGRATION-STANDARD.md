@@ -138,6 +138,16 @@ The standard's provisioning lanes today are: the open third-party lane (doc 20 e
 - The doc 20 §4.2/§7 anti-abuse controls apply to this lane (velocity caps, challenge posture, TTL clamp) with provider-configured thresholds; the challenge is non-disableable and the TTL clamp fails closed.
 - **Downstream provisioning on behalf of the represented organisation** (product A creates product B artifacts — a tenant, billing account or merchant link): the representing product MUST use a **scoped, budget-capped, tenant-allowlisted downstream provisioning credential** derived from the represented organisation's consent trail — never a platform-admin credential (XIP-1 §5 least-privilege rule, carried into doc 19). Budget and tenant-allowlist values are commercial configuration (D-3); the mechanism is this rule. Downstream provisioning follows §9.5 dependency-resilience semantics: it is eventually-linked and MUST NOT block the representing product's primary lifecycle on the partner's availability (§9.5 cycle-cut rule).
 
+### 3.4a Platform-represented onboarding (Apex connected accounts)
+
+Landing the addendum ratified per Apex #1034 — drafted by Maya (security authority, note 154503) and ratified by Emma (delivery driver, note 154513); tracked as coding-standards #280. The text below is the ratified addendum, normative.
+
+**§3.4a Platform-represented onboarding (Apex connected accounts).** A platform product (e.g. Nexus) MAY onboard provider tenants on behalf of represented third parties under this section's trusted-lane contract. The representing platform MUST be an authenticated bootstrap client (§3.2) holding a scoped, budget-capped, tenant-allowlisted downstream provisioning credential derived from the represented party's consent trail (§3.4 final bullet). Each represented party MUST receive its own organisation and at least one machine principal minted under that organisation; the platform MUST NOT exercise a represented party's authority through a delegation grant owned by the platform's own organisation, and delegation grants remain governed by §2.2 unchanged (human-gated management, universal sub-delegation denial). Every sub-merchant org and machine principal minted through this lane MUST carry server-set provenance (`created_by_platform` + bootstrap reference), never client-settable. Accounts on this lane are born `sandbox` (D-1 unchanged).
+
+Until all four [build-gates: provenance field, consent record, scoped downstream credential, canon ratification] exist: **sandbox default, per-merchant Live promotion via the ratified activation ceremony.** This is a security blocker, not an Emma preference.
+
+**Cross-reference — §2.2 unchanged.** Human-gated management, the universal sub-delegation denial and org-scoped grants in §2.2 are unchanged by this lane and are cited, not restated.
+
 ---
 
 ## 4. API Design and Endpoint Conventions
@@ -196,8 +206,22 @@ SPENDING_LIMIT_EXCEEDED   QUOTE_EXPIRED                PROVISIONING_CONFLICT
 PROVISIONING_IN_PROGRESS  PROVISIONING_FAILED          VERIFICATION_REQUIRED
 COMPLIANCE_REVIEW_REQUIRED COMPLIANCE_REJECTED         PAYOUT_NOT_ELIGIBLE
 RATE_LIMIT_EXCEEDED       RESOURCE_LIMIT_EXCEEDED      IDEMPOTENCY_KEY_CONFLICT
-DEPENDENCY_UNAVAILABLE
+DEPENDENCY_UNAVAILABLE    MACHINE_CLIENT_NOT_ALLOWED   MACHINE_GRANT_INVALID
+MACHINE_FORBIDDEN         MACHINE_SCOPE_UNCLASSIFIED
 ```
+
+**`MACHINE_*` namespace — machine-principal binding, grant shape and authorisation (#268).** These four codes assert *application binding* and *grant shape*, which are distinct from scope insufficiency and credential validity. Before this amendment consumers had to overload `INSUFFICIENT_SCOPE` or `INVALID_MACHINE_CREDENTIAL` and lost that distinction. The namespace is registered as part of the stable registry; a consumer switching on `code` MUST be able to tell binding vs grant-shape vs scope failures without string-matching messages.
+
+| Code | Meaning | Returned when | Retryable |
+|---|---|---|---|
+| `MACHINE_CLIENT_NOT_ALLOWED` | The machine client is not in the product's machine-client allow-list. | An authenticated machine presents a valid credential whose client is not authorised for this product/surface. | No — requires an allow-list/provisioning change, not a retry. |
+| `MACHINE_GRANT_INVALID` | A non-machine grant type was presented on a machine-only surface (or vice versa). | Grant shape does not match the endpoint contract (e.g. an authorization-code grant on a client-credentials-only surface). | No — the caller must use the correct grant. |
+| `MACHINE_FORBIDDEN` | The machine principal is authenticated but denied this operation. | Authorisation fails for a reason other than scope sufficiency (surface/tenant/action binding). | No — the denial is deterministic for this principal/action. |
+| `MACHINE_SCOPE_UNCLASSIFIED` | The requested action has no scope classification. | Startup or authorisation-time validation finds an action absent from the scope classification map (a deployment/configuration defect). | No — it signals a product misconfiguration to be fixed, not a transient condition. |
+
+Relationship to existing codes: `INSUFFICIENT_SCOPE` remains the answer for a *known* scope that the grant does not include; `INVALID_MACHINE_CREDENTIAL` remains the answer for an unusable credential (expired, revoked, malformed, wrong audience). The `MACHINE_*` codes cover the remaining binding/grant-shape/classification failures so those two codes are not overloaded.
+
+The registry is versioned: adding or renaming a code is a **contract version change** declared in the §1.2 conformance manifest, and a consumer that receives a code outside the version it implements MUST fail closed rather than fall through to a default branch.
 
 `DEPENDENCY_UNAVAILABLE` is fail-closed (§9.5): it asserts that a cross-product dependency's state is **unknown** and therefore refuses a safety-critical operation. It MUST NOT be used to mask validation, authorisation or compliance failures, and MUST be accompanied by `Retry-After`.
 
