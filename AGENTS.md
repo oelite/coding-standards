@@ -207,6 +207,7 @@ LOADED:
 WORKTREE: .worktrees/<role>-<iid>/feature/<branch> (verified via git config user.email)
 SCOPE: .oe-scope verified and updated (task-type, issue, description)
 SYNC: origin/develop refreshed; local develop fast-forwarded only when safe
+TOOLCHAIN: <short-sha> (<N> behind origin/develop; 0 = current) — printed on every wrapper invocation; never silent when behind
 IDENTITY: <role>@phanes.ltd (confirmed per WORKTREE-OWNER-DNA.md)
 READY: true
 ===

@@ -3,7 +3,11 @@ unsetopt xtrace
 emulate -L zsh
 set -euo pipefail
 
-SCRIPT_DIR="${0:A:h}"
+# Resolve the wrapper's directory from the file currently being sourced or
+# executed (%x), NOT from $0: when sourced from a shell that unsets
+# FUNCTION_ARGZERO ($0 is not the file path), $0:A:h resolves wrongly and the
+# env loader is never found, so `help` prints nothing. Fixes #301.
+SCRIPT_DIR="${${(%):-%x}:A:h}"
 ALL_AGENTS=(emma marcus daniel sophia jonathan olivia ethan maya victor grace felix isabella)
 
 # #217 D1: a `--substitute-reviewer` may only name a verdict-capable reviewer.
@@ -1021,6 +1025,37 @@ repo_root() {
     return 1
   fi
   echo "$root"
+}
+
+# #263: one-line tool-chain freshness report, printed once per wrapper
+# invocation (never on the `help` path, never failing). Reports the checked-out
+# tool repo's short SHA, branch and distance behind origin/develop using only
+# locally-known refs (no network fetch — a stale tool is sometimes the only one
+# available, but it must never be silent).
+#
+# GIVEN git is unavailable, no repo, or origin/develop is not locally known ->
+#   prints "TOOLCHAIN: could not verify" (best-effort, never an error).
+# GIVEN HEAD == origin/develop -> "TOOLCHAIN: <short> on <branch> (current)".
+# GIVEN HEAD is <N> behind origin/develop ->
+#   "TOOLCHAIN: <short> on <branch> (<N> behind origin/develop)" plus a loud
+#   advisory warning (fail-aware, not fail-closed: the command still runs).
+toolchain_report() {
+  local tool_root head short branch behind count
+  tool_root=$(git rev-parse --show-toplevel 2>/dev/null) || { print -r -- "TOOLCHAIN: could not verify (not inside a git repository)" >&2; return 0; }
+  head=$(git -C "$tool_root" rev-parse --verify HEAD 2>/dev/null) || { print -r -- "TOOLCHAIN: could not verify (no HEAD)" >&2; return 0; }
+  short=${head:0:8}
+  branch=$(git -C "$tool_root" symbolic-ref --quiet --short HEAD 2>/dev/null) || branch="detached"
+  count=$(git -C "$tool_root" rev-list --count "HEAD..origin/develop" 2>/dev/null) || count=""
+  if [[ -z "$count" ]]; then
+    print -r -- "TOOLCHAIN: $short on $branch (could not verify origin/develop ref; run worktree-sync)" >&2
+    return 0
+  fi
+  if (( count == 0 )); then
+    print -r -- "TOOLCHAIN: $short on $branch (current)" >&2
+  else
+    print -r -- "TOOLCHAIN: $short on $branch ($count behind origin/develop)" >&2
+    print -r -- "[WARN] #263: tool checkout is $count commit(s) behind origin/develop — the contract this wrapper reports against may be stale; run worktree-sync before relying on it." >&2
+  fi
 }
 
 is_protected_workflow_branch() {
@@ -12905,6 +12940,16 @@ fi
 
 command="$1"
 shift
+
+# #263: surface the tool-checkout revision on every real command (never on
+# help). Best-effort and non-fatal — a stale tool is sometimes the only one
+# available, but it must never be silent. Suppressible with OELITE_TOOLCHAIN_QUIET=1.
+if [[ "${OELITE_TOOLCHAIN_QUIET:-0}" != "1" ]]; then
+  case "$command" in
+    help|--help|-h) ;;
+    *) toolchain_report ;;
+  esac
+fi
 
 case "$command" in
   setup)          cmd_setup "$@" ;;
