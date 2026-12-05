@@ -188,6 +188,89 @@ services:
     networks:
       - oelite-infra
 
+  # ─── Dedicated authorization-enabled MongoDB (opt-in: --profile mongo-auth) ──
+  #
+  # The singleton sharded cluster above does NOT enforce authorization (apps
+  # connect unauthenticated through mongos on 27017). A small class of security
+  # tests must prove that a least-privilege principal is refused BY THE DATABASE
+  # itself — e.g. jupiter/apex #1121 AC-A / #954 AC-T4, where an insert-only
+  # audit principal may insert but must not read/update/delete. Enabling auth on
+  # the sharded cluster is invasive (keyFile across CSRS + shard + mongos plus
+  # replSet reconfiguration) and would risk every consumer of the singleton.
+  #
+  # This dedicated single-node instance isolates that risk on a non-default port
+  # (27100) with its own volume + generated keyFile. It is PROFILE-GATED and is
+  # never started by the default `./oelite-stack.sh up`; the sharded cluster and
+  # its credentials are untouched. It is part of the canonical stack (not a
+  # per-repo compose file and not `docker run`) — see standard 16 and README
+  # § "Dedicated authorization-enabled MongoDB (least-privilege tests)".
+  #
+  # Operator surface: ./oelite-stack.sh mongo-auth {up|down|status|env}
+  #
+  # The keyFile is generated once, inside the named volume (never committed and
+  # never bind-mounted from the host). The image entrypoint runs the temporary
+  # no-auth init instance to create the root user, then re-execs with auth+keyFile.
+
+  mongo-auth-keyfile:
+    image: mongo:8.2.3
+    container_name: oelite-mongo-auth-keyfile
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        if [ -s /data/auth/mongo.key ]; then
+          echo "[mongo-auth] keyfile already present"
+          exit 0
+        fi
+        mkdir -p /data/auth
+        head -c 756 /dev/urandom | base64 > /data/auth/mongo.key
+        chown -R mongodb:mongodb /data/auth
+        chmod 400 /data/auth/mongo.key
+        echo "[mongo-auth] generated keyfile"
+    volumes:
+      - oelite-mongo-auth-data:/data
+    networks:
+      - oelite-infra
+    restart: "no"
+    profiles: [mongo-auth]
+
+  oelite-mongo-auth:
+    image: mongo:8.2.3
+    container_name: oelite-mongo-auth
+    hostname: oelite-mongo-auth
+    # keyFile implies security.authorization=true; --auth is explicit for clarity.
+    command: ["mongod", "--auth", "--keyFile", "/data/auth/mongo.key",
+              "--port", "27100", "--bind_ip_all"]
+    env_file:
+      - .env
+    environment:
+      # First-start root account on the admin DB. Reuses the stack root identity
+      # so there is one credential source of truth; the instance is local-only.
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+      MONGO_INITDB_DATABASE: admin
+    volumes:
+      - oelite-mongo-auth-data:/data
+      - ./scripts/init-mongo-auth.js:/docker-entrypoint-initdb.d/init-mongo-auth.js:ro
+    ports:
+      - "27100:27100"
+    mem_limit: 512m
+    depends_on:
+      mongo-auth-keyfile:
+        condition: service_completed_successfully
+    healthcheck:
+      # Must AUTHENTICATE: `ping` is allowed unauthenticated on an auth-enabled
+      # server, so it cannot prove authorization is enforced.
+      test: ["CMD-SHELL", "mongosh --quiet --host 127.0.0.1 --port 27100 admin --eval 'if (!db.auth(process.env.MONGO_ROOT_USER, process.env.MONGO_ROOT_PASSWORD)) { quit(1) }' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - oelite-infra
+    restart: unless-stopped
+    profiles: [mongo-auth]
+
   # ─── MongoStudio (MongoDB Web UI) ───────────────────────────────────────────
   # MongoDB GUI: schema explorer, aggregation builder, data editor, index management.
   # Access: http://localhost:3141 (via --profile ui)
@@ -583,6 +666,7 @@ volumes:
   oelite-mongo-configsvr3-data:
   oelite-mongo-shard1-data:
   oelite-mongo-shard1-arb-data:
+  oelite-mongo-auth-data:
   oelite-redis-data:
   oelite-clickhouse-data:
   oelite-kafka-data:

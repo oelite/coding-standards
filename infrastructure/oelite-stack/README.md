@@ -77,6 +77,8 @@ All app code connects to these **fixed canonical endpoints**:
 | Service | Endpoint | Notes |
 |---|---|---|
 | MongoDB | `mongodb://localhost:27017/?directConnection=true` | via mongos (sharded) |
+| MongoDB (auth-enabled) | `mongodb://localhost:27100/?authSource=admin` | opt-in profile `mongo-auth` (least-privilege tests only) |
+| Redis | `localhost:6379` | SELECT db number per project |
 | Redis | `localhost:6379` | SELECT db number per project |
 | ClickHouse | `localhost:8123` (HTTP) | Native TCP 9000 internal-only |
 | Kafka | `localhost:9092` | KRaft mode (no ZK) |
@@ -84,6 +86,60 @@ All app code connects to these **fixed canonical endpoints**:
 | MinIO | `localhost:9000` (API), `9001` (Console) | User + pass in `.env` |
 | OpenSearch | `https://localhost:9200` | Single-node; admin credentials are in `.env` (`OPENSEARCH_PASSWORD`) |
 | Mailpit | `localhost:1025` (SMTP), `http://localhost:8025` (UI/API) | Shared test mailbox — filter by recipient |
+
+### Dedicated authorization-enabled MongoDB (least-privilege tests)
+
+The singleton sharded cluster on `27017` does **not** enforce authorization
+(an unauthenticated client can read everything). A small class of security tests
+must prove that a least-privilege principal is refused *by the database itself*
+— e.g. `jupiter/apex` #1121 AC-A / #954 AC-T4, where an insert-only audit
+principal may `insert` but must not `find`/`count`/`update`/`delete`. Those
+tests require a server that actually enforces `auth` + `keyFile`; on a
+non-enforcing instance the control is unprovable and the test fails loudly.
+
+Enabling auth on the sharded replica set is invasive (keyFile across all
+config servers + the shard + mongos, plus replSet reconfiguration) and would
+risk every consumer of the singleton. Instead, the stack ships a **dedicated,
+opt-in, authorization-enabled single-node** `mongod` on a non-default port with
+its own volume and a keyFile generated inside that volume. It is defined in the
+canonical `docker-compose.shared.yml` (never a per-repo compose, never
+`docker run`) and is gated behind the `mongo-auth` compose profile, so a normal
+`./oelite-stack.sh up` does **not** start it.
+
+| Property | Value |
+|---|---|
+| Service / container | `oelite-mongo-auth` (`oelite-mongo-auth`) |
+| Port | `27100` |
+| Admin identity | `MONGO_ROOT_USER` from `.env` (role `root` on `admin`) |
+| Database created on first init | `apex_it` |
+| KeyFile | generated once inside the `oelite-mongo-auth-data` volume; never committed |
+| Isolation | **not** connected to the sharded cluster; does not touch `27017` |
+
+**Admin URI shape** (the password is in `.env`; never commit or echo it):
+
+```
+mongodb://<root-user>:<root-pass>@localhost:27100/?authSource=admin
+```
+
+The Apex least-privilege test reads this value from
+`APEX_TEST_MONGODB_ADMIN_CONNECTION_STRING`. To use it locally, export the
+real value (from `.env`) into that variable, then run the test — the dedicated
+instance must be up:
+
+```bash
+./oelite-stack.sh mongo-auth up      # starts + waits for auth-enabled health + verifies
+./oelite-stack.sh mongo-auth env     # prints the URI shape (placeholders only)
+./oelite-stack.sh mongo-auth status  # show the dedicated container(s)
+./oelite-stack.sh mongo-auth down    # stop; volume (users/keys) is preserved
+```
+
+`./oelite-stack.sh mongo-auth up` runs `tests/test-mongo-auth.sh` as a hard
+verification: it asserts root auth succeeds **and** an unauthenticated
+`listDatabases` is refused. Any other outcome is a loud failure (fail closed).
+
+> This instance exists for least-privilege / authorization-enforcement tests
+> only. App code still connects to the sharded cluster on `27017` per the
+> standard. See standard 16 § "MongoDB Is a Sharded Replica Set" and #299.
 
 ### Per-Project Onboarding
 
@@ -698,6 +754,9 @@ Arithmetic for the RabbitMQ 2 GiB limit merged by MR !227:
 
 (With the pre-!227 RabbitMQ limit of 512 MiB the same sums were 13,440 MiB core / 15,232 MiB with UIs.)
 
+The opt-in `mongo-auth` profile (`oelite-mongo-auth`, 512 MiB) is **not** part of these totals:
+it is started only via `./oelite-stack.sh mongo-auth up`.
+
 > **Kafka sizing** (coding-standards#208): the broker JVM heap is explicitly bounded to
 > 512 MiB (`KAFKA_HEAP_OPTS`) under the 1,024 MiB container limit. Without the override
 > the cp-kafka image defaults to `-Xms1G -Xmx1G`, which equals the container limit and
@@ -753,6 +812,8 @@ Tested on: 23 GB RAM, 8+ core machines. Use `--no-ui` on memory-constrained mach
 ./oelite-stack.sh health    # Health check
 ./oelite-stack.sh status    # Show running containers
 ./oelite-stack.sh logs      # Tail logs (optional: oelite-mongos)
+./oelite-stack.sh mongo-auth up|down|status|env
+                            # Opt-in authorization-enabled MongoDB (27100)
 ./oelite-stack.sh clean     # DELETE all data (irreversible!)
 ```
 
