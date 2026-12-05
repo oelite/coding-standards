@@ -418,6 +418,59 @@ unset -f api_get api_post 2>/dev/null || true
 api_get() { _API_STATUS=500; _API_RESPONSE='{}'; }
 
 # ────────────────────────────────────────────────────────────────────
+# #263: tool-chain freshness report (TOOLCHAIN line) — best-effort, non-fatal.
+print "\nTEST 16 (#263): tool-chain staleness visibility"
+TC_FIX="$TMPROOT/toolchain-fix"
+git -c init.defaultBranch=develop init -q "$TC_FIX"
+git -C "$TC_FIX" config user.email t@t.test
+git -C "$TC_FIX" config user.name t
+print a > "$TC_FIX/f"; git -C "$TC_FIX" add f; git -C "$TC_FIX" commit -qm c1
+git -C "$TC_FIX" update-ref refs/remotes/origin/develop HEAD
+
+# current: zero behind
+OUT="$(cd "$TC_FIX" && toolchain_report 2>&1)"
+if [[ "$OUT" == "TOOLCHAIN: "*"(current)" ]]; then
+  pass 'TOOLCHAIN reports (current) when HEAD == origin/develop'
+else
+  fail "current-detection wrong: $OUT"
+fi
+
+# behind: origin/develop two commits ahead of local HEAD -> loud advisory, still rc 0
+git -C "$TC_FIX" commit -q --allow-empty -m a2
+git -C "$TC_FIX" commit -q --allow-empty -m a3
+git -C "$TC_FIX" update-ref refs/remotes/origin/develop HEAD
+git -C "$TC_FIX" reset -q --hard HEAD~2
+RC=0; OUT="$(cd "$TC_FIX" && toolchain_report 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && "$OUT" == *"2 behind origin/develop"* && "$OUT" == *"[WARN] #263"* ]]; then
+  pass 'TOOLCHAIN warns loudly when behind and never fails the command'
+else
+  fail "behind-detection wrong (rc=$RC): $OUT"
+fi
+
+# unverifiable: origin/develop ref absent -> "could not verify", rc 0
+git -C "$TC_FIX" update-ref -d refs/remotes/origin/develop
+RC=0; OUT="$(cd "$TC_FIX" && toolchain_report 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && "$OUT" == *"could not verify"* ]]; then
+  pass 'TOOLCHAIN reports could-not-verify (never silent) when the ref is absent'
+else
+  fail "unverifiable-detection wrong (rc=$RC): $OUT"
+fi
+
+# dispatch wiring: a real (non-help) command prints the line; help suppresses it
+RC=0; OUT="$("$WRAPPER" __toolchain_probe__ 2>&1)" || RC=$?
+if [[ "$OUT" == *"TOOLCHAIN:"* && "$OUT" == *"Unknown command"* ]]; then
+  pass 'dispatch prints the TOOLCHAIN line for a real command before dispatch'
+else
+  fail "dispatch TOOLCHAIN wiring wrong (rc=$RC): $OUT"
+fi
+OUT="$("$WRAPPER" help 2>&1)"
+if [[ "$OUT" != *"TOOLCHAIN:"* ]]; then
+  pass 'help suppresses the TOOLCHAIN line'
+else
+  fail "help should not print TOOLCHAIN: $OUT"
+fi
+
+# ────────────────────────────────────────────────────────────────────
 # #114 method, endpoint, and error assertions run with the #166 fixture below.
 
 print "\nTEST 20 (#131): upstream verification refuses protected tracking"

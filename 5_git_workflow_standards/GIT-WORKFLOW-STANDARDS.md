@@ -51,6 +51,16 @@ When agents push feature branches and create MRs, they need to branch from the l
 
 **Failure to sync before starting work means the agent branches from stale `develop`, increasing merge conflicts and rebases required.**
 
+### 1.5.1 Tool-chain freshness visibility (#263)
+
+A wrapper invoked from a stale checkout has an **unknown** contract: its flags, error handling, and whether a verb reports success while doing nothing are properties of a program nobody is looking at. Reports filed against stale code are filed against ghosts. To make the revision loud without making tool behaviour change mid-session (a blind auto-pull is its own hazard):
+
+- **Every non-`help` wrapper invocation prints one line** to stderr:
+  `TOOLCHAIN: <short-sha> on <branch> (<N> behind origin/develop)` — `(current)` when `N=0`, and `could not verify origin/develop ref; run worktree-sync` when the ref is not locally known. It uses only locally-fetched refs (no network fetch per invocation) and is **best-effort, never fatal** — a stale tool is sometimes the only one available, but it is never silent. Suppress with `OELITE_TOOLCHAIN_QUIET=1` for scripted callers that capture stderr.
+- **When behind, a loud `[WARN] #263` advisory follows**, naming the commit distance and telling the caller to `worktree-sync`.
+- **The bootstrap block carries a `TOOLCHAIN:` line** so every transcript records the revision it reasoned with.
+- **The IDE guard never blocks the `git fetch`/fast-forward that keeps the tool current** — being unable to update the tool because the tool's own guard is stale is a deadlock. `fetch` is deliberately absent from the guard's mutation-verb list; `worktree-sync` performs the real fetch.
+
 ---
 
 ## 1.6 Post-Merge Sync (After MR Merged)
