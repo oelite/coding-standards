@@ -491,6 +491,10 @@ services:
       retries: 5
     volumes:
       - oelite-rabbitmq-data:/var/lib/rabbitmq
+      # #290: absolute memory watermark below the 2g cap. RABBITMQ_VM_MEMORY_HIGH_WATERMARK
+      # is DEPRECATED (the image entrypoint exits 1), so configuration is a conf.d
+      # drop-in. health-check.sh verifies the RUNNING broker agrees.
+      - ./rabbitmq/20-memory-watermark.conf:/etc/rabbitmq/conf.d/20-memory-watermark.conf:ro
     networks:
       - oelite-infra
 
