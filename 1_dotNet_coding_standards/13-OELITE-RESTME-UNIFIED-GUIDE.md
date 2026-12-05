@@ -98,7 +98,7 @@ var rest = new Rest("redis://localhost:6379", config);
 #### ❌ Discouraged: Legacy Connection Strings
 ```csharp
 // Still supported but less maintainable
-var rest = new Rest("redis://localhost:6379,password=your-password", RestMode.Redis);
+var rest = new Rest("redis://localhost:6379,password=changeme", RestMode.Redis);
 ```
 
 ### 4. MongoDB Integration Standards
