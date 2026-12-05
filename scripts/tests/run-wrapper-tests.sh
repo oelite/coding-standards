@@ -2497,10 +2497,12 @@ api_get() {
       _API_STATUS=200; _API_RESPONSE="$AUDIT_CLOSES_9002" ;;
     *issues*page=1)
       _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES" ;;
-    *merge_requests*page=1)
+    *merge_requests*state=merged*page=1)
       _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_PAGE1" ;;
-    *merge_requests*page=2)
+    *merge_requests*state=merged*page=2)
       _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_PAGE2" ;;
+    *merge_requests*state=opened*page=1)
+      _API_STATUS=200; _API_RESPONSE='[]' ;;
     *)
       _API_STATUS=404; _API_RESPONSE='{}' ;;
   esac
@@ -2571,8 +2573,10 @@ api_get() {
       _API_STATUS=200; _API_RESPONSE="$AUDIT_CLOSES_DF1" ;;
     *issues*page=1)
       _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES_DF1" ;;
-    *merge_requests*page=1)
+    *merge_requests*state=merged*page=1)
       _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_DF1" ;;
+    *merge_requests*state=opened*page=1)
+      _API_STATUS=200; _API_RESPONSE='[]' ;;
     *)
       _API_STATUS=404; _API_RESPONSE='{}' ;;
   esac
@@ -2599,8 +2603,10 @@ api_get() {
       _API_STATUS=200; _API_RESPONSE="$AUDIT_CLOSES_DF2" ;;
     *issues*page=1)
       _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES_DF2" ;;
-    *merge_requests*page=1)
+    *merge_requests*state=merged*page=1)
       _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_DF2" ;;
+    *merge_requests*state=opened*page=1)
+      _API_STATUS=200; _API_RESPONSE='[]' ;;
     *)
       _API_STATUS=404; _API_RESPONSE='{}' ;;
   esac
@@ -2625,6 +2631,47 @@ if [[ ${RC:-0} -ne 0 && "$AUDIT_OUT_DF3" == *'Failed to fetch open issues (HTTP 
   pass 'fetch failure: accurate HTTP status in message, non-zero rc, no partial report'
 else
   fail "fetch-failure propagation broken (rc=$RC): $AUDIT_OUT_DF3"
+fi
+
+# ── #244: partially-delivered bucket + verbatim closing evidence ──
+# Issue #20 is linked to one MERGED ref MR (!8001) and one still-OPEN MR (!9005):
+# it must appear under [PARTIAL] (merged + open shown), NOT as closeable/review-only.
+AUDIT_OPEN_ISSUES_244='[{"iid":20,"title":"Twenty","labels":[]}]'
+AUDIT_MRS_244='[{"iid":8001,"title":"part one","description":"Refs #20","source_branch":"feature/twenty-a"}]'
+AUDIT_OPEN_MRS_244='[{"iid":9005,"title":"part two","description":"Refs #20","source_branch":"feature/twenty-b"}]'
+AUDIT_CLOSES_CALLS_244="$TMPROOT/audit-closes-244.txt"; : > "$AUDIT_CLOSES_CALLS_244"
+api_get() {
+  _API_HEADERS=""
+  case "${1:-}" in
+    *closes_issues*)
+      print -r -- "$1" >> "$AUDIT_CLOSES_CALLS_244"
+      _API_STATUS=200; _API_RESPONSE='[]' ;;
+    *issues*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_ISSUES_244" ;;
+    *merge_requests*state=merged*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_MRS_244" ;;
+    *merge_requests*state=opened*page=1)
+      _API_STATUS=200; _API_RESPONSE="$AUDIT_OPEN_MRS_244" ;;
+    *)
+      _API_STATUS=200; _API_RESPONSE='[]' ;;
+  esac
+}
+RC=0
+AUDIT_OUT_244="$(cmd_issue_audit oelite/x/y 2>&1)" || RC=$?
+if [[ ${RC:-0} -eq 0 && "$AUDIT_OUT_244" == *'[PARTIAL] 1 issue(s) PARTIALLY delivered'* && "$AUDIT_OUT_244" == *'Twenty'* && "$AUDIT_OUT_244" == *'!8001'* && "$AUDIT_OUT_244" == *'!9005'* ]]; then
+  pass '#244 partially-delivered bucket shows merged and still-open MRs'
+else
+  fail "#244 partial bucket wrong (rc=$RC): $AUDIT_OUT_244"
+fi
+if [[ "$AUDIT_OUT_244" != *'[ACTION] 1 issue(s) CLOSED BY a merged MR'* && "$AUDIT_OUT_244" != *'[REVIEW]'* ]]; then
+  pass '#244 partial issue is NOT reported as closeable or review-only'
+else
+  fail "#244 partial issue mis-bucketed: $AUDIT_OUT_244"
+fi
+if [[ "$AUDIT_OUT_244" == *'Open MRs: 1 (complete; 1 page(s))'* ]]; then
+  pass '#244 open-MR scan is paginated and its count reported'
+else
+  fail "#244 open-MR count line wrong: $AUDIT_OUT_244"
 fi
 
 unset -f api_put api_get get_pat 2>/dev/null || true
