@@ -105,6 +105,7 @@ class ReadinessTests(unittest.TestCase):
     def test_approval_axis_returns_state_count_required(self):
         # #165: counts come from approved_by; the approved flag alone proves
         # nothing, so unverifiable evidence reports unknown, not approved.
+        # #271: the state text distinguishes RAW recorded from EXACT-HEAD.
         self.assertEqual(
             module.approval_axis({"approved": True, "approved_by": [{"user": {}}, {"user": {}}],
                                   "approvals_required": 2}),
@@ -122,12 +123,43 @@ class ReadinessTests(unittest.TestCase):
             module.approval_axis({"approved": True, "approvals_required": 1,
                                   "approved_by": [{"user": {"username": "x"},
                                                    "approved_at": "2020-01-02T00:00:00Z"}]}, mr),
-            ("recorded (1 recorded, exact-head)", "1", "1"))
+            ("recorded (1 recorded, 1 exact-head)", "1", "1"))
         self.assertEqual(
             module.approval_axis({"approved": True, "approvals_required": 1,
                                   "approved_by": [{"user": {"username": "x"},
                                                    "approved_at": "2019-12-31T00:00:00Z"}]}, mr),
-            ("pending (1 recorded, not exact-head)", "1", "1"))
+            ("pending (1 recorded, 0 exact-head)", "1", "1"))
+
+    def test_approval_evidence_separates_raw_and_exact_head(self):
+        # #271: 3 recorded of which 2 are exact-head. The old wording printed
+        # "recorded (3 recorded, exact-head)" and contradicted the DEFICIT line.
+        mr = {"head_pipeline": {"id": 1, "status": "success",
+                                "created_at": "2020-01-01T00:00:00Z"}}
+        state, recorded, exact, _required, exclusions = module.approval_evidence(
+            {"approved": True, "approvals_required": 2,
+             "approved_by": [
+                 {"user": {"username": "grace.phanes"}, "approved_at": "2020-01-02T00:00:00Z"},
+                 {"user": {"username": "felix.phanes"}, "approved_at": "2020-01-03T00:00:00Z"},
+                 {"user": {"username": "olivia.phanes"}, "approved_at": "2019-12-31T00:00:00Z"}]}, mr)
+        self.assertEqual(state, "3 recorded, 2 exact-head")
+        self.assertEqual((recorded, exact), ("3", "2"))
+        self.assertEqual(exclusions, [("olivia.phanes",
+                                       "recorded before head pipeline 2020-01-01T00:00:00+00:00")])
+
+    def test_approval_evidence_names_author_exclusion(self):
+        # #271 AC2: an author approval is named as excluded-by-authorship,
+        # never silently dropped from the recorded total.
+        mr = {"author": {"username": "emma.phanes"},
+              "head_pipeline": {"id": 1, "status": "success",
+                                "created_at": "2020-01-01T00:00:00Z"}}
+        state, recorded, exact, _required, exclusions = module.approval_evidence(
+            {"approved": True, "approvals_required": 2,
+             "approved_by": [
+                 {"user": {"username": "emma.phanes"}, "approved_at": "2020-01-02T00:00:00Z"},
+                 {"user": {"username": "grace.phanes"}, "approved_at": "2020-01-02T00:00:00Z"}]}, mr)
+        self.assertEqual(state, "2 recorded, 1 exact-head")
+        self.assertEqual((recorded, exact), ("2", "1"))
+        self.assertEqual(exclusions, [("emma.phanes", "author (cannot self-approve)")])
 
     def test_status_report_renders_approval_counts_separately(self):
         output = io.StringIO()
@@ -142,6 +174,27 @@ class ReadinessTests(unittest.TestCase):
             module.status_report(self.fixture(), None)
         self.assertIn("Approvals:       unknown (approved_by=n/a, approvals_required=n/a)",
                       output.getvalue())
+
+    def test_status_report_names_excluded_approvers(self):
+        mr = dict(self.fixture(),
+                  author={"username": "emma.phanes"},
+                  head_pipeline={"id": 1, "sha": "abc", "status": "success",
+                                 "created_at": "2020-01-01T00:00:00Z"})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            module.status_report(mr,
+                                 {"approved": True, "approvals_required": 2,
+                                  "approved_by": [
+                                      {"user": {"username": "emma.phanes"},
+                                       "approved_at": "2020-01-02T00:00:00Z"},
+                                      {"user": {"username": "olivia.phanes"},
+                                       "approved_at": "2019-12-31T00:00:00Z"}]})
+        text = output.getvalue()
+        self.assertIn("Approvals:       pending (2 recorded, 0 exact-head)", text)
+        self.assertIn("Excluded:        2 approval(s) not counted: "
+                      "emma.phanes (author (cannot self-approve)); "
+                      "olivia.phanes (recorded before head pipeline 2020-01-01T00:00:00+00:00)",
+                      text)
 
 
 class ReadinessCliTests(unittest.TestCase):

@@ -1841,23 +1841,35 @@ if [[ "$OUT" == *'Approvals:       none (0 recorded)'* ]] && ! print -r -- "$OUT
 else
   fail "0/0 not rendered fail-closed (out=$OUT)"
 fi
-# A recorded approval older than the head pipeline is 'pending (not exact-head)'.
+# A recorded approval older than the head pipeline is 'pending (0 exact-head)'.
 print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"'"$STALE_TS"'"}]}' > "$STAP"
 OUT=$(python3 "$READINESS" status "$STMR" "$STAP" 2>&1)
-if [[ "$OUT" == *'Approvals:       pending (1 recorded, not exact-head)'* ]]; then
-  pass "approval predating the head pipeline renders 'pending (1 recorded, not exact-head)'"
+if [[ "$OUT" == *'Approvals:       pending (1 recorded, 0 exact-head)'* ]]; then
+  pass "approval predating the head pipeline renders 'pending (1 recorded, 0 exact-head)'"
 else
   fail "stale recorded approval not rendered pending (out=$OUT)"
 fi
-# A fresh independent approval renders 'recorded (exact-head)'.
+# A fresh independent approval renders 'recorded (1 recorded, 1 exact-head)'.
 print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"'"$APPROVE_TS"'"}]}' > "$STAP"
 OUT=$(python3 "$READINESS" status "$STMR" "$STAP" 2>&1)
-if [[ "$OUT" == *'Approvals:       recorded (1 recorded, exact-head)'* ]]; then
-  pass "approval newer than the head pipeline renders 'recorded (1 recorded, exact-head)'"
+if [[ "$OUT" == *'Approvals:       recorded (1 recorded, 1 exact-head)'* ]]; then
+  pass "approval newer than the head pipeline renders 'recorded (1 recorded, 1 exact-head)'"
 else
   fail "fresh recorded approval not rendered recorded (out=$OUT)"
 fi
+# #271: raw and exact-head counts differ (3 recorded, 2 exact-head) and the
+# excluded approver is named with the reason — the summary must never claim
+# 3 exact-head when the DEFICIT line counts 2.
+print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"'"$APPROVE_TS"'"},{"user":{"username":"felix.phanes"},"approved_at":"'"$APPROVE_TS"'"},{"user":{"username":"olivia.phanes"},"approved_at":"'"$STALE_TS"'"}]}' > "$STAP"
+OUT=$(python3 "$READINESS" status "$STMR" "$STAP" 2>&1)
+if [[ "$OUT" == *'Approvals:       3 recorded, 2 exact-head'* ]] &&
+   [[ "$OUT" == *'Excluded:        1 approval(s) not counted: olivia.phanes (recorded before head pipeline '* ]]; then
+  pass "#271: summary separates 3 recorded from 2 exact-head and names olivia.phanes as excluded"
+else
+  fail "#271 raw/exact-head counts not separated or exclusion not named (out=$OUT)"
+fi
 # Without head-pipeline evidence the exact-head claim is unverifiable.
+print '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"'"$APPROVE_TS"'"}]}' > "$STAP"
 print '{"iid":15,"state":"opened","title":"t","sha":"'"$REVIEWED_SHA"'"}' > "$STMR"
 OUT=$(python3 "$READINESS" status "$STMR" "$STAP" 2>&1)
 if [[ "$OUT" == *'Approvals:       unknown (1 recorded, exact-head unverifiable)'* ]]; then
