@@ -9983,13 +9983,15 @@ cmd_issue_audit() {
   local pat
   pat=$(get_pat "emma")
 
-  local work_dir issues_dir mrs_dir
+  local work_dir issues_dir mrs_dir open_mrs_dir
   work_dir=$(mktemp -d)
   issues_dir="$work_dir/issues"
   mrs_dir="$work_dir/mrs"
-  mkdir -p "$issues_dir" "$mrs_dir"
+  open_mrs_dir="$work_dir/open_mrs"
+  mkdir -p "$issues_dir" "$mrs_dir" "$open_mrs_dir"
   local open_json="$work_dir/open_issues.json"
   local merged_json="$work_dir/merged_mrs.json"
+  local open_mrs_json="$work_dir/open_mrs.json"
   local candidates_file="$work_dir/candidates.txt"
   local closes_file="$work_dir/closes.txt"
 
@@ -10046,6 +10048,33 @@ cmd_issue_audit() {
   if ! audit_concat_pages "$mrs_dir"/page-*.json > "$merged_json"; then
     rm -rf "$work_dir"
     echo "[ERROR] Merged-MR response was malformed; refusing a partial audit (fail closed)." >&2
+    return 1
+  fi
+
+  # ── Open MRs: paginate to completion (#244 partially-delivered bucket) ──
+  local openmrs_result openmrs_rc=0 openmrs_pages openmrs_total openmrs_overflow
+  openmrs_result=$(audit_fetch_paginated "/projects/$encoded_path/merge_requests?scope=all&state=opened" "$pat" "$open_mrs_dir") || openmrs_rc=$?
+  if (( openmrs_rc != 0 )); then
+    fetch_status="${openmrs_result#ERR }"
+    if [[ "$fetch_status" == "$openmrs_result" || -z "$fetch_status" ]]; then
+      fetch_status="unknown"
+    fi
+    rm -rf "$work_dir"
+    echo "[ERROR] Failed to fetch open MRs (HTTP $fetch_status)" >&2
+    api_error_hint "$fetch_status" "$project_path"
+    return 1
+  fi
+  openmrs_pages="${openmrs_result[(ws: :)1]}"
+  openmrs_total="${openmrs_result[(ws: :)2]}"
+  openmrs_overflow="${openmrs_result[(ws: :)3]}"
+  if (( openmrs_overflow == 1 )); then
+    rm -rf "$work_dir"
+    echo "[AUDIT-OVERFLOW] Open-MR scan hit the $AUDIT_PAGE_CAP-page safety ceiling ($openmrs_total read): evidence is incomplete and cannot be trusted (fail closed)." >&2
+    return 1
+  fi
+  if ! audit_concat_pages "$open_mrs_dir"/page-*.json > "$open_mrs_json"; then
+    rm -rf "$work_dir"
+    echo "[ERROR] Open-MR response was malformed; refusing a partial audit (fail closed)." >&2
     return 1
   fi
 
@@ -10183,20 +10212,26 @@ print(",".join(str(i.get("iid")) for i in data
 import json, re, sys
 
 open_path, merged_path, closes_path = sys.argv[1], sys.argv[2], sys.argv[3]
-project = sys.argv[4]
-issues_pages = sys.argv[5]
-mrs_pages = sys.argv[6]
-candidate_count = sys.argv[7]
-checked_count = sys.argv[8]
+open_mrs_path = sys.argv[4]
+project = sys.argv[5]
+issues_pages = sys.argv[6]
+mrs_pages = sys.argv[7]
+openmrs_pages = sys.argv[8]
+candidate_count = sys.argv[9]
+checked_count = sys.argv[10]
 
-try:
-    with open(open_path) as handle:
-        open_issues = json.load(handle)
-    with open(merged_path) as handle:
-        merged_mrs = json.load(handle)
-except Exception:
-    sys.exit(3)
-if not isinstance(open_issues, list) or not isinstance(merged_mrs, list):
+def _load(path):
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except Exception:
+        return None
+    return data if isinstance(data, list) else None
+
+open_issues = _load(open_path)
+merged_mrs = _load(merged_path)
+open_mrs = _load(open_mrs_path)
+if open_issues is None or merged_mrs is None or open_mrs is None:
     sys.exit(3)
 
 closes_map = {}
@@ -10263,7 +10298,23 @@ def scan_mr(mr):
     # able to EXTEND the text scan, e.g. the comma form Closes #1, #2).
     return closing, linked
 
-# issue_iid -> (set of merged MR iids, is_authoritative_close)
+def keyword_line(mr, iid):
+    # The verbatim closing-keyword line naming this issue, or None (#244 AC4).
+    if not isinstance(mr, dict):
+        return None
+    for text in (mr.get("title") or "", mr.get("description") or ""):
+        for line in text.splitlines():
+            for m in CLOSING_RE.finditer(line):
+                if int(m.group(1) or m.group(2)) == iid:
+                    return line.strip()
+    return None
+
+mr_by_iid = {}
+for mr in merged_mrs:
+    if isinstance(mr, dict) and isinstance(mr.get("iid"), int):
+        mr_by_iid[mr["iid"]] = mr
+
+# merged linkage: issue_iid -> { merged_mr_iid: is_authoritative_close }
 linked = {}
 for mr in merged_mrs:
     if not isinstance(mr, dict):
@@ -10277,27 +10328,55 @@ for mr in merged_mrs:
     # report even when the text regex missed the id (#230 defect 1).
     linked_ids = ((refs | closing) & open_iids) | (authoritative & open_iids)
     for iid in linked_ids:
-        mrs, was_closing = linked.get(iid, (set(), False))
-        mrs.add(mr_iid)
-        linked[iid] = (mrs, was_closing or (iid in authoritative))
+        linked.setdefault(iid, {})[mr_iid] = (iid in authoritative)
+
+# open linkage: issue_iid -> set(open merged? no — still-open) MR iids (#244 AC3)
+open_mr_refs = {}
+for mr in open_mrs:
+    if not isinstance(mr, dict):
+        continue
+    mr_iid = mr.get("iid")
+    if not isinstance(mr_iid, int):
+        continue
+    closing, refs = scan_mr(mr)
+    for iid in ((refs | closing) & open_iids):
+        open_mr_refs.setdefault(iid, set()).add(mr_iid)
 
 def fmt_mrs(iids):
     return ",".join("!%d" % iid for iid in sorted(iids))
 
-closed_linked = []
-ref_linked = []
+closed_linked = []   # (iid, title, labels, evidence_str)  -- [ACTION] close now
+partial = []         # (iid, title, labels, merged_str, open_str) -- [PARTIAL]
+ref_linked = []      # (iid, title, labels, mrs)            -- [REVIEW]
 done_label = []
 for iid in sorted(open_by_iid):
     issue = open_by_iid[iid]
     title = issue.get("title") or ""
     labels = issue.get("labels") or []
-    if iid in linked:
-        mrs, authoritative = linked[iid]
-        entry = (iid, title, labels, fmt_mrs(mrs))
-        if authoritative:
-            closed_linked.append(entry)
-        else:
-            ref_linked.append(entry)
+    entry = linked.get(iid, {})
+    auth_mrs = sorted(m for m, a in entry.items() if a)
+    ref_mrs = sorted(m for m, a in entry.items() if not a)
+    openm = sorted(open_mr_refs.get(iid, set()))
+    if auth_mrs:
+        # Authoritative close: print the closing evidence verbatim (#244 AC2/AC4):
+        # the closes_issues relation AND, when present, the exact keyword line.
+        parts = []
+        for mid in auth_mrs:
+            line = keyword_line(mr_by_iid.get(mid), iid)
+            if line:
+                parts.append("!%d (closes_issues + keyword: \"%s\")" % (mid, line))
+            else:
+                parts.append("!%d (closes_issues relation)" % mid)
+        for mid in ref_mrs:
+            parts.append("!%d (ref only)" % mid)
+        if openm:
+            parts.append("also-open:%s" % fmt_mrs(openm))
+        closed_linked.append((iid, title, labels, "; ".join(parts)))
+    elif entry and openm:
+        # Some linked MRs merged, others still open — partially delivered (#244 AC3).
+        partial.append((iid, title, labels, fmt_mrs(ref_mrs), fmt_mrs(openm)))
+    elif entry:
+        ref_linked.append((iid, title, labels, fmt_mrs(list(entry.keys()))))
     elif "Done" in labels:
         done_label.append((iid, title, labels))
 
@@ -10305,6 +10384,7 @@ print("=== Post-Merge Issue Audit ===")
 print("Project: %s" % project)
 print("Open issues: %d (complete; %s page(s))" % (len(open_issues), issues_pages))
 print("Merged MRs: %d (complete; %s page(s))" % (len(merged_mrs), mrs_pages))
+print("Open MRs: %d (complete; %s page(s))" % (len(open_mrs), openmrs_pages))
 print("Linkage sources: GitLab closes_issues (authoritative, %s MR(s) cross-checked) + explicit" % checked_count)
 print("                 Refs/References/Part-of/Related-to, issue URLs, and branch IIDs")
 print("Linked MR candidates: %s merged MR(s) reference an open issue" % candidate_count)
@@ -10312,10 +10392,18 @@ print()
 
 if closed_linked:
     print("[ACTION] %d issue(s) CLOSED BY a merged MR (authoritative) but still OPEN — close them:" % len(closed_linked))
-    print("%-6s | %-40s | %-20s | %s" % ("IID", "Title", "Labels", "Merged MR(s)"))
+    print("%-6s | %-30s | %-16s | %s" % ("IID", "Title", "Labels", "Closing evidence (verbatim)"))
     print("-" * 112)
-    for iid, title, labels, mrs in closed_linked:
-        print("%-6d | %-40s | %-20s | %s" % (iid, title[:40], ",".join(labels)[:20], mrs))
+    for iid, title, labels, evidence in closed_linked:
+        print("%-6d | %-30s | %-16s | %s" % (iid, title[:30], ",".join(labels)[:16], evidence))
+    print()
+
+if partial:
+    print("[PARTIAL] %d issue(s) PARTIALLY delivered — some linked MRs merged, others still OPEN (NOT closeable yet):" % len(partial))
+    print("%-6s | %-30s | %-16s | %-14s | %s" % ("IID", "Title", "Labels", "Merged", "Still OPEN"))
+    print("-" * 112)
+    for iid, title, labels, merged_str, open_str in partial:
+        print("%-6d | %-30s | %-16s | %-14s | %s" % (iid, title[:30], ",".join(labels)[:16], merged_str, open_str))
     print()
 
 if ref_linked:
@@ -10344,13 +10432,15 @@ if definitive > 0:
         print("  oelite-gitlab.sh issue-status %s %d emma closed" % (project, iid))
 else:
     print("[SUMMARY] No issue is proven closed-by-merged-MR and no open issue carries the Done label.")
+if partial:
+    print("          %d partially-delivered issue(s) above still have OPEN linked MRs; do NOT close them yet." % len(partial))
 if ref_linked:
     print("          %d reference-linked issue(s) above need manual verification before closure." % len(ref_linked))
 print()
-print("[SCOPE] Checked every open issue against every merged MR in this project: no per_page window,")
+print("[SCOPE] Checked every open issue against every merged AND open MR in this project: no per_page window,")
 print("        no keyword-only Closes filter. closes = GitLab closes_issues (extends the text scan);")
 print("        refs = explicit reference phrasing (Refs/Part-of/issue URLs/branch IIDs).")
-' "$open_json" "$merged_json" "$closes_file" "$project_path" "$issues_pages" "$mrs_pages" "$candidate_count" "$checked_count"; then
+' "$open_json" "$merged_json" "$closes_file" "$open_mrs_json" "$project_path" "$issues_pages" "$mrs_pages" "$openmrs_pages" "$candidate_count" "$checked_count"; then
     rm -rf "$work_dir"
     echo "[ERROR] Audit report generation failed." >&2
     return 1
