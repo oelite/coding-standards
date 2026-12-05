@@ -1,10 +1,10 @@
 # Worktree-Owner DNA — Commit Attribution Protocol
 
 > **Created**: 2026-06-20<br>
-> **Last Updated**: 2026-11-28<br>
+> **Last Updated**: 2026-12-05<br>
 > **Maintained by**: Engineering Team<br>
 > **Status**: Active<br>
-> **Version**: 1.3.0
+> **Version**: 1.4.0
 
 ---
 
@@ -173,9 +173,12 @@ corrupting the owner-DNA trail this document protects.
 `scripts/hooks/pre-commit` now refuses the commit when the configured identity
 does not match the worktree's expected owner:
 
-- **Expected owner** is derived from the sanctioned sources only:
-  1. `.git-worktree-owner` (written by `worktree-create`, honours `--owner`), else
-  2. the directory name `.worktrees/<agent>` / `.worktrees/<agent>-<iid>`.
+- **Expected owner** is derived from the sanctioned sources only, **in this
+  order**:
+  1. `.git-worktree-owner` (written by `worktree-create`, honours `--owner`),
+     else
+  2. the directory name `.worktrees/<agent>` / `.worktrees/<agent>-<iid>`
+     (a `-<iid>` suffix is honoured only when it is **numeric**).
 - **Actual identity** is the effective `git config user.email`.
 - On mismatch the commit is **blocked** with a diagnostic naming both the
   expected and actual identity.
@@ -186,6 +189,58 @@ does not match the worktree's expected owner:
   drift it exists to catch).
 - **Human bypass**: `OELITE_HUMAN=1 git commit ...` (consistent with the other
   hook checks; `--no-verify` also works but is discouraged for agents).
+
+> **Authoritative signal (#243).** When the directory name and the
+> `.git-worktree-owner` file disagree, the **owner file wins** — it is checked
+> first, exactly as above. The directory name is a fallback, not an override. A
+> review worktree named after the author but owned by the reviewer
+> (e.g. `.worktrees/maya-1978-review`, owner file `marcus`) is owned by
+> **marcus**; the `maya` in the directory name is ignored by the guard because
+> the file resolves first. To change the owner, use `worktree-owner` (numeric
+> ids) or `--owner` at creation; do not hand-edit the directory name and expect
+> it to win.
+
+### Review Worktrees and the `<agent>-<id>` Parser Limit (#243)
+
+The `worktree-owner` CLI resolves a worktree id with
+`parse_worktree_id`, which accepts **only** `^[a-z]+-[0-9]+$`
+(e.g. `marcus-243`). Names with a non-numeric suffix —
+`maya-1978-review`, `olivia-1942-runtime`, `ethan-1954b` — do **not**
+parse, so `worktree-owner <id> <owner>` is refused on them. This matters
+because a review worktree is often named after the **issue author** while the
+**reviewer** owns it (Grace's !277 audit found the `review/*` and `*-review`
+patterns in active use: `maya-1978-review`, `olivia-1942-runtime`,
+`maya-1933`, `ethan-1954b`, `marcus-1945`).
+
+**Naming (sanctioned).** Create a review worktree with the reviewer as the
+agent and the author's issue as the issue id, and record the author as owner
+so the audit is green from the start:
+
+```bash
+# Reviewer (marcus) reviews issue 1978, owned by maya:
+scripts/oelite-gitlab.sh worktree-create marcus feature/review-1978 --issue 1978 --owner maya
+#   -> .worktrees/marcus-1978/ with .git-worktree-owner = "maya"
+#   -> commits authored as maya; audit reports OK
+```
+
+If you prefer the descriptive `-review` / `-runtime` suffix (or inherited an
+existing one), know that the guard will treat the owner as **UNKNOWN** when the
+name has no `.git-worktree-owner` file (the `-review` suffix is non-numeric, so
+the directory fallback does not resolve). The commit still passes (warn-only),
+but `worktree-owner --audit` will keep reporting it.
+
+**Recovery, by case.**
+
+| Case | Worktree id | Recovery |
+|------|-------------|----------|
+| Numeric id, wrong owner | `marcus-243` | `worktree-owner marcus-243 <owner>` — rewrites the owner file **and** the worktree config together; audit then reports OK. |
+| Suffixed name, wrong owner | `maya-1978-review` | `worktree-owner` cannot parse it. Either (a) set the identity directly and accept that the audit keeps reporting the name: `git -C .worktrees/maya-1978-review config --worktree user.email <owner>@phanes.ltd` (and `user.name`), or (b) recreate with a numeric id + `--owner` (preferred). The audit reporting a suffixed name is expected and acceptable; it is not drift. |
+
+The `-review` / `-runtime` suffix is therefore a **naming convenience with a
+known audit cost**: the commit guard passes (or warns UNKNOWN), the commit is
+correctly attributed once `user.email` is set, and the audit continues to list
+the worktree until it is renamed to a numeric id. There is no parser extension
+planned; use `--owner` at creation to avoid the case entirely.
 
 ### Audit All Worktrees
 
@@ -321,3 +376,4 @@ scripts/oelite-gitlab.sh worktree-create daniel feature/xxx
 | 2026-06-22 | Engineering Team | 1.1.0 | Updated workflow references from Local Merge to MR-Centric Model. Owner DNA protocol unchanged — commits still attributed to team member regardless of merge mechanism. |
 | 2026-07-22 | Engineering Team | 1.2.0 | Added `.oe-scope` compaction-resilient scope anchor — per-worktree context file auto-generated by `worktree-create`, updatable via `oe-scope` CLI command. |
 | 2026-11-28 | Ethan | 1.3.0 | Commit-time identity-drift guard in `pre-commit` (refuses a `user.email` that does not match `.git-worktree-owner`/directory owner; `OELITE_HUMAN=1` bypass) + `worktree-owner --audit` across all worktrees (issue #241). |
+| 2026-12-05 | Marcus | 1.4.0 | Documented the authoritative-signal order (owner file wins over directory name), the sanctioned review-worktree naming/ownership pattern (`--owner`), and the `worktree-owner` parser limit for `-review`/`-runtime` suffixed ids with the recovery sequence per case (issue #243). |

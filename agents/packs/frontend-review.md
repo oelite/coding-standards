@@ -73,6 +73,7 @@ Felix (primary), Jonathan (UX/design fidelity review)
 **Before approving, the reviewer MUST pull the feature branch into their review worktree and run these commands. Code review without build verification is NOT a complete review.**
 
 - [ ] Feature branch pulled into review worktree (`git fetch origin <branch> && git checkout <branch>`)
+- [ ] **Tree-state evidence (#283, §7.2.2)**: before pasting any build/lint/test output, record and paste `git -C <review-checkout> rev-parse HEAD` (must equal the reviewed SHA) and `git -C <review-checkout> status --porcelain` (must be empty). Prefer an isolated checkout at the reviewed SHA, never the author's dirty worktree.
 - [ ] Build clean (0 errors, 0 warnings) — **run `npx next build` / `ng build` in the review worktree**
 - [ ] Lint passes — **run `npm run lint` and verify output**
 - [ ] Implementer's handoff includes actual build/lint/test output (not "should pass")
