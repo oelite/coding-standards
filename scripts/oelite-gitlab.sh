@@ -8171,6 +8171,91 @@ def note_lines(body):
             yield line, False
 
 
+def governing_paragraph_text(masked, plain):
+    """#292 (BUG-253-FU, Maya !296 note 162209): decide which joined paragraph
+    text governs the withheld-phrase match.
+
+    Inline-code masking must NEVER erase an anchor word of an otherwise-real
+    retraction. The rule, in order:
+
+      1. The MASKED text is checked first. When it matches, it governs. This
+         honours the B52-6 carve-out: a retraction shape that sits WHOLLY
+         inside one inline-code span is documentation (masking leaves no
+         substantive word behind, so branch 2 below is not taken).
+      2. If masking erased an ANCHOR of an otherwise-real retraction — the
+         masked text no longer matches, the plain (de-corated but un-masked)
+         text DOES match, and the paragraph still carries prose outside its
+         code spans — the PLAIN text governs, so the retraction still withholds.
+         A paragraph whose only remaining content is a masked sentinel (plus
+         punctuation) is the whole-shape-in-one-span documentation case and is
+         left unmatched.
+      3. Otherwise the masked text governs unchanged (no match either way).
+
+    `re.search(r"\\w", masked)` is the "still carries prose" test: the U+FFFC
+    sentinel and punctuation are not word characters, and a backticked 40-hex
+    SHA is kept visible by the mask (it is scope, not prose)."""
+    if WITHHELD_PHRASE.search(masked):
+        return masked
+    if WITHHELD_PHRASE.search(plain) and re.search(r"\w", masked):
+        return plain
+    return masked
+
+
+def paragraph_texts(lines):
+    """#292 (BUG-253-FU): join each PARAGRAPH — a maximal run of consecutive
+    non-blank, non-FENCED lines — into ONE statement for withheld-phrase
+    matching, so a hard-wrapped retraction whose consent object and withhold
+    word land on separate physical lines is still recognised as a retraction.
+
+    Returns two lists aligned 1:1 with `lines`:
+      * `para_of[i]`  — the joined, de-decorated text of the paragraph
+                        containing line i, or None when line i is a fence
+                        sentinel or blank line (it belongs to no statement).
+                        Inline code spans are masked to U+FFFC, EXCEPT that a
+                        mask which would erase an anchor of an otherwise-real
+                        retraction falls back to the unmasked text (see
+                        governing_paragraph_text, #292 Maya !296 note 162209).
+      * `para_start[i]` — the index of line i's paragraph's FIRST line, used to
+                        emit at most one prose record per paragraph.
+
+    Fenced blocks (`fenced` is True) and inline code spans are documentation and
+    are NEVER joined into a statement: fence sentinels bound a paragraph, and a
+    backticked span is masked to U+FFFC before matching (a backticked 40-hex SHA
+    stays scope-visible, exactly as `visible` does in verdicts_in). A blank line
+    separates paragraphs and is never crossed."""
+    count = len(lines)
+    para_of = [None] * count
+    para_start = [None] * count
+    index = 0
+    while index < count:
+        raw, fenced = lines[index]
+        if fenced or not raw.strip():
+            index += 1
+            continue
+        stop = index
+        masked_parts = []
+        plain_parts = []
+        while stop < count:
+            body, is_fence = lines[stop]
+            if is_fence or not body.strip():
+                break
+            decorated = decorate(body)
+            masked_parts.append(re.sub(
+                r"(`+)(.+?)\1",
+                lambda m: m[0] if re.fullmatch(HEX_SHA, m[2], re.I) else "\ufffc",
+                decorated))
+            plain_parts.append(decorated)
+            stop += 1
+        masked_joined = " ".join(masked_parts).strip()
+        plain_joined = " ".join(plain_parts).strip()
+        joined = governing_paragraph_text(masked_joined, plain_joined)
+        for offset in range(index, stop):
+            para_of[offset] = joined
+            para_start[offset] = index
+        index = stop
+    return para_of, para_start
+
+
 def decorate(line):
     """Strip markdown decoration so house-style verdict lines are visible
     (Grace B1). Bold markers are removed only at word boundaries; quotes and
@@ -8387,12 +8472,26 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
     # `lines` is normally a generator (note_lines); the closing-condition helper
     # must inspect it too, so materialise it once to avoid consuming it.
     lines = list(lines)
+    # #292 (BUG-253-FU) paragraph join: a PARAGRAPH — consecutive non-blank,
+    # non-fenced lines — is ONE statement for withheld-phrase matching, so a
+    # hard-wrapped retraction whose consent object and withhold word land on
+    # separate physical lines still withholds. The join feeds the WITHHELD_PHRASE
+    # prose branch below, so every prose consumer inherits it unchanged: the
+    # #188 author-prose exemption, the #219 non-roster prose rule, the #222
+    # roster-reviewer prose rule, and the #291 final-bare-clear closing
+    # condition (which still keys off the FINAL statement's scope — the
+    # closing clear must be the note's final line; an earlier paragraph never
+    # re-establishes consent). Verdict-token parsing (LEADING/LABEL/BARE_LABEL)
+    # stays line-anchored so an explicit blocking token is classified exactly as
+    # before; fences and inline code spans are never joined.
+    para_of, para_start = paragraph_texts(lines)
+    prose_para_done = set()
     # #291 structural closing condition: when the note's FINAL non-empty line is
     # a bare scoped clearing verdict, a consent+withhold PROSE line is descriptive
     # (the explicit final clear re-establishes consent) and must not open a HOLD.
     # Token-led withholding (`## HOLD`) is deliberately NOT suppressed by this.
     ends_bare_clear = note_ends_with_bare_scoped_clear(lines, expected_sha)
-    for raw, fenced in lines:
+    for idx, (raw, fenced) in enumerate(lines):
         if fenced:
             if pending:
                 yield None, None, None, "verdict_ambiguous"
@@ -8437,10 +8536,17 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
             # Quoted verdict token opening a prose line: refuse, not ignore.
             yield None, None, None, "verdict_ambiguous"
             continue
-        elif WITHHELD_PHRASE.search(text):
+        elif WITHHELD_PHRASE.search(para_of[idx]):
             # "approval withheld" is an unambiguous consent-withholding phrase
             # even when it is not in the canonical verdict position (house
             # style: "*OFFLINE PASS; approval withheld on CI.*"). Fail closed.
+            # #292: the search runs over the whole PARAGRAPH (para_of[idx]),
+            # not one physical line, so a hard-wrapped retraction still matches.
+            # Emit at most one prose record per paragraph.
+            pkey = para_start[idx]
+            if pkey in prose_para_done:
+                continue
+            prose_para_done.add(pkey)
             # #291 closing condition: if the note's FINAL non-empty line is a bare
             # scoped clearing verdict, this consent+withhold PROSE is descriptive
             # (the explicit final clear re-establishes consent) — no HOLD record.
@@ -8451,12 +8557,12 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
             # #190b: if the note already carries an explicit verdict and this
             # line scopes the withhold to a pipeline-pending qualifier, it is
             # commentary about CI, not a second verdict.
-            if explicit_seen and PIPELINE_PENDING.search(text):
+            if explicit_seen and PIPELINE_PENDING.search(para_of[idx]):
                 # Precision (#190b, Maya !245 note 130376): an incidental
                 # red-pipeline mention in a *different* sentence or clause must
                 # not scope a withhold for an unrelated reason. The withheld
                 # phrase and the pipeline qualifier must share one sentence.
-                if not pipeline_scoped_withhold(text):
+                if not pipeline_scoped_withhold(para_of[idx]):
                     yield "HOLD", None, None, None
                     explicit_seen = True
                 continue
