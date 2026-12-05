@@ -980,6 +980,18 @@ api_get() {
         _API_RESPONSE='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}'
       fi
       return 0 ;;
+    */repository/files/.gitlab-ci.yml/raw*)
+      # #265: the security-path classifier fetches the NEW CI file at the
+      # reviewed head. Served from $ci_new_fixture (empty => non-200, so the
+      # classifier fires conservatively).
+      if [[ -n "${ci_new_fixture:-}" && -f "$ci_new_fixture" ]]; then
+        _API_STATUS=200
+        _API_RESPONSE="$(<"$ci_new_fixture")"
+      else
+        _API_STATUS=404
+        _API_RESPONSE='{"message":"404 file not found"}'
+      fi
+      return 0 ;;
     */notes*)
       notes_page=$((notes_page + 1))
       _API_STATUS="$notes_http"
@@ -3657,6 +3669,12 @@ api_get() {
   case "$1" in
     */merge_requests/999/approvals) _API_RESPONSE="$approvals_fixture" ;;
     */merge_requests/999/changes) _API_RESPONSE="$changes_fixture" ;;
+    */repository/files/.gitlab-ci.yml/raw*)
+      if [[ -n "${ci_new_fixture:-}" && -f "$ci_new_fixture" ]]; then
+        _API_STATUS=200; _API_RESPONSE="$(<"$ci_new_fixture")"
+      else
+        _API_STATUS=404; _API_RESPONSE='{"message":"404"}'
+      fi ;;
     */merge_requests/999/notes*) _API_RESPONSE="$(<"$notes_fixture")" ;;
     */merge_requests/999) _API_RESPONSE="{\"sha\": \"$REVIEWED_SHA\", \"head_pipeline\": {\"status\": \"success\", \"sha\": \"$REVIEWED_SHA\", \"created_at\": \"2026-11-24T12:00:00Z\"}, \"author\": {\"username\": \"${mr_author_fixture:-daniel.phanes}\"}, \"diff_refs\": {\"head_sha\": \"$REVIEWED_SHA\"}}" ;;
     *) _API_RESPONSE='{}' ;;
@@ -4460,6 +4478,553 @@ if [[ $E235_RC -eq 0 && "$E235_OUT" == *"[OK] Comment posted"* && "$E235_OUT" !=
 else
   fail "E235-9 got rc=$E235_RC out=$E235_OUT"
 fi
+
+# ────────────────────────────────────────────────────────────────────
+# Part CI-265 — #265: .gitlab-ci.yml fires security-path only on
+# deploy/publish semantics, never on the file name alone.
+# ────────────────────────────────────────────────────────────────────
+print "\nPart CI-265 — #265 semantic security-path for .gitlab-ci.yml"
+
+# E235-9 above replaced and unfunctioned the real verdict gate; restore the
+# wrapper's real functions, then lay THIS part's transport stubs over them so
+# the section is hermetic (its own call log, its own credential stub).
+source "$WRAPPER" help >/dev/null
+CI265_CALL_LOG="$TMPROOT/ci265-calls.log"
+: > "$CI265_CALL_LOG"
+ci265_approvals="$TMPROOT/ci265-approvals.json"
+print -r -- '{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"2026-11-24T12:00:00Z"},{"user":{"username":"felix.phanes"},"approved_at":"2026-11-24T12:00:00Z"}]}' > "$ci265_approvals"
+ci265_notes=$(fixture "$(note 2601 2026-11-24T10:00:00Z grace.phanes '## PASS')")
+api_get() {
+  if [[ "$1" == "/user" ]]; then
+    _API_STATUS=200; _API_RESPONSE='{"username":"emma.phanes","id":7}'; return 0
+  fi
+  print -r -- "GET:$1" >> "$CI265_CALL_LOG"
+  case "$1" in
+    */approvals) _API_STATUS=200; _API_RESPONSE="$(<"$ci265_approvals")"; return 0 ;;
+    */changes) _API_STATUS=200; _API_RESPONSE="${ci265_changes:-}"; return 0 ;;
+    */repository/files/.gitlab-ci.yml/raw*)
+      if [[ -n "${ci_new_fixture:-}" && -f "$ci_new_fixture" ]]; then
+        _API_STATUS=200; _API_RESPONSE="$(<"$ci_new_fixture")"
+      else
+        _API_STATUS=404; _API_RESPONSE='{"message":"404"}'
+      fi
+      return 0 ;;
+    */notes*) _API_STATUS=200; _API_RESPONSE="$(<"$ci265_notes")"; return 0 ;;
+    *) _API_STATUS=200; _API_RESPONSE="{\"sha\": \"$REVIEWED_SHA\", \"iid\": 999, \"head_pipeline\": {\"status\": \"success\", \"sha\": \"$REVIEWED_SHA\", \"created_at\": \"2026-11-24T12:00:00Z\"}, \"author\": {\"username\": \"daniel.phanes\"}, \"diff_refs\": {\"head_sha\": \"$REVIEWED_SHA\"}}"; return 0 ;;
+  esac
+}
+api_put() { print -r -- "PUT:$1" >> "$MERGE_CALL_LOG"; _API_STATUS=200; _API_RESPONSE="{\"state\":\"merged\",\"sha\":\"$REVIEWED_SHA\"}"; return 0; }
+get_pat() { print -r -- 'stub-token'; }
+get_gitlab_project_path() { print -r -- oelite/test/project; }
+
+ci_changes_fixture() { # build a /changes JSON naming .gitlab-ci.yml with a diff
+  python3 - "$1" <<'PYCIF'
+import json, sys
+print(json.dumps({"changes":[{"old_path":".gitlab-ci.yml","new_path":".gitlab-ci.yml","diff":sys.argv[1]}]}))
+PYCIF
+}
+
+# S1 — SAFE: appending a new test-only job does not summon the security
+# reviewer. The added lines all map into the new non-deploy job span.
+ci_new_add_test_job="$TMPROOT/ci-new-add-test-job.yml"
+cat > "$ci_new_add_test_job" <<'YMLS1'
+stages:
+  - test
+
+lint_everything:
+  stage: test
+  script:
+    - make lint
+
+matrix_sync_regression:
+  stage: test
+  script:
+    - zsh scripts/tests/test-check-matrix-sync.sh
+YMLS1
+ci_diff_add_test_job=$'@@ -4,5 +4,9 @@\n lint_everything:\n   stage: test\n   script:\n     - make lint\n \n+matrix_sync_regression:\n+  stage: test\n+  script:\n+    - zsh scripts/tests/test-check-matrix-sync.sh\n'
+ci265_changes="$(ci_changes_fixture "$ci_diff_add_test_job")"
+ci_new_fixture="$ci_new_add_test_job"
+: > "$CI265_CALL_LOG"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'rule security-path matched'* ]] &&
+   grep -q 'GET:/projects/oelite%2Ftest%2Fproject/repository/files/.gitlab-ci.yml/raw' "$CI265_CALL_LOG"; then
+  pass "S1 test-only job added: NO security deficit (classifier proved non-deploy; new file fetched)"
+else
+  fail "S1 got: $OUT"
+fi
+
+# S2 — FIRE: a changed line inside deploy_prod carries a deploy token.
+ci_new_deploy_script="$TMPROOT/ci-new-deploy-script.yml"
+cat > "$ci_new_deploy_script" <<'YMLS2'
+deploy_prod:
+  stage: deploy
+  environment: production
+  script:
+    - kubectl apply -f k8s/prod/
+
+lint_everything:
+  stage: test
+  script:
+    - make lint
+YMLS2
+ci_diff_deploy_script=$'@@ -3,3 +3,3 @@\n   environment: production\n   script:\n-    - kubectl apply -f k8s/\n+    - kubectl apply -f k8s/prod/\n'
+ci265_changes="$(ci_changes_fixture "$ci_diff_deploy_script")"
+ci_new_fixture="$ci_new_deploy_script"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish token on changed CI line: kubectl'* ]]; then
+  pass "S2 deploy job script change: security deficit names the SEMANTIC match"
+else
+  fail "S2 got: $OUT"
+fi
+
+# S3 — FIRE: a top-level stages change (outside any job) is conservative.
+ci_new_stages="$TMPROOT/ci-new-stages.yml"
+cat > "$ci_new_stages" <<'YMLS3'
+stages:
+  - build
+  - security
+  - deploy
+
+build_app:
+  stage: build
+  script:
+    - make build
+
+deploy_prod:
+  stage: deploy
+  script:
+    - kubectl apply -f k8s/
+YMLS3
+ci_diff_stages=$'@@ -1,4 +1,5 @@\n stages:\n   - build\n+  - security\n   - deploy\n \n'
+ci265_changes="$(ci_changes_fixture "$ci_diff_stages")"
+ci_new_fixture="$ci_new_stages"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'top-level region'* ]]; then
+  pass "S3 stages block change: fires (top-level region, conservative)"
+else
+  fail "S3 got: $OUT"
+fi
+
+# S4 — FIRE: removing a suppression (when: never) always fires, one line.
+ci_new_no_suppress="$TMPROOT/ci-new-no-suppress.yml"
+cat > "$ci_new_no_suppress" <<'YMLS4'
+verify_deploy_gating:
+  stage: test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - python3 scripts/ci/deploy-gating-matrix.py --require scripts/ci/selftest-pipeline.yml
+YMLS4
+ci_diff_no_suppress=$'@@ -3,3 +3,2 @@\n   rules:\n     - if: \x27$CI_PIPELINE_SOURCE == "merge_request_event"\x27\n-      when: never\n'
+ci265_changes="$(ci_changes_fixture "$ci_diff_no_suppress")"
+ci_new_fixture="$ci_new_no_suppress"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'CI suppression removed (when: never)'* ]]; then
+  pass "S4 suppression removed: fires even as a one-line diff (dangerous direction)"
+else
+  fail "S4 got: $OUT"
+fi
+
+# S5 — FIRE: without the new CI file the classifier cannot prove safety.
+ci265_changes="$(ci_changes_fixture "$ci_diff_add_test_job")"
+ci_new_fixture=""
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'ci new file unavailable'* ]]; then
+  pass "S5 new CI file unavailable: fires conservatively (today's behaviour)"
+else
+  fail "S5 got: $OUT"
+fi
+
+# S6 — SAFE: a deep edit inside an existing TEST job whose header is NOT in
+# the hunk. Only the full-file job mapping can prove this safe.
+ci_new_deep_lint="$TMPROOT/ci-new-deep-lint.yml"
+cat > "$ci_new_deep_lint" <<'YMLS6'
+stages:
+  - test
+
+lint_everything:
+  stage: test
+  script:
+    - make lint --strict
+
+deploy_prod:
+  stage: deploy
+  script:
+    - kubectl apply -f k8s/
+YMLS6
+ci_diff_deep_lint=$'@@ -5,4 +5,4 @@\n   stage: test\n   script:\n-    - make lint\n+    - make lint --strict\n \n'
+ci265_changes="$(ci_changes_fixture "$ci_diff_deep_lint")"
+ci_new_fixture="$ci_new_deep_lint"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'rule security-path matched'* ]]; then
+  pass "S6 deep edit in a test job (header off-hunk): NO security deficit (full-file job mapping)"
+else
+  fail "S6 got: $OUT"
+fi
+
+# S7 — FIRE: a neutral line removed from inside a deploy job (no deploy token
+# on the line itself) still fires via the removal's job position.
+ci_new_deploy_var="$TMPROOT/ci-new-deploy-var.yml"
+cat > "$ci_new_deploy_var" <<'YMLS7'
+deploy_prod:
+  stage: deploy
+  script:
+    - kubectl apply -f k8s/
+YMLS7
+ci_diff_deploy_var=$'@@ -2,3 +2,2 @@\n   stage: deploy\n-  FOO: bar\n   script:\n'
+ci265_changes="$(ci_changes_fixture "$ci_diff_deploy_var")"
+ci_new_fixture="$ci_new_deploy_var"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: deploy_prod'* ]]; then
+  pass "S7 removal inside a deploy job (no token): fires via the removal position"
+else
+  fail "S7 got: $OUT"
+fi
+
+# S8 — merge path SAFE case proceeds (no maya in approvals, no security
+# refusal) and the transport log shows the raw CI file GET.
+ci265_changes="$(ci_changes_fixture "$ci_diff_add_test_job")"
+ci_new_fixture="$ci_new_add_test_job"
+: > "$CI265_CALL_LOG"
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] &&
+   grep -q 'repository/files/.gitlab-ci.yml/raw' "$CI265_CALL_LOG"; then
+  pass "S8 merge path, provably non-deploy CI change: PROCEED (raw CI file fetched)"
+else
+  fail "S8 got rc=$RC out=$OUT"
+fi
+
+# S9 — merge path FIRE case refuses approvals_security_reviewer with the
+# semantic reason when the new file is unavailable.
+ci265_approvals_none="$TMPROOT/ci265-approvals-none.json"
+print -r -- '{"approvals_required":0,"approved_by":[]}' > "$ci265_approvals_none"
+ci265_changes="$(ci_changes_fixture "$ci_diff_deploy_script")"
+ci_new_fixture=""
+: > "$CI265_CALL_LOG"
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'diff touches the security-relevant path'* &&
+      "$OUT" == *'(reason: ci new file unavailable; firing conservatively)'* &&
+      "$OUT" == *'the security reviewer (maya)'* ]] &&
+   ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "S9 merge path, CI file unavailable: refuses the maya requirement conservatively (no PUT)"
+else
+  fail "S9 got rc=$RC out=$OUT"
+fi
+ci265_approvals="$TMPROOT/ci265-approvals.json"
+
+# S10 — the extra API call happens ONLY for a .gitlab-ci.yml change; an
+# ordinary MR (no CI file in the diff) adds no raw-file GET.
+ci265_changes='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}'
+ci_new_fixture=""
+: > "$CI265_CALL_LOG"
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 ]] && ! grep -q 'repository/files/.gitlab-ci.yml/raw' "$CI265_CALL_LOG"; then
+  pass "S10 ordinary MR (no .gitlab-ci.yml in diff): no extra raw-file API call"
+else
+  fail "S10 got rc=$RC calls=$(cat "$CI265_CALL_LOG")"
+fi
+
+# S11 — a user-added broader pattern still fires on a provably non-deploy CI
+# change: the built-in skip can never be used to evade a deliberate pattern.
+ci265_changes="$(ci_changes_fixture "$ci_diff_add_test_job")"
+ci_new_fixture="$ci_new_add_test_job"
+OUT=$(OELITE_SECURITY_PATH_PATTERNS='*.yml' cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* ]]; then
+  pass "S11 user-added *.yml pattern still fires on a non-deploy CI change (built-in skip is pattern-local)"
+else
+  fail "S11 got: $OUT"
+fi
+# S12 — FIRE: a change inside a hidden template (dot-prefixed job) cannot be
+# proven safe: real jobs inherit it via extends, so consumers are unknown.
+ci_new_template="$TMPROOT/ci-new-template.yml"
+cat > "$ci_new_template" <<'YMLS12'
+.uat-integration-auth:
+  stage: test
+  script:
+    - make test
+
+deploy_prod:
+  stage: deploy
+  script:
+    - kubectl apply -f k8s/
+YMLS12
+ci_diff_template=$'@@ -2,3 +2,3 @@
+   stage: test
+   script:
+-    - make test
++    - make test --fast
+'
+ci265_changes="$(ci_changes_fixture "$ci_diff_template")"
+ci_new_fixture="$ci_new_template"
+: > "$CI265_CALL_LOG"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: .uat-integration-auth'* ]]; then
+  pass "S12 hidden template change: fires (leading-dot job is deploy-sensitive; consumers unknown)"
+else
+  fail "S12 got: $OUT"
+fi
+
+# ── Maya's HOLD round (note 163913): value-level DAG edits, header shapes,
+# extends sources, and per-job deploy-ness. Changed lines are token-free —
+# that is the point: these must fire on JOB/BLOCK semantics, not vocabulary.
+
+# S13 — FIRE: child-pipeline `trigger:` retarget, value-only (key as context).
+ci265_s13="$TMPROOT/ci265-s13.yml"
+cat > "$ci265_s13" <<'YMLS13'
+build_app:
+  stage: build
+  script:
+    - make build
+
+deploy_child:
+  stage: deploy
+  trigger:
+    project: oelite/other/repo
+    branch: develop
+YMLS13
+ci265_changes="$(ci_changes_fixture $'@@ -6,3 +6,3 @@\n   trigger:\n     project: oelite/other/repo\n-    branch: main\n+    branch: develop\n')"
+ci_new_fixture="$ci265_s13"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'CI needs/include/trigger block changed (value-level DAG edit)'* ]]; then
+  pass "S13 trigger block VALUE edit: fires (key line stays context; block membership)"
+else
+  fail "S13 got: $OUT"
+fi
+
+# S14 — FIRE: `needs:` list-item retarget, value-only.
+ci265_s14="$TMPROOT/ci265-s14.yml"
+cat > "$ci265_s14" <<'YMLS14'
+deploy_prod:
+  stage: deploy
+  needs:
+    - job: build_other
+      artifacts: true
+YMLS14
+ci265_changes="$(ci_changes_fixture $'@@ -3,3 +3,3 @@\n   needs:\n-    - job: build_app\n+    - job: build_other\n       artifacts: true\n')"
+ci_new_fixture="$ci265_s14"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'CI needs/include/trigger block changed (value-level DAG edit)'* ]]; then
+  pass "S14 needs list-item retarget: fires (value-only DAG edit)"
+else
+  fail "S14 got: $OUT"
+fi
+
+# S15 — FIRE: job-level `include:` file retarget, value-only.
+ci265_s15="$TMPROOT/ci265-s15.yml"
+cat > "$ci265_s15" <<'YMLS15'
+deploy_prod:
+  stage: deploy
+  include:
+    - local: ci/steps-v2.yml
+YMLS15
+ci265_changes="$(ci_changes_fixture $'@@ -3,3 +3,3 @@\n   include:\n-    - local: ci/steps.yml\n+    - local: ci/steps-v2.yml\n')"
+ci_new_fixture="$ci265_s15"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'CI needs/include/trigger block changed (value-level DAG edit)'* ]]; then
+  pass "S15 job-level include retarget: fires (value-only DAG edit)"
+else
+  fail "S15 got: $OUT"
+fi
+
+# S16 — FIRE: anchor-valued deploy header (`job: &anchor`) + token-free body
+# edit. The old strict header regex misattributed the span (E4).
+ci265_s16="$TMPROOT/ci265-s16.yml"
+cat > "$ci265_s16" <<'YMLS16'
+deploy_prod: &prod_cfg
+  stage: deploy
+  FLAGS: beta
+  script:
+    - make bundle
+YMLS16
+ci265_changes="$(ci_changes_fixture $'@@ -2,3 +2,3 @@\n   stage: deploy\n-  FLAGS: alpha\n+  FLAGS: beta\n   script:\n')"
+ci_new_fixture="$ci265_s16"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: deploy_prod'* ]]; then
+  pass "S16 anchor-valued deploy header: body edit fires via job-name sensitivity"
+else
+  fail "S16 got: $OUT"
+fi
+
+# S17 — FIRE: a visible (non-hidden) template extended by a deploy job; a
+# token-free edit inside the template moves the deploy lane (E5).
+ci265_s17="$TMPROOT/ci265-s17.yml"
+cat > "$ci265_s17" <<'YMLS17'
+shared_steps:
+  script:
+    - echo shared v2
+
+deploy_prod: {extends: shared_steps}
+  stage: deploy
+  script:
+    - make bundle
+YMLS17
+ci265_changes="$(ci_changes_fixture $'@@ -1,3 +1,3 @@\n shared_steps:\n   script:\n-    - echo shared\n+    - echo shared v2\n')"
+ci_new_fixture="$ci265_s17"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: shared_steps'* ]]; then
+  pass "S17 template extended by a deploy job (inline flow form): template edit fires"
+else
+  fail "S17 got: $OUT"
+fi
+
+# S18 — FIRE: production job named outside the deploy vocabulary, judged on
+# its FULL body (`environment:`) — per-job, not per-line (E6).
+ci265_s18="$TMPROOT/ci265-s18.yml"
+cat > "$ci265_s18" <<'YMLS18'
+finalize:
+  stage: deploy
+  environment: production
+  NOTES: some
+  script:
+    - make bundle
+YMLS18
+ci265_changes="$(ci_changes_fixture $'@@ -3,3 +3,3 @@\n   environment: production\n-  NOTES: none\n+  NOTES: some\n   script:\n')"
+ci_new_fixture="$ci265_s18"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: finalize'* ]]; then
+  pass "S18 deploy-ness from the job BODY (environment:), name outside vocabulary: fires"
+else
+  fail "S18 got: $OUT"
+fi
+
+# S19 — FIRE: deploy job name containing spaces (GitLab allows them), body edit.
+ci265_s19="$TMPROOT/ci265-s19.yml"
+cat > "$ci265_s19" <<'YMLS19'
+deploy to production:
+  stage: deploy
+  FLAGS: beta
+  script:
+    - make bundle
+YMLS19
+ci265_changes="$(ci_changes_fixture $'@@ -2,3 +2,3 @@\n   stage: deploy\n-  FLAGS: alpha\n+  FLAGS: beta\n   script:\n')"
+ci_new_fixture="$ci265_s19"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: deploy to production'* ]]; then
+  pass "S19 space-named deploy job: fires (header recognition tolerates spaces)"
+else
+  fail "S19 got: $OUT"
+fi
+
+# S20 — SAFE: a template extended ONLY by a non-deploy job; editing it stays
+# safe (the extends-source sensitivity must not blanket-fire templates).
+ci265_s20="$TMPROOT/ci265-s20.yml"
+cat > "$ci265_s20" <<'YMLS20'
+shared_steps:
+  script:
+    - echo shared v2
+
+lint_job:
+  extends: shared_steps
+  stage: test
+  script:
+    - make lint
+YMLS20
+ci265_changes="$(ci_changes_fixture $'@@ -1,3 +1,3 @@\n shared_steps:\n   script:\n-    - echo shared\n+    - echo shared v2\n')"
+ci_new_fixture="$ci265_s20"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'rule security-path matched'* ]]; then
+  pass "S20 template extended only by a non-deploy job: stays safe (no blanket)"
+else
+  fail "S20 got: $OUT"
+fi
+
+# S21 — SAFE: a needs: block inside a TEST job; editing a NON-DAG line of that
+# job stays safe (block membership, not whole-job sensitivity).
+ci265_s21="$TMPROOT/ci265-s21.yml"
+cat > "$ci265_s21" <<'YMLS21'
+build_app:
+  stage: build
+  script:
+    - make build
+
+lint_everything:
+  stage: test
+  needs:
+    - build_app
+  script:
+    - make lint --strict
+YMLS21
+ci265_changes="$(ci_changes_fixture $'@@ -7,3 +7,3 @@\n   needs:\n     - build_app\n   script:\n-    - make lint\n+    - make lint --strict\n')"
+ci_new_fixture="$ci265_s21"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'rule security-path matched'* ]]; then
+  pass "S21 needs: block in a test job; non-DAG line edited: stays safe"
+else
+  fail "S21 got: $OUT"
+fi
+
+# S22 — FIRE: two-level extends chain with the BASE template EARLIER in the
+# file than the deploy job (the natural layout). A single file-order pass
+# never reaches back to the base — propagation must run to a fixpoint.
+ci265_s22="$TMPROOT/ci265-s22.yml"
+cat > "$ci265_s22" <<'YMLS22'
+shared_steps:
+  script:
+    - echo shared v2
+
+mid_tier:
+  extends: shared_steps
+  script:
+    - echo mid
+
+deploy_prod:
+  extends: mid_tier
+  stage: deploy
+  script:
+    - make bundle
+YMLS22
+ci265_changes="$(ci_changes_fixture $'@@ -1,3 +1,3 @@\n shared_steps:\n   script:\n-    - echo shared\n+    - echo shared v2\n')"
+ci_new_fixture="$ci265_s22"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: shared_steps'* ]]; then
+  pass "S22 two-level extends chain, base first: base-template edit fires (fixpoint)"
+else
+  fail "S22 got: $OUT"
+fi
+
+# S23 — SAFE: the same chain extended only by a NON-deploy job — no blanket.
+ci265_s23="$TMPROOT/ci265-s23.yml"
+cat > "$ci265_s23" <<'YMLS23'
+shared_steps:
+  script:
+    - echo shared v2
+
+mid_tier:
+  extends: shared_steps
+  script:
+    - echo mid
+
+lint_job:
+  extends: mid_tier
+  stage: test
+  script:
+    - make lint
+YMLS23
+ci265_changes="$(ci_changes_fixture $'@@ -1,3 +1,3 @@\n shared_steps:\n   script:\n-    - echo shared\n+    - echo shared v2\n')"
+ci_new_fixture="$ci265_s23"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'rule security-path matched'* ]]; then
+  pass "S23 two-level chain extended only by a non-deploy job: stays safe"
+else
+  fail "S23 got: $OUT"
+fi
+
+changes_fixture=""
+ci_new_fixture=""
 
 print ""
 print "Results: $PASS passed, $FAIL failed"

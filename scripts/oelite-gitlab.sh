@@ -967,6 +967,43 @@ api_get() {
   api_call "GET" "$1" "$2"
 }
 
+# #265: when an MR's /changes mentions `.gitlab-ci.yml`, fetch its NEW content
+# at the reviewed head so the security-path classifier can map changed lines to
+# their containing job. Prints the temp-file path (empty when the file is not
+# among the changed paths, or the fetch fails — the classifier then fires
+# conservatively, which is today's behaviour). The caller owns the temp file.
+fetch_ci_new_file() {
+  local encoded_project="$1" head_sha="$2" pat="$3" changes_file="$4"
+  [[ -n "$changes_file" && -f "$changes_file" && -n "$head_sha" ]] || return 0
+  local changed
+  changed=$(python3 - "$changes_file" <<'PYCI' 2>/dev/null
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    print("no")
+    raise SystemExit
+items = d.get("changes") if isinstance(d, dict) else None
+ok = isinstance(items, list) and any(
+    isinstance(i, dict) and (
+        i.get("new_path") == ".gitlab-ci.yml"
+        or i.get("old_path") == ".gitlab-ci.yml")
+    for i in items)
+print("yes" if ok else "no")
+PYCI
+)
+  [[ "$changed" == "yes" ]] || return 0
+  local tmp
+  tmp=$(mktemp) || return 0
+  if api_get "/projects/$encoded_project/repository/files/.gitlab-ci.yml/raw?ref=$head_sha" "$pat" \
+     && [[ "$_API_STATUS" == 200 ]]; then
+    printf '%s' "$_API_RESPONSE" > "$tmp"
+    print -r -- "$tmp"
+  else
+    rm -f "$tmp"
+  fi
+}
+
 api_post() {
   api_call "POST" "$1" "$2" "$3"
 }
@@ -5135,7 +5172,7 @@ cmd_mr_status() {
     full_verdict=$(mr_merge_verdict_gate "$mr_sha" --mr-author "$mr_author" "$notes_dir"/page-*.json 2>/dev/null) || full_verdict=""
   fi
   rm -rf "$notes_dir"
-  local changes_file clearing_file deficit_out
+  local changes_file clearing_file deficit_out ci_new_file
   changes_file=$(mktemp)
   clearing_file=$(mktemp)
   if api_get "/projects/$encoded_path/merge_requests/$mr_iid/changes" "$pat" && [[ "$_API_STATUS" == 200 ]]; then
@@ -5147,16 +5184,26 @@ cmd_mr_status() {
   if [[ -n "$full_verdict" ]]; then
     printf '%s\n' "$full_verdict" | awk '$1 == "CLEARING" { print $2 }' > "$clearing_file"
   fi
-  deficit_out=$(mr_merge_gate deficits "$mr_file" "$approvals_file" "$changes_file" "$clearing_file" "" 2>/dev/null) || deficit_out=""
+  # #265: supply the new `.gitlab-ci.yml` so the classifier can map changed
+  # lines to jobs (empty -> classifier fires conservatively).
+  ci_new_file=$(fetch_ci_new_file "$encoded_path" "$mr_sha" "$pat" "$changes_file")
+  deficit_out=$(mr_merge_gate deficits "$mr_file" "$approvals_file" "$changes_file" "$clearing_file" "" "$ci_new_file" 2>/dev/null) || deficit_out=""
+  [[ -n "$ci_new_file" ]] && rm -f "$ci_new_file"
   python3 "$SCRIPT_DIR/mr_readiness.py" status "$mr_file" "$approvals_file" "$selfv_file" || rc=$?
   # #190 AC3 / #196 AC5: the DEFICIT lines, not a raw approval count.
   local dl
   while IFS= read -r dl; do
     case "$dl" in
       DEFICIT_TRIGGER\ *) set -- ${=dl}
-        echo "  DEFICIT: triggered reviewer ${2} not satisfied — rule ${3} matched ${4} (needs an exact-head approval or a clearing exact-head verdict)" ;;
+        # #265: the matched path may carry a semantic-reason suffix containing
+        # spaces ("... (deploy/publish job definition touched: deploy_prod)"),
+        # so the tail after the rule name is joined verbatim instead of
+        # reading only ${4} and dropping the reason.
+        local ci265_reviewer="$2" ci265_rule="$3"; shift 3
+        echo "  DEFICIT: triggered reviewer ${ci265_reviewer} not satisfied — rule ${ci265_rule} matched ${(j: :)@} (needs an exact-head approval or a clearing exact-head verdict)" ;;
       TRIGGER-SELF\ *) set -- ${=dl}
-        echo "  WAIVED: triggered reviewer ${3} — author-bound (rule ${2} matched ${4}); the rule binds an independent reviewer and the two-distinct non-author floor still applies (#247)" ;;
+        local ci265_rule="$2" ci265_reviewer="$3"; shift 3
+        echo "  WAIVED: triggered reviewer ${ci265_reviewer} — author-bound (rule ${ci265_rule} matched ${(j: :)@}); the rule binds an independent reviewer and the two-distinct non-author floor still applies (#247)" ;;
       DEFICIT_COVERAGE\ *) set -- ${=dl}
         echo "  DEFICIT: approvals — ${2} distinct non-author exact-head approval(s) (${3}); requires >= 2" ;;
       DEFICIT_EVIDENCE\ *) set -- ${=dl}
@@ -7290,6 +7337,15 @@ DEFAULT_SECURITY_PATTERNS = (
     # doc all require the security reviewer under the defaults.
     "scripts/oelite-gitlab.sh",
     "scripts/tests/*",
+    # #265: `.gitlab-ci.yml` is a SEMANTIC security path, not a file-name one —
+    # triggered_rules() classifies the CI diff (with the new file from
+    # fetch_ci_new_file) and fires on deploy-sensitive jobs (judged on the
+    # job's name AND full body — Maya's HOLD note 163913), hidden templates,
+    # templates a deploy-sensitive job extends, needs/include/trigger BLOCKS
+    # (value-only edits included), top-level structure, DAG/inheritance key
+    # lines, or suppression removal. A change provably confined to concrete
+    # non-deploy job(s) does not consume a security verdict; anything the
+    # classifier cannot prove safe fires (over-trigger = safe).
     ".gitlab-ci.yml",
     "scripts/hooks/*",
     "scripts/opencode-plugin-oelite/*",
@@ -7436,7 +7492,339 @@ def changed_paths(changes):
     return paths
 
 
-def triggered_rules(paths, author, substitute, security_reviewer_set=None):
+# #265: the CI pipeline file is a security path only when the change can move
+# a deploy/publish lane — NOT merely because the file name matches. The old
+# blanket `.gitlab-ci.yml` pattern summoned the security reviewer for every CI
+# edit (checker rows, test-only jobs, wrapper flags), turning one reviewer into
+# the merge gate for harmless changes and degrading the verdicts that matter
+# (#265 measurement: seven of nine open CI MRs needed one reviewer's exact-head
+# verdict). This classifier narrows ONLY the safe direction: a `.gitlab-ci.yml`
+# change provably confined to non-deploy job semantics no longer fires
+# security-path; anything touching deploy/publish semantics, top-level pipeline
+# structure, or a suppression removal still fires, and anything we cannot
+# positively prove safe fires too (over-trigger = safe; the dangerous direction
+# is never under-triggered).
+#
+# No PyYAML: the CI image (alpine) has none and a hard import would break
+# scripts-regression, so job structure is recovered with a tolerant top-level
+# scan. The full new file is fetched by the caller (zsh) and passed as a path;
+# if it is missing the classifier fires (conservative).
+_CI_FILE = ".gitlab-ci.yml"
+# Job-header recognition (E4/E4b): a top-level key line of ANY shape — the
+# name may carry a YAML anchor (`job: &anchor`) or spaces (`deploy to
+# production:`), and both exist in real pipelines. A header line that were
+# NOT recognised would attribute the job's body to the PREVIOUS job's span,
+# so a neutral body edit inside a deploy job could be judged safe — the
+# dangerous direction. Recognise broadly; judge deploy-ness on the JOB, not
+# on the header shape.
+_CI_RESERVED_TL = frozenset((
+    "stages", "workflow", "include", "default", "variables", "image",
+    "services", "before_script", "after_script", "types", "spec", "cache",
+))
+_CI_TOPLEVEL_STRUCT_RE = re.compile(
+    r"^(stages|workflow|include|default|variables|image|services|"
+    r"before_script|after_script|types|spec)\s*:")
+_CI_DEPLOY_WORD_RE = re.compile(
+    r"(?i)(deploy|deployment|publish|release|promote|promotion|rollback|"
+    r"production|\bprod\b|nuget|docker|kubectl|helm|ship|pages|staging)")
+_CI_DEPLOY_TOKEN_RE = re.compile(
+    r"(?i)(?:\bdeploy|\bdeployment|\bpublish|\brelease|\bpromote|\bpromotion|"
+    r"\brollback|\bproduction|\bnuget\b|\bkubectl\b|\bhelm\b|\bship\b|"
+    r"docker\s+(?:push|build|login)|\baws\s+s3\b|\bscp\b|\brsync\b"
+    r"|^\s*environment\s*:|^\s*resource_group\s*:)")
+_CI_DAG_KEY_RE = re.compile(r"^(\s*)(needs|include|trigger)\s*:")
+# Not anchored: `extends:` also appears in the inline flow form on the job
+# header line (`deploy_prod: {extends: shared_steps}`) — E5. A spurious
+# capture from a script line only ADDS a sensitive name (over-fire = safe).
+_CI_EXTENDS_RE = re.compile(r"(?i)(?:^|[\s\{\[])extends\s*:\s*(.+?)\s*$")
+_CI_STAGE_VALUE_RE = re.compile(r"(?i)^stage\s*:\s*[\"']?([A-Za-z0-9_.-]+)")
+
+
+def _ci_header_name(line):
+    """Job name for a column-0 top-level key line, else None.
+
+    Blank/comment lines, YAML document markers, and lines without a colon
+    return None. The name is everything before the first colon: it may carry
+    spaces or a trailing anchor (`deploy_prod: &prod_cfg`), so it is trimmed
+    but otherwise untouched."""
+    if not line or line[0] in " \t#":
+        return None
+    if line.rstrip() in ("---", "..."):
+        return None
+    idx = line.find(":")
+    if idx <= 0:
+        return None
+    name = line[:idx].rstrip()
+    if not name or name.startswith("#"):
+        return None
+    return name
+
+
+def _ci_job_spans(text):
+    """[(name, start, end, header_line)] (1-based, inclusive) per top-level key.
+
+    Tolerant structural scan, not a YAML parse: a job begins at a column-0 key
+    line whose name is not a reserved structural key and runs to the line
+    before the next column-0 key. Block scalars and mappings inside a job are
+    indented, so they never look like a column-0 key; YAML document markers
+    and comments at column 0 are skipped. Unrecognised-shape lines keep the
+    previous job's span — the conservative fallback for a change landing on
+    such a line is the top-level-region fire, never a silent safe."""
+    lines = text.splitlines()
+    spans = []
+    cur = None
+    for i, line in enumerate(lines, start=1):
+        name = _ci_header_name(line)
+        if name is None:
+            continue
+        if name.lower() in _CI_RESERVED_TL:
+            if cur is not None:
+                spans.append(cur)
+                cur = None
+            continue
+        if cur is not None:
+            spans.append(cur)
+        cur = (name, i, len(lines), line)
+    if cur is not None:
+        spans.append(cur)
+    # Right-edge every span at the line before the next column-0 key.
+    fixed = []
+    for k, (name, a, _b, hdr) in enumerate(spans):
+        b = spans[k + 1][1] - 1 if k + 1 < len(spans) else len(lines)
+        fixed.append((name, a, b, hdr))
+    return fixed
+
+
+def _ci_line_job(spans, line_no):
+    for name, start, end, _hdr in spans:
+        if start <= line_no <= end:
+            return name
+    return None
+
+
+def _ci_extends_targets(body):
+    """Template names a job extends (E5): `extends: shared_steps`, list form,
+    and the inline flow form on the header line (`deploy_prod: {extends: x}`)."""
+    targets = []
+    for line in body:
+        m = _CI_EXTENDS_RE.search(line)
+        if not m:
+            continue
+        val = m.group(1).strip().strip("[]{}\"'")
+        for part in re.split(r"[,\s]+", val):
+            part = part.strip().strip("\"'")
+            if part:
+                targets.append(part)
+    return targets
+
+
+def _ci_job_sensitive(name, body):
+    """Deploy-ness judged on the JOB, not on one changed line (E6): a job is
+    deploy-sensitive when its NAME carries deploy vocabulary, when its
+    `stage:` value does, when it declares `environment:`/`resource_group:`,
+    when any of its lines carries a deploy token, or when it is a hidden
+    template (a leading dot — its extends consumers are unknown)."""
+    if name.startswith("."):
+        return True
+    if _CI_DEPLOY_WORD_RE.search(name):
+        return True
+    for line in body:
+        m = _CI_STAGE_VALUE_RE.match(line.strip())
+        if m and _CI_DEPLOY_WORD_RE.search(m.group(1)):
+            return True
+        if _CI_DEPLOY_TOKEN_RE.search(line):
+            return True
+    return False
+
+
+def _ci_dag_blocks(text, spans):
+    """[(start, end)] absolute line ranges of needs/include/trigger BLOCKS.
+
+    The key line alone is not enough (E1-E3): a value-only edit two lines
+    below `trigger:` leaves the key as diff context. A block runs from the
+    key line to the last line indented deeper than the key (until the next
+    non-blank line at or below the key's indent)."""
+    lines = text.splitlines()
+    blocks = []
+    for _name, start, end, _hdr in spans:
+        for i in range(start, min(end, len(lines)) + 1):
+            m = _CI_DAG_KEY_RE.match(lines[i - 1])
+            if not m:
+                continue
+            indent = len(m.group(1))
+            last = i
+            j = i
+            while j < end:
+                j += 1
+                nxt = lines[j - 1]
+                if not nxt.strip():
+                    continue
+                if len(nxt) - len(nxt.lstrip()) <= indent:
+                    break
+                last = j
+            blocks.append((i, last))
+    return blocks
+
+
+def _ci_in_block(blocks, line_no):
+    for start, end in blocks:
+        if start <= line_no <= end:
+            return True
+    return False
+
+
+def ci_change_security(changes, ci_new_path):
+    """#265: (fire, reason) for a `.gitlab-ci.yml` change.
+
+    fire=False ONLY when the change is provably confined to job(s) that are
+    demonstrably not deploy lanes; every other outcome fires (over-trigger =
+    safe). A change fires when it touches a deploy-sensitive job (judged on
+    the job's name and FULL body), a hidden template, a template that a
+    deploy-sensitive job `extends:` (E5), a needs/include/trigger BLOCK
+    (E1-E3, value-only edits included), a top-level structure key, a DAG key
+    line, a suppression removal, or any changed line carrying deploy
+    vocabulary; or when the evidence needed to prove safety is unavailable.
+    """
+    if not isinstance(changes, dict):
+        return (True, "ci diff unavailable")
+    items = changes.get("changes")
+    if not isinstance(items, list):
+        return (True, "ci diff unavailable")
+    diff = None
+    present = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if any(isinstance(item.get(k), str) and item.get(k) == _CI_FILE
+               for k in ("new_path", "old_path")):
+            present = True
+            d = item.get("diff")
+            if isinstance(d, str):
+                diff = d
+            break
+    if not present:
+        return (False, None)
+    if not diff:
+        return (True, "ci diff withheld; firing conservatively")
+    new_text = None
+    if isinstance(ci_new_path, str) and ci_new_path:
+        try:
+            with open(ci_new_path, "r") as handle:
+                new_text = handle.read()
+        except OSError:
+            new_text = None
+    if new_text is None:
+        return (True, "ci new file unavailable; firing conservatively")
+    spans = _ci_job_spans(new_text)
+    lines = new_text.splitlines()
+    dag_blocks = _ci_dag_blocks(new_text, spans)
+
+    # Sensitive job-name set: deploy-sensitive jobs and hidden templates are
+    # sensitive directly; templates that a deploy-sensitive job extends are
+    # sensitive through inheritance (E5 — the template need not be hidden).
+    sensitive_names = set()
+    body_of = {}
+    for name, a, b, hdr in spans:
+        body = [hdr] + lines[a:b]
+        body_of[name] = body
+        if _ci_job_sensitive(name, body):
+            sensitive_names.add(name)
+    # Templates that a deploy-sensitive job `extends:` inherit that job's
+    # deploy semantics (E5): a change inside such a template can move the
+    # deploy lane even though the template itself carries no deploy marker.
+    # Propagate to a FIXPOINT (N2, Maya note 163934): the natural layout
+    # `shared_steps <- mid_tier <- deploy_prod` puts the base template EARLIER
+    # in the file than the deploy job, so a single pass in file order marks
+    # mid_tier but never reaches back to shared_steps.
+    changed = True
+    while changed:
+        changed = False
+        for name, a, b, hdr in spans:
+            if name not in sensitive_names:
+                continue
+            for target in _ci_extends_targets([hdr] + lines[a:b]):
+                if target not in sensitive_names:
+                    sensitive_names.add(target)
+                    changed = True
+
+    # Walk the unified diff, tracking the new-side line number of context/added
+    # lines (and the insertion point of removed lines).
+    in_hunk = False
+    new_ln = 0
+    added = []
+    removed = []
+    any_change = False
+    for raw in diff.splitlines():
+        if raw.startswith("@@"):
+            m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
+            if not m:
+                return (True, "ci diff hunk header malformed; firing conservatively")
+            new_ln = int(m.group(1))
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if raw.startswith("+++") or raw.startswith("---") or raw.startswith("\\"):
+            continue
+        if raw.startswith("+"):
+            added.append((new_ln, raw[1:]))
+            new_ln += 1
+            any_change = True
+        elif raw.startswith("-"):
+            removed.append((new_ln, raw[1:]))
+            any_change = True
+        elif raw.startswith(" "):
+            new_ln += 1
+    if not any_change:
+        return (False, None)
+
+    def _meaningful(text):
+        stripped = text.strip()
+        return bool(stripped) and not stripped.startswith("#")
+
+    # D3: removing a suppression makes something reachable -> always fire.
+    for _, line in removed:
+        if re.match(r"^\s*when\s*:\s*never\b", line):
+            return (True, "CI suppression removed (when: never)")
+    # D1a: deploy vocabulary on an added or removed line.
+    for _, line in added + removed:
+        if not _meaningful(line):
+            continue
+        m = _CI_DEPLOY_TOKEN_RE.search(line)
+        if m:
+            return (True, "deploy/publish token on changed CI line: %s" % m.group(0).strip())
+    # D2: top-level pipeline structure changed (added or removed).
+    for _, line in added + removed:
+        if _CI_TOPLEVEL_STRUCT_RE.match(line.strip()):
+            return (True, "top-level CI structure changed (%s:)"
+                    % line.strip().split(":", 1)[0])
+    # Map every meaningful changed line (added, and removed via its new-file
+    # insertion point) to its containing job / DAG block.
+    for ln, line in added + removed:
+        if not _meaningful(line):
+            continue
+        if _ci_in_block(dag_blocks, ln):
+            return (True, "CI needs/include/trigger block changed (value-level DAG edit)")
+        m = _CI_JOB_HEADER_RE_LINE(line)
+        job = _ci_line_job(spans, ln)
+        if job is None:
+            if m and m.lower() in _CI_RESERVED_TL:
+                continue  # structural key line already caught by D2
+            return (True, "non-trivial CI change outside any job (top-level region)")
+        if job in sensitive_names:
+            return (True, "deploy/publish job definition touched: %s" % job)
+        # Concrete, demonstrably non-deploy job: safe.
+    # Proven safe: every meaningful change is confined to non-deploy job(s).
+    return (False, None)
+
+
+def _CI_JOB_HEADER_RE_LINE(line):
+    name = _ci_header_name(line)
+    return name.lower() if name else None
+
+
+def triggered_rules(paths, author, substitute, security_reviewer_set=None,
+                    changes=None, ci_new_path=""):
     """#190 AC2/#247: (rule_name, reviewers, matched_path, waived) for every rule
     whose pattern family matches a changed path. One path may fire several rules;
     every fired rule must then be satisfied (exact-head approval OR clearing
@@ -7505,6 +7893,18 @@ def triggered_rules(paths, author, substitute, security_reviewer_set=None):
         lowered = path.lower()
         for pattern in security:
             if fnmatch.fnmatch(lowered, pattern.lower()):
+                matched_path = path
+                # #265: the BUILT-IN `.gitlab-ci.yml` pattern fires only on a
+                # deploy/publish-semantic change (classified from the diff +
+                # the new file). A provably non-deploy CI change skips ONLY
+                # this built-in pattern; a user-added broader pattern that also
+                # matches still fires (below), so the narrowing can never be
+                # used to evade a deliberately added pattern.
+                if pattern.lower() == _CI_FILE:
+                    ci_fire, ci_reason = ci_change_security(changes, ci_new_path)
+                    if not ci_fire:
+                        continue
+                    matched_path = "%s (%s)" % (path, ci_reason)
                 # #251: resolve/validate the set on FIRST security-path match.
                 # MR-merge (None) refuses `security_reviewer_set_invalid` here;
                 # mr-status passes the set it has already computed, so both
@@ -7512,7 +7912,7 @@ def triggered_rules(paths, author, substitute, security_reviewer_set=None):
                 if reviewers is None:
                     reviewers = security_reviewers(author, substitute)
                 kept, waived = effective("security-path", reviewers)
-                fired.append(("security-path", kept, path, waived))
+                fired.append(("security-path", kept, matched_path, waived))
                 break
         for rule_name, patterns, rule_reviewers in TRIGGER_RULES:
             if any(fnmatch.fnmatch(lowered, pattern.lower()) for pattern in patterns):
@@ -7521,7 +7921,8 @@ def triggered_rules(paths, author, substitute, security_reviewer_set=None):
     return fired
 
 
-def report_deficits(mr, head, approvals_path, changes_path, clearing_path):
+def report_deficits(mr, head, approvals_path, changes_path, clearing_path,
+                    ci_new_path=""):
     """#190 AC3 / #196 AC5 diagnostic for `mr-status`: print DEFICIT lines
     (missing triggered reviewers with the triggering rule, coverage deficit,
     configuration refusals) instead of a raw approval count. Never refuses and
@@ -7631,7 +8032,8 @@ def report_deficits(mr, head, approvals_path, changes_path, clearing_path):
                 return
             paths.append(value)
     for rule_name, rule_reviewers, matched_path, waived in triggered_rules(
-            paths, author_role, substitute, security_reviewer_set=tuple(effective)):
+            paths, author_role, substitute, security_reviewer_set=tuple(effective),
+            changes=changes, ci_new_path=ci_new_path):
         # #247: the same author-bound-reviewer waiver the merge gate applies is
         # reported here, so `mr-status` never shows a deficit the merge gate has
         # already waived (and still shows every other deficit).
@@ -7690,7 +8092,8 @@ def main():
         report_deficits(mr, head,
                         sys.argv[3] if len(sys.argv) > 3 else "",
                         sys.argv[4] if len(sys.argv) > 4 else "",
-                        sys.argv[5] if len(sys.argv) > 5 else "")
+                        sys.argv[5] if len(sys.argv) > 5 else "",
+                        sys.argv[7] if len(sys.argv) > 7 else "")
         return
     # Approval axis: live approvals readback bound to the reviewed head.
     if pipeline is None:
@@ -7786,6 +8189,10 @@ def main():
             refuse("reviewer_exception_refused", exception, "mr_author")
     changes = load(sys.argv[4])
     paths = changed_paths(changes)
+    # #265: the fetched new `.gitlab-ci.yml` (empty when the caller did not
+    # supply it) lets the classifier map changed lines to jobs. Absent -> the
+    # classifier fires conservatively (today's behaviour).
+    ci_new_path = sys.argv[7] if len(sys.argv) > 7 else ""
     # #190 AC2: a triggered reviewer is satisfied by an exact-head approval OR
     # a clearing exact-head verdict (reported by the verdict gate via CLEARING
     # records). Missing clearing evidence degrades to approval-only, the
@@ -7799,7 +8206,7 @@ def main():
             clearing = set()
     satisfied = set(fresh_names) | set(clearing)
     self_records = []
-    for rule_name, rule_reviewers, matched_path, waived in triggered_rules(paths, author_role, substitute):
+    for rule_name, rule_reviewers, matched_path, waived in triggered_rules(paths, author_role, substitute, changes=changes, ci_new_path=ci_new_path):
         # #190 AC4: NO security exception. Naming the security reviewer on a
         # security-triggered path refuses outright — even if that reviewer has
         # already consented — because the flag itself asserts a security waiver.
@@ -7938,11 +8345,24 @@ mr_merge_gate_refuse() {
       echo "[ERROR] MR !$mr_iid has only $covered distinct exact-head non-author, non-merge-authority approval(s) (${approvers:-none}); the merge gate requires >= 2 distinct non-author, non-merge-authority approvals bound to the reviewed SHA $expected_sha (#190/#249). approvals_required=0 is not sufficient. No merge sent." >&2
       echo "[HINT] Record a second independent exact-head approval: oelite-gitlab.sh mr-approve <project-path> $mr_iid <agent>" >&2 ;;
     REFUSE\ approvals_security_reviewer\ *)
-      local security_detail security_path required_reviewers
+      # #265: the matched path may carry a semantic-reason suffix containing
+      # spaces and nested parentheses ("... (deploy/publish token on changed
+      # CI line: kubectl)"). The reviewer list is the LAST space-separated
+      # token (a comma-joined roster never contains spaces); everything before
+      # it is path + optional " (reason)".
+      local security_detail security_path required_reviewers ci265_reason=""
       security_detail="${verdict#REFUSE approvals_security_reviewer }"
-      security_path="${security_detail%% *}"
-      required_reviewers="${security_detail#* }"
-      echo "[ERROR] MR !$mr_iid diff touches the security-relevant path '$security_path'; the security reviewer (${required_reviewers:-maya}) must be among the exact-head approvals (#190). No merge sent." >&2
+      required_reviewers="${security_detail##* }"
+      security_detail="${security_detail%"$required_reviewers"}"
+      security_detail="${security_detail% }"
+      if [[ "$security_detail" == *" ("* && "$security_detail" == *")" ]]; then
+        security_path="${security_detail%% \(*}"
+        ci265_reason="${security_detail#* \(}"
+        ci265_reason="${ci265_reason%\)}"
+      else
+        security_path="$security_detail"
+      fi
+      echo "[ERROR] MR !$mr_iid diff touches the security-relevant path '$security_path'${ci265_reason:+ (reason: $ci265_reason)}; the security reviewer (${required_reviewers:-maya}) must be among the exact-head approvals (#190). No merge sent." >&2
       echo "[HINT] Have the security reviewer approve the current head: oelite-gitlab.sh mr-approve <project-path> $mr_iid ${required_reviewers%%,*}" >&2 ;;
     REFUSE\ approvals_triggered_reviewer\ *)
       local triggered_detail triggered_reviewer triggered_rule triggered_path
@@ -9638,7 +10058,12 @@ cmd_mr_merge_impl() {
   # (which refuses any security-path exception and keeps the two-approval floor
   # intact) and never to the verdict gate, so a recorded withhold always wins.
   export OELITE_REVIEWER_EXCEPTION="${reviewer_exception:-}"
-  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file" "$gate_clearing_file" "$substitute_reviewer")
+  # #265: supply the new `.gitlab-ci.yml` so the classifier can map changed
+  # lines to their containing jobs (empty -> classifier fires conservatively).
+  local ci_new_file
+  ci_new_file=$(fetch_ci_new_file "$encoded_path" "$expected_sha" "$pat" "$gate_changes_file")
+  verdict=$(mr_merge_gate approvals "$gate_mr_file" "$gate_approvals_file" "$gate_changes_file" "$gate_clearing_file" "$substitute_reviewer" "$ci_new_file")
+  [[ -n "$ci_new_file" ]] && rm -f "$ci_new_file"
   unset OELITE_SECURITY_REVIEWER_SUBSTITUTE
   unset OELITE_REVIEWER_EXCEPTION
   # #190c: the gate may emit audit records alongside the decision; the merge is
