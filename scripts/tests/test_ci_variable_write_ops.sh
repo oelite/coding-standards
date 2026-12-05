@@ -244,7 +244,29 @@ else
 fi
 
 # ── 5. Help text documents both new commands and omits argv transport ──
-help_out=$(zsh -c "source '$WRAPPER'; help" 2>/dev/null)
+# `|| true` (#301): on a failing host the source can die BEFORE `help`, and
+# under `set -e` that would abort the whole test before the diagnostic below
+# could run. A deficient capture must always reach the diagnostic.
+help_out=$(zsh -c "source '$WRAPPER'; help" 2>/dev/null) || true
+
+# #301 diagnostics: some runner hosts still produce an EMPTY sourced help
+# (the wrapper's source step dies before `help`); with stderr discarded the
+# failure was undiagnosable from CI. When the capture is deficient, re-run
+# the source with stderr VISIBLE and print name-only structural evidence:
+# the captured stderr, the byte counts, and the option state that governs $0
+# resolution (FUNCTION_ARGZERO). Nothing here prints a credential value --
+# the env loader prints name-only [OK]/[ERROR] lines by design -- and the
+# test still fails exactly as before; this only makes the failure
+# self-reporting (#301 note 163937 ask 1).
+help_bytes=${#help_out}
+if [ "$help_bytes" -lt 200 ]; then
+  echo "  [DIAG] #301: sourced help capture is only $help_bytes bytes -- re-running with stderr visible:"
+  diag_out=$(zsh -c "source '$WRAPPER'; help" 2>&1) || true
+  printf '%s\n' "$diag_out" | head -12 | sed 's/^/    [DIAG-stderr] /'
+  echo "    [DIAG] stdout bytes=$help_bytes stderr+stdout bytes=${#diag_out}"
+  echo "    [DIAG] option state: $(zsh -c 'setopt 2>/dev/null | grep -i functionargzero || echo functionargzero-unset-or-default')"
+fi
+
 if print -r -- "$help_out" | grep -q "ci-variable-set <project-path>"; then
   pass "help documents ci-variable-set"
 else
