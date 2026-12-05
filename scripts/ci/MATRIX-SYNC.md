@@ -247,17 +247,33 @@ how far the in-repo controls reach, so nothing below is read as more than it is.
   copy, or sees a deployable ref that neither resolves nor appears on the dated
   `KNOWN_ABSENT_REF` allow-list. A verifier that reports success after verifying
   nothing is refused by construction
-  (`scripts/tests/test-check-matrix-sync.sh`, 10 cases).
+  (`scripts/tests/test-check-matrix-sync.sh`, 11 cases).
 - **Effective `allow_failure`, not just the key.** The checker computes the
   value GitLab actually uses: an explicit truthy key, or a job-level
   `when: manual` with no key (GitLab's default there is `true`). Both the guard
   job and every deploy/publish job are checked
   (`scripts/tests/test-deploy-gating-allow-failure.sh`, 5 cases; `--selftest`
   case 12).
+- **Custom YAML tags fail closed (#294).** The loader used to register
+  `Loader.add_multi_constructor("!", lambda ...: None)`, so GitLab's
+  `!reference` — and any other `!`-prefixed tag — reached the checks as `None`
+  while GitLab resolved the real value. A deploy job that assembled its
+  `needs:`, `rules:`, `script:` or `allow_failure:` from `!reference` could
+  therefore be green while controlling nothing: the same class as #266. The
+  constructor now **raises**, and the load site turns that into a named,
+  non-zero diagnostic giving the tag, the file and the line/column. Nothing is
+  substituted; there is deliberately no `!reference` resolver (out of scope).
+  Proved by `--selftest` case 14 (a `!reference` in `needs:`/`rules:`, an
+  unknown `!tag`, a tag-free pipeline that still loads, and a load-bearing
+  control where dropping the tag to `None` would be green) and by
+  `scripts/tests/test-deploy-gating-custom-tags.sh` (5 cases, CLI-level, with a
+  synthesized pre-fix checker that is green on the evasive fixture — the proof
+  the refusal is what stops the false pass).
 - **The guard's own tests run in CI.** `.gitlab-ci.yml`'s `matrix-sync-regression`
   job runs `test-check-matrix-sync.sh`, `test-deploy-gating-allow-failure.sh`,
-  `--selftest`, and `sha256sum -c` on the pin. Before this, every one of those
-  ran only by hand, so the pin was a claim no pipeline verified.
+  `test-deploy-gating-custom-tags.sh`, `--selftest`, and `sha256sum -c` on the
+  pin. Before this, every one of those ran only by hand, so the pin was a claim
+  no pipeline verified.
 - **A non-author reviewer is named for the guard's inputs.** `CODEOWNERS` (root,
   mirrored at `.gitlab/CODEOWNERS`) lists `@emma.phanes` and `@marcus.phanes`
   on `/.gitlab-ci.yml`, `/scripts/ci/`, `/scripts/oelite-gitlab.sh`, and
