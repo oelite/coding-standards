@@ -10,6 +10,13 @@
 
 These templates are the golden standard for all OElite repositories.
 
+## Which repository should this issue be filed in?
+
+`coding-standards` is a **standards library plus opt-in compliance tooling**, not the platform's
+control plane. File here only when the fix changes a standard, a template, or a tool **in this
+repository**. A product's runtime bug, CI/deploy definition, or GitLab/runner settings belong to
+that product or to platform operations. See [`SCOPE.md`](../../SCOPE.md).
+
 ## Usage
 
 Copy the `.gitlab/issue_templates/` and `.gitlab/merge_request_templates/` directories into each OElite repo during **initial setup only**, or configure GitLab to use a shared template repository.
