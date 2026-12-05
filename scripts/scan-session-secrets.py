@@ -110,6 +110,46 @@ _PATH_SEGMENT_RE = re.compile(rb"[A-Za-z0-9_][A-Za-z0-9_.\-]*")
 _ENV_ASSIGNMENT_NAME_RE = re.compile(rb"[A-Z][A-Z0-9]*_[A-Z0-9_]+")
 # Leading path markers that are not identifier segments themselves.
 _PATH_PREFIXES = (b"../", b"./", b"~/", b"/")
+# #300: a CamelCase/ PascalCase identifier word — letters only, at least one
+# uppercase. A slash-separated list of >=3 such segments (for example a list of
+# service names Redis/ClickHouse/Kafka/RabbitMQ/MinIO/OpenSearch/Mailpit) is a
+# symbol list, not a secret. Letters-only (no digits) and +/= -free by
+# construction keeps the base64 evasion #199/#201 closed: a random slash-bearing
+# base64 blob carries digits and/or +/= padding and stays subject to the entropy
+# check.
+_CAMELCASE_SEGMENT_RE = re.compile(rb"[A-Za-z]+")
+_UPPER = frozenset(range(0x41, 0x5B))  # A-Z
+
+
+def _is_camelcase_symbol_list(token: bytes) -> bool:
+    """True for a slash list of >=3 CamelCase/PascalCase identifier words (#300).
+
+    Service-name lists such as ``Redis/ClickHouse/Kafka/RabbitMQ/MinIO`` are a
+    symbol list, not a high-entropy secret. A run qualifies only when it has a
+    slash, carries no base64 marker (``+``/``=``), splits into at least three
+    segments, and every segment is letters-only (``[A-Za-z]+``) and contains an
+    uppercase letter. A digit anywhere — the base64 tell — or a ``+``/``=``
+    marker disqualifies the run, so a random slash-bearing base64 blob still
+    reaches the entropy check (keeps #199/#201 closed).
+    """
+    if b"/" not in token:
+        return False
+    if b"+" in token or b"=" in token:
+        return False
+    stripped = token
+    for prefix in _PATH_PREFIXES:
+        if stripped.startswith(prefix):
+            stripped = stripped[len(prefix):]
+            break
+    segments = [segment for segment in stripped.split(b"/") if segment]
+    if len(segments) < 3:
+        return False
+    for segment in segments:
+        if not _CAMELCASE_SEGMENT_RE.fullmatch(segment):
+            return False
+        if not any(byte in _UPPER for byte in segment):
+            return False
+    return True
 
 
 def _is_path_like_token(token: bytes) -> bool:
@@ -198,7 +238,7 @@ def _is_high_entropy_candidate(candidate: bytes) -> bool:
     """
     if len(candidate) < 32:
         return False
-    if _is_path_like_token(candidate):
+    if _is_path_like_token(candidate) or _is_camelcase_symbol_list(candidate):
         return False
     if len(set(candidate)) < 12:
         return False
