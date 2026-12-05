@@ -130,7 +130,7 @@ canonical_checkout_guard() {
 }
 
 case "$cmd" in
-  up|down|clean|secrets|repair-rabbitmq)
+  up|down|clean|secrets|repair-rabbitmq|mongo-auth)
     canonical_checkout_guard
     ;;
   init)
@@ -286,6 +286,61 @@ case "$cmd" in
     docker compose -f docker-compose.shared.yml down
     ;;
 
+  mongo-auth)
+    # Dedicated authorization-enabled MongoDB (port 27100, profile mongo-auth).
+    # Canonical-checkout guard already ran above.
+    shift
+    action="${1:-up}"
+    case "$action" in
+      up)
+        ensure_secrets
+        echo "Starting dedicated authorization-enabled MongoDB (oelite-mongo-auth, port 27100)..."
+        echo "(Opt-in profile — the sharded cluster on 27017 is not touched.)"
+        docker compose -f docker-compose.shared.yml --profile mongo-auth up -d oelite-mongo-auth
+        echo "Waiting for authorization-enabled health check..."
+        waited=0
+        while :; do
+          status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' oelite-mongo-auth 2>/dev/null || echo missing)"
+          [ "$status" = "healthy" ] && break
+          if [ "$status" = "missing" ] || [ "$status" = "exited" ] || [ "$status" = "dead" ]; then
+            echo "ERROR: oelite-mongo-auth did not start (state: $status, fail closed)." >&2
+            docker logs --tail 30 oelite-mongo-auth >&2 2>/dev/null || true
+            exit 1
+          fi
+          if [ "$waited" -ge 180 ]; then
+            echo "ERROR: oelite-mongo-auth did not become healthy within 180s (fail closed)." >&2
+            exit 1
+          fi
+          sleep 2
+          waited=$((waited + 2))
+        done
+        ./tests/test-mongo-auth.sh
+        echo ""
+        echo "Admin URI shape (value from .env — never printed here):"
+        echo "  mongodb://<MONGO_ROOT_USER>:<MONGO_ROOT_PASSWORD>@localhost:27100/?authSource=admin"
+        echo "Test DB: apex_it   |   authSource: admin   |   port: 27100"
+        echo "Export the real value for the Apex least-privilege test:"
+        echo "  export APEX_TEST_MONGODB_ADMIN_CONNECTION_STRING='mongodb://<root-user>:<root-pass>@localhost:27100/?authSource=admin'"
+        ;;
+      down)
+        docker compose -f docker-compose.shared.yml --profile mongo-auth rm -sf oelite-mongo-auth mongo-auth-keyfile
+        echo "Stopped oelite-mongo-auth (named volume oelite-mongo-auth-data preserved)."
+        ;;
+      status)
+        docker compose -f docker-compose.shared.yml --profile mongo-auth ps oelite-mongo-auth mongo-auth-keyfile
+        ;;
+      env)
+        echo "Admin URI shape (replace placeholders from the stack .env):"
+        echo "  mongodb://<MONGO_ROOT_USER>:<MONGO_ROOT_PASSWORD>@localhost:27100/?authSource=admin"
+        echo "Test DB: apex_it   |   authSource: admin   |   port: 27100"
+        ;;
+      *)
+        echo "Usage: ./oelite-stack.sh mongo-auth {up|down|status|env}" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+
   clean)
     echo "WARNING: This will DELETE all OElite data volumes."
     echo "Your .env and .mongo.key credentials are preserved (gitignored)."
@@ -416,6 +471,10 @@ Usage:
   ./oelite-stack.sh repair-rabbitmq <project-slug>
                               Idempotently repair a project's RabbitMQ vhost, user,
                               and permissions (fixes ACCESS_REFUSED after drift)
+  ./oelite-stack.sh mongo-auth {up|down|status|env}
+                              Dedicated authorization-enabled MongoDB on port
+                              27100 (least-privilege integration tests; opt-in
+                              profile, does not touch the sharded cluster)
   ./oelite-stack.sh down      Stop all services (preserves volumes)
   ./oelite-stack.sh health    Run health checks against all services
   ./oelite-stack.sh status    Show running containers

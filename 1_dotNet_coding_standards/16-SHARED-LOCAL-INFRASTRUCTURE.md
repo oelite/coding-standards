@@ -86,6 +86,23 @@ mongodb://localhost:27017/?directConnection=true
 
 ## Rules
 
+### Dedicated authorization-enabled MongoDB (test-only exception)
+
+The sharded cluster above runs **without** access control by design: apps connect
+through `mongos` unauthenticated. A narrow class of security tests must prove that
+a least-privilege principal is refused *by the database itself* (e.g. Apex
+`#1121` AC-A / `#954` AC-T4: insert-only audit principal). That cannot be proven
+against a non-enforcing server.
+
+The sanctioned answer is a **dedicated, opt-in, single-node authorization-enabled
+`mongod` defined inside `infrastructure/oelite-stack`** (`oelite-mongo-auth`, compose
+profile `mongo-auth`, port `27100`, own volume + keyFile). It is part of the
+singleton stack — not a per-repo compose file and not `docker run` — and it never
+starts under the default `./oelite-stack.sh up`. Enabling auth on the sharded
+cluster itself remains prohibited without a separate Ethan/Marcus-approved change.
+See `infrastructure/oelite-stack/README.md` § "Dedicated authorization-enabled
+MongoDB (least-privilege tests)".
+
 ### ✅ REQUIRED
 
 1. **All dev work uses the shared stack.** No new `docker-compose.dev.yml` in any repo may redefine MongoDB, Redis, ClickHouse, Kafka, RabbitMQ, MinIO, OpenSearch, or Mailpit.
