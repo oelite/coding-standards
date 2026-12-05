@@ -8171,6 +8171,36 @@ def note_lines(body):
             yield line, False
 
 
+def governing_paragraph_text(masked, plain):
+    """#292 (BUG-253-FU, Maya !296 note 162209): decide which joined paragraph
+    text governs the withheld-phrase match.
+
+    Inline-code masking must NEVER erase an anchor word of an otherwise-real
+    retraction. The rule, in order:
+
+      1. The MASKED text is checked first. When it matches, it governs. This
+         honours the B52-6 carve-out: a retraction shape that sits WHOLLY
+         inside one inline-code span is documentation (masking leaves no
+         substantive word behind, so branch 2 below is not taken).
+      2. If masking erased an ANCHOR of an otherwise-real retraction — the
+         masked text no longer matches, the plain (de-corated but un-masked)
+         text DOES match, and the paragraph still carries prose outside its
+         code spans — the PLAIN text governs, so the retraction still withholds.
+         A paragraph whose only remaining content is a masked sentinel (plus
+         punctuation) is the whole-shape-in-one-span documentation case and is
+         left unmatched.
+      3. Otherwise the masked text governs unchanged (no match either way).
+
+    `re.search(r"\\w", masked)` is the "still carries prose" test: the U+FFFC
+    sentinel and punctuation are not word characters, and a backticked 40-hex
+    SHA is kept visible by the mask (it is scope, not prose)."""
+    if WITHHELD_PHRASE.search(masked):
+        return masked
+    if WITHHELD_PHRASE.search(plain) and re.search(r"\w", masked):
+        return plain
+    return masked
+
+
 def paragraph_texts(lines):
     """#292 (BUG-253-FU): join each PARAGRAPH — a maximal run of consecutive
     non-blank, non-FENCED lines — into ONE statement for withheld-phrase
@@ -8178,10 +8208,13 @@ def paragraph_texts(lines):
     word land on separate physical lines is still recognised as a retraction.
 
     Returns two lists aligned 1:1 with `lines`:
-      * `para_of[i]`  — the joined, de-decorated, inline-code-masked text of the
-                        paragraph containing line i, or None when line i is a
-                        fence sentinel or blank line (it belongs to no
-                        statement).
+      * `para_of[i]`  — the joined, de-decorated text of the paragraph
+                        containing line i, or None when line i is a fence
+                        sentinel or blank line (it belongs to no statement).
+                        Inline code spans are masked to U+FFFC, EXCEPT that a
+                        mask which would erase an anchor of an otherwise-real
+                        retraction falls back to the unmasked text (see
+                        governing_paragraph_text, #292 Maya !296 note 162209).
       * `para_start[i]` — the index of line i's paragraph's FIRST line, used to
                         emit at most one prose record per paragraph.
 
@@ -8200,18 +8233,22 @@ def paragraph_texts(lines):
             index += 1
             continue
         stop = index
-        parts = []
+        masked_parts = []
+        plain_parts = []
         while stop < count:
             body, is_fence = lines[stop]
             if is_fence or not body.strip():
                 break
             decorated = decorate(body)
-            parts.append(re.sub(
+            masked_parts.append(re.sub(
                 r"(`+)(.+?)\1",
                 lambda m: m[0] if re.fullmatch(HEX_SHA, m[2], re.I) else "\ufffc",
                 decorated))
+            plain_parts.append(decorated)
             stop += 1
-        joined = " ".join(parts).strip()
+        masked_joined = " ".join(masked_parts).strip()
+        plain_joined = " ".join(plain_parts).strip()
+        joined = governing_paragraph_text(masked_joined, plain_joined)
         for offset in range(index, stop):
             para_of[offset] = joined
             para_start[offset] = index

@@ -2105,6 +2105,81 @@ F=$(fixture \
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "B52-pair-control #292 inert paired note does not displace the prior clear"
 
+# ══════════════════════════════════════════════════════════════════════════
+# B53 (#292 masking-suppression hole, Maya !296 note 162209): inline-code
+# masking must never ERASE an anchor word of an otherwise-real retraction.
+#
+# Before this fix paragraph_texts() replaced EVERY inline-code span with a
+# sentinel before the withheld-phrase match, so a genuine retraction whose ONE
+# content word was backticked ("`approval` remains withheld", "approval remains
+# `withheld`", "`no approval` at this head") lost that anchor and silently
+# PROCEEDed — a prior same-head clear survived a real retraction. The B52-6
+# whole-shape-in-one-span carve-out stays: a retraction wholly inside one code
+# span is documentation. The rule is now: mask first; if masking erased an
+# anchor and the paragraph still carries prose outside its spans, fall back to
+# the UNMASKED match. Every withhold case below is PAIRED with a prior same-head
+# scoped clear so displacement is observable, and a pair-control proves the
+# pairing itself stays falsifiable.
+# ══════════════════════════════════════════════════════════════════════════
+
+# B53-a: the CONSENT OBJECT is backticked; the withhold word is plain prose.
+F=$(fixture \
+  "$(note 3420 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3421 2026-12-04T11:00:00Z grace.phanes "\`approval\` remains withheld at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+  'REFUSE verdict_prose_only_withhold 3421 grace' \
+  "B53-a #292 backticked consent object still withholds (masking cannot suppress)"
+
+# B53-b: the WITHHOLD WORD is backticked; the consent object is plain prose.
+F=$(fixture \
+  "$(note 3422 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3423 2026-12-04T11:00:00Z grace.phanes "approval remains \`withheld\` at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+  'REFUSE verdict_prose_only_withhold 3423 grace' \
+  "B53-b #292 backticked withhold word still withholds (masking cannot suppress)"
+
+# B53-c: the NEGATED-CONSENT phrase is entirely backticked, but the statement
+# carries other prose ("at this head") — not the whole-shape-in-one-span case.
+F=$(fixture \
+  "$(note 3424 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3425 2026-12-04T11:00:00Z grace.phanes "\`no approval\` at this head")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+  'REFUSE verdict_prose_only_withhold 3425 grace' \
+  "B53-c #292 backticked negated-consent phrase still withholds"
+
+# B53-d (control): the SAME retraction with NO backticks refuses exactly as
+# before — the fix does not change the plain-prose direction.
+F=$(fixture \
+  "$(note 3426 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3427 2026-12-04T11:00:00Z grace.phanes "approval remains withheld at $REVIEWED_SHA")")
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" \
+  'REFUSE verdict_prose_only_withhold 3427 grace' \
+  "B53-d #292 un-backticked control still withholds (unchanged)"
+
+# B53-e: a benign sentence with an INCIDENTAL inline code span and NO retraction
+# vocabulary must stay inert — masking must not manufacture a withhold.
+F=$(fixture \
+  "$(note 3428 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3429 2026-12-04T11:00:00Z grace.phanes 'Rebased onto develop and re-ran \`make test\`; the suite is green and no code changed.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B53-e #292 incidental code span with no retraction vocabulary creates no record"
+
+# B53-f: the WHOLE retraction shape inside ONE inline code span is still
+# documentation (B52-6 preserved by the mask-first rule).
+F=$(fixture \
+  "$(note 3430 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3431 2026-12-04T11:00:00Z grace.phanes "\`approval remains withheld at $REVIEWED_SHA\`")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B53-f #292 whole-shape-in-one-span retraction is documentation (B52-6 preserved)"
+
+# B53-pair-control: an inert paired note (no verdict vocabulary) must NOT
+# displace the prior clear, so the pairing itself stays falsifiable.
+F=$(fixture \
+  "$(note 3432 2026-12-04T10:00:00Z grace.phanes "Verdict: PASS at $REVIEWED_SHA")" \
+  "$(note 3433 2026-12-04T11:00:00Z grace.phanes 'Rebased onto develop and re-ran the suite; no code change.')")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "B53-pair-control #292 inert paired note does not displace the prior clear"
+
 # B27 (#196 + #209): a roster-member MR author's own verdict statement is
 # excluded from the consent set and surfaced as a SELF_VERDICT record; it
 # neither clears nor blocks THE AUTHOR — and since it is not reviewer consent,
