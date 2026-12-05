@@ -1,6 +1,7 @@
 #!/bin/bash
 # Offline regression tests for init-per-project-dbs.sh (#193 fail-closed
-# semantics; #272 mongosh 2.x SCRAM return-shape + connection-URI contract).
+# semantics; #272 mongosh 2.x SCRAM return-shape + connection-URI contract;
+# #302 the project user is created/reconciled BEFORE SCRAM verification).
 #
 # Every run uses an isolated temporary sandbox, SYNTHETIC placeholder values,
 # and a stubbed docker on PATH: no real .env is read, no service or network
@@ -176,6 +177,18 @@ assert_not_contains 'no -e NAME=value value-bearing shape' "$argv_log" 'MONGO_PR
 assert_not_contains 'no -u/-p argv auth shape' "$argv_log" ' -p '
 assert_contains 'project pass delivered via the environment' "$env_log" "MONGO_PROJECT_PASS=$SYN_PROJ_PASS"
 
+# #302: the project user is created/reconciled BEFORE the SCRAM verification.
+# The stub answers the onboarding eval silently (exit 0), so the argv log's
+# CALL order is execution order: the MONGO_AUTHENTICATE=1 onboarding exec must
+# precede the AUTH_RESULT verification exec.
+onb_line="$(grep -n 'MONGO_AUTHENTICATE=1' "$dir/docker.argv.log" | head -1 | cut -d: -f1)"
+ver_line="$(grep -n 'AUTH_RESULT=' "$dir/docker.argv.log" | head -1 | cut -d: -f1)"
+if [ -n "$onb_line" ] && [ -n "$ver_line" ] && [ "$onb_line" -lt "$ver_line" ]; then
+  ok 'ensure_project_user runs before verify_project_auth (#302)'
+else
+  bad "ensure_project_user runs before verify_project_auth (#302) — onboarding line '${onb_line:-none}', verification line '${ver_line:-none}'"
+fi
+
 # 5. Legacy numeric shape still accepted (mongo shell compatibility).
 dir="$(make_sandbox happy-numeric '1' 0)"
 set +e
@@ -265,6 +278,14 @@ if grep -qE ' -p ' "$script"; then
   bad 'argv -p auth removed from the script'
 else
   ok 'argv -p auth removed from the script'
+fi
+# #302: ensure_project_user must be DEFINED and CALLED — the original defect
+# was a definition with no call site (the identifier appeared exactly once).
+ensure_count="$(grep -c 'ensure_project_user' "$script")"
+if [ "$ensure_count" -ge 2 ]; then
+  ok "ensure_project_user is defined and called ($ensure_count occurrences) (#302)"
+else
+  bad "ensure_project_user defined but never called ($ensure_count occurrences) (#302)"
 fi
 if bash -n "$script"; then ok 'bash -n init-per-project-dbs.sh clean'; else bad 'bash -n init-per-project-dbs.sh failed'; fi
 
