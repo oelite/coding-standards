@@ -3,7 +3,11 @@ unsetopt xtrace
 emulate -L zsh
 set -euo pipefail
 
-SCRIPT_DIR="${0:A:h}"
+# Resolve the wrapper's directory from the file currently being sourced or
+# executed (%x), NOT from $0: when sourced from a shell that unsets
+# FUNCTION_ARGZERO ($0 is not the file path), $0:A:h resolves wrongly and the
+# env loader is never found, so `help` prints nothing. Fixes #301.
+SCRIPT_DIR="${${(%):-%x}:A:h}"
 ALL_AGENTS=(emma marcus daniel sophia jonathan olivia ethan maya victor grace felix isabella)
 
 # #217 D1: a `--substitute-reviewer` may only name a verdict-capable reviewer.

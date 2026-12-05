@@ -470,6 +470,30 @@ else
   fail "help should not print TOOLCHAIN: $OUT"
 fi
 
+print "\nTEST 17 (#301): sourcing works when FUNCTION_ARGZERO is unset"
+# Some CI runner images unset FUNCTION_ARGZERO globally. $0 is then NOT the
+# sourced file path, so `SCRIPT_DIR="${0:A:h}"` resolved wrongly, the env
+# loader was not found and the sourced wrapper exited 1 before printing help.
+# SCRIPT_DIR now derives from ${(%):-%x}, which is option-independent.
+RC=0; OUT="$(zsh -c "setopt no_function_argzero; source '$WRAPPER'; help" 2>&1)" || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"ci-variable-set <project-path>"* && "$OUT" != *"Failed to source"* ]]; then
+  pass 'help prints in full when the wrapper is sourced with FUNCTION_ARGZERO unset'
+else
+  fail "sourcing under no_function_argzero produced no help (rc=$RC, bytes=${#OUT})"
+fi
+RC=0; OUT="$(zsh -c "source '$WRAPPER'; help" 2>&1)" || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"ci-variable-delete <project-path>"* ]]; then
+  pass 'help still prints in full when FUNCTION_ARGZERO is set (unchanged behaviour)'
+else
+  fail "normal sourced help regressed (rc=$RC, bytes=${#OUT})"
+fi
+RC=0; OUT="$("$WRAPPER" help 2>&1)" || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"USAGE:"* && "$OUT" != *"Failed to source"* ]]; then
+  pass 'executed help is unchanged by the SCRIPT_DIR resolution fix'
+else
+  fail "executed help regressed (rc=$RC)"
+fi
+
 # ────────────────────────────────────────────────────────────────────
 # #114 method, endpoint, and error assertions run with the #166 fixture below.
 
