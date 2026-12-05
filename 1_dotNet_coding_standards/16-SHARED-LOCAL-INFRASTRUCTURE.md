@@ -120,7 +120,7 @@ The singleton and Gate E rules above govern developer machines and their worktre
 ### ❌ PROHIBITED
 
 1. **Per-repo MongoDB containers** in any `docker-compose*.yml`. The shared stack owns MongoDB.
-2. **Per-repo Redis/ClickHouse/Kafka/RabbitMQ/MinIO/OpenSearch/Mailpit** instances. Use the shared stack.
+2. **Per-repo Redis, ClickHouse, Kafka, RabbitMQ, MinIO, OpenSearch, or Mailpit** instances. Use the shared stack.
 3. **Port remapping** of the canonical ports (27017, 6379, 9092, etc.) per-repo. Conflict resolution is at the compose level, not the app level.
 4. **Connecting directly to mongod** processes (configsvr, shard). All app code MUST go through mongos on 27017.
 5. **Embedding infra credentials in repos.** Use the `.env.example` template; copy to `.env` (gitignored) for local overrides.
@@ -194,4 +194,4 @@ After implementation, the **shared infrastructure** is owned by **Ethan** (DevOp
 | 2026-10-15 | Ethan | Add shared Mailpit v1.30.2, canonical SMTP/API endpoints, and singleton enforcement. Issue #45. |
 | 2026-11-20 | Ethan | Add the ClickHouse minimum-4 GiB-RAM HARD RULE (Code 241 rationale) to the canonical infra standard; cite the UAT/Production runtime evidence and the staged-manifest drift reconciliation. Issue #145. |
 | 2026-11-24 | Ethan | Clarify that runner-side ephemeral CI `services:` are outside the developer-machine singleton, and retain them only for consuming CI integration jobs. Apex #794 / MR !405; issue #41. |
-| 2026-11-24 | Ethan | Add data-preserving per-service credential overlap/rollback runbook + offline gate/fingerprint helper (`credential-overlap.sh`, `CREDENTIAL-OVERLAP-RUNBOOK.md`) for Mongo/Redis/ClickHouse/RabbitMQ/MinIO/MongoStudioUI. Issue #123. |
+| 2026-11-24 | Ethan | Add data-preserving per-service credential overlap/rollback runbook + offline gate/fingerprint helper (`credential-overlap.sh`, `CREDENTIAL-OVERLAP-RUNBOOK.md`) for Mongo, Redis, ClickHouse, RabbitMQ, MinIO, or MongoStudioUI. Issue #123. |
