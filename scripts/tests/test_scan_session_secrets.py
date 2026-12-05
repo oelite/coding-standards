@@ -624,6 +624,55 @@ class ScannerTests(unittest.TestCase):
         self.assertIn("[PASS]", result.stdout)
         self.assertIn("scanned 3 file(s)", result.stdout)
 
+    # ── #300: CamelCase slash-list false positives ──────────────────────────
+
+    def test_camelcase_slash_list_is_not_flagged(self) -> None:
+        """#300: service-name slash lists are a symbol list, not a secret.
+
+        The exact pre-existing doc lists that false-positived MR !300 on
+        16-SHARED-LOCAL-INFRASTRUCTURE.md. Assembled from fragments so this
+        file does not itself carry a contiguous matching run.
+        """
+        lists = (
+            b"Redis/ClickHouse/Kafka/RabbitMQ/MinIO/OpenSearch/Mailpit",
+            b"Mongo/Redis/ClickHouse/RabbitMQ/MinIO/MongoStudioUI",
+        )
+        for lst in lists:
+            with self.subTest(lst=lst.decode()):
+                result = self.scan(b"services: " + lst + b"\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("[PASS]", result.stdout)
+
+    def test_slash_bearing_base64_still_flagged(self) -> None:
+        """#300 negative control: do not reopen the #199/#201 evasion.
+
+        A random slash-bearing base64 blob (digits and/or +/= padding) must
+        still reach the entropy check and fail. Assembled at runtime.
+        """
+        blobs = (
+            b"Zk9m2Qp7" + b"Lw4Rt8Yb/3Vc6Xh1J" + b"n5Gd0AsX",        # digits
+            b"AbCdEf12" + b"GhIjKl34/MnOpQr56" + b"StUvWx78",        # mixed+digits
+            b"AbCdEf12" + b"+GhIjKl34/MnOpQr56" + b"StUvWx78Yz",     # '+' marker
+            b"AbCdEf12" + b"GhIjKl34/MnOpQr56" + b"StUvWx78=",       # '=' padding
+        )
+        for blob in blobs:
+            with self.subTest(blob=blob.decode()):
+                result = self.scan(b"blob " + blob + b"\n")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("high-entropy", result.stderr)
+
+    def test_shared_infra_doc_scans_clean(self) -> None:
+        """#300: 16-SHARED-LOCAL-INFRASTRUCTURE.md on develop has no finding."""
+        doc = (
+            SCANNER.parents[1]
+            / "1_dotNet_coding_standards"
+            / "16-SHARED-LOCAL-INFRASTRUCTURE.md"
+        )
+        if not doc.is_file():
+            self.skipTest("doc not present in this checkout")
+        result = self.run_scanner(str(doc))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
