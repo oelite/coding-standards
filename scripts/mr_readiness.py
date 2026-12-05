@@ -41,35 +41,82 @@ def parse_ts(value):
     return None if ts.tzinfo is None else ts
 
 
-def approval_axis(approvals, mr=None):
-    # #165: the approved boolean and approvals_required carry no evidence of a
-    # recorded approval (GitLab reports approved=true when no rules apply).
-    # Evidence is the approved_by list; unknown evidence reports unknown.
+def _approval_name(entry):
+    user = entry.get("user") if isinstance(entry, dict) else None
+    username = user.get("username") if isinstance(user, dict) else None
+    return username if isinstance(username, str) and username else "unknown"
+
+
+def approval_evidence(approvals, mr=None):
+    """Return (state, recorded, exact_head, required, exclusions) for #271.
+
+    `state` distinguishes the RAW recorded count from the EXACT-HEAD count so a
+    reader never mistakes the two (the old "N recorded, exact-head" wording did).
+    `exclusions` names each approval that does not count, with the reason
+    (author self-approval, no timestamp, or recorded before the head pipeline),
+    so the summary cannot silently drop an approval from the total.
+
+    #165: the `approved` boolean and `approvals_required` carry no evidence of a
+    recorded approval (GitLab reports approved=true when no rules apply).
+    Evidence is the approved_by list, exact-head-verified.
+    """
     if not isinstance(approvals, dict):
-        return "unknown", "n/a", "n/a"
+        return "unknown", "n/a", "n/a", "n/a", []
     approved_by = approvals.get("approved_by")
     if approved_by is None:
         approved_by = []
-    if not isinstance(approved_by, list):
-        return "unknown", "unknown", "n/a"
     required = approvals.get("approvals_required")
     required_text = "n/a" if required is None else str(required)
+    if not isinstance(approved_by, list):
+        return "unknown", "unknown", "unknown", required_text, []
     count = len(approved_by)
     if count == 0:
-        return "none (0 recorded)", "0", required_text
+        return "none (0 recorded)", "0", "0", required_text, []
+    author = None
     pipeline_created = None
     if isinstance(mr, dict):
+        author_block = mr.get("author")
+        if isinstance(author_block, dict) and isinstance(author_block.get("username"), str):
+            author = author_block["username"]
         pipeline = mr.get("head_pipeline")
         if isinstance(pipeline, dict):
             pipeline_created = parse_ts(pipeline.get("created_at"))
     if pipeline_created is None:
-        return f"unknown ({count} recorded, exact-head unverifiable)", str(count), required_text
+        exclusions = [(_approval_name(entry), "head pipeline created_at unavailable")
+                      for entry in approved_by]
+        return (f"unknown ({count} recorded, exact-head unverifiable)",
+                str(count), "unknown", required_text, exclusions)
+    fresh = 0
+    exclusions = []
     for entry in approved_by:
-        approved_at = entry.get("approved_at") if isinstance(entry, dict) else None
-        ts = parse_ts(approved_at)
-        if ts is not None and ts >= pipeline_created:
-            return f"recorded ({count} recorded, exact-head)", str(count), required_text
-    return f"pending ({count} recorded, not exact-head)", str(count), required_text
+        name = _approval_name(entry)
+        if author is not None and name == author:
+            exclusions.append((name, "author (cannot self-approve)"))
+            continue
+        ts = parse_ts(entry.get("approved_at") if isinstance(entry, dict) else None)
+        if ts is None:
+            exclusions.append((name, "no approved_at recorded"))
+            continue
+        if ts < pipeline_created:
+            exclusions.append(
+                (name, f"recorded before head pipeline {pipeline_created.isoformat()}"))
+            continue
+        fresh += 1
+    if fresh == 0:
+        state = f"pending ({count} recorded, 0 exact-head)"
+    elif fresh < count:
+        # #271: raw and exact-head counts are different numbers and must never
+        # be conflated (the DEFICIT line reports the exact-head count).
+        state = f"{count} recorded, {fresh} exact-head"
+    else:
+        state = f"recorded ({count} recorded, {fresh} exact-head)"
+    return state, str(count), str(fresh), required_text, exclusions
+
+
+def approval_axis(approvals, mr=None):
+    """Back-compat 3-tuple view of approval_evidence (#165 callers/tests)."""
+    state, recorded, _exact_head, required, _exclusions = approval_evidence(approvals, mr)
+    return state, recorded, required
 
 
 def age_minutes(mr):
@@ -129,7 +176,7 @@ def self_verdict_axis(evidence):
 def status_report(mr, approvals, self_verdict_evidence=None):
     merge, merge_raw = merge_axis(mr)
     pipeline, pipeline_raw = pipeline_axis(mr)
-    approval, approved_by, approvals_required = approval_axis(approvals, mr)
+    approval, approved_by, _exact_head, approvals_required, approval_exclusions = approval_evidence(approvals, mr)
     deficits = self_verdict_axis(self_verdict_evidence)
     iid = mr.get("iid", "")
     state = mr.get("state", "unknown")
@@ -142,6 +189,9 @@ def status_report(mr, approvals, self_verdict_evidence=None):
     print(f"  Merge Readiness: {merge} (detailed_merge_status/merge_status={merge_raw})")
     print(f"  CI Pipeline:     {pipeline} (head_pipeline.status={pipeline_raw})")
     print(f"  Approvals:       {approval} (approved_by={approved_by}, approvals_required={approvals_required})")
+    if approval_exclusions:
+        named = "; ".join(f"{name} ({reason})" for name, reason in approval_exclusions)
+        print(f"  Excluded:        {len(approval_exclusions)} approval(s) not counted: {named}")
     print(f"  Source Branch:   {mr.get('source_branch', '')}")
     print(f"  Target Branch:   {mr.get('target_branch', '')}")
     print(f"  URL:             {mr.get('web_url', '')}")
