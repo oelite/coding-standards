@@ -2237,7 +2237,7 @@ notes_clear=$(fixture "$(note 240 2026-11-24T10:00:00Z grace.phanes '## PASS')")
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 notes_fixture="$notes_clear"; notes_page2=""; notes_full=0
 merge_run emma --sha "$REVIEWED_SHA"
-if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author, non-merge-authority approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "B30 #190c single distinct exact-head approval refuses approvals_coverage (no PUT)"
 else
   fail "B30 got rc=$RC out=$OUT"
@@ -2248,10 +2248,34 @@ fi
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "daniel.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 notes_fixture="$notes_clear"
 merge_run emma --sha "$REVIEWED_SHA"
-if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author, non-merge-authority approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "B31 #190c author approval does not satisfy reviewer coverage"
 else
   fail "B31 got rc=$RC out=$OUT"
+fi
+
+# B30b (#249): a grace + emma approval pair refuses approvals_coverage — the
+# merge authority (emma) is excluded from the independent floor, so only grace
+# counts. This is the exact pair maya flagged on !278 (note 139688, probe A10).
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "emma.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -ne 0 && "$OUT" == *'only 1 distinct exact-head non-author, non-merge-authority approval'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B30b #249 emma (merge authority) does not count toward reviewer coverage"
+else
+  fail "B30b got rc=$RC out=$OUT"
+fi
+
+# B30c (#249): a grace + felix approval pair (two distinct non-author,
+# non-emma) still proceeds — the #249 exclusion changes nothing for a normal
+# independent pair.
+approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}, {"user": {"username": "felix.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
+notes_fixture="$notes_clear"
+merge_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[OK] MR !999 merged by emma'* ]] && grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+  pass "B30c #249 two distinct non-author non-emma approvals proceed"
+else
+  fail "B30c got rc=$RC out=$OUT"
 fi
 
 # B32 (#190c): a security-relevant diff path requires the security reviewer
@@ -3258,7 +3282,7 @@ changes_fixture='{"changes":[{"old_path":"src/Query/OrderProjection.cs","new_pat
 notes_fixture="$notes_clear"
 approvals_fixture='{"approvals_required": 0, "approved_by": [{"user": {"username": "grace.phanes"}, "approved_at": "2026-11-24T12:00:00Z"}]}'
 merge_run emma --sha "$REVIEWED_SHA" --reviewer-exception victor 12 "victor OOTO"
-if [[ $RC -ne 0 && "$OUT" == *'merge gate requires >= 2 distinct non-author approvals'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
+if [[ $RC -ne 0 && "$OUT" == *'merge gate requires >= 2 distinct non-author, non-merge-authority approvals'* ]] && ! grep -q 'PUT:' "$MERGE_CALL_LOG"; then
   pass "E11 exception never lowers the two-distinct-approval coverage floor (no PUT)"
 else
   fail "E11 got rc=$RC out=$OUT"

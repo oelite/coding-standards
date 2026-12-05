@@ -7112,6 +7112,12 @@ def normalize_roster(username):
 # Non-roster names are refused on sight, at flag parse AND here in the gate.
 VERDICT_SUBSTITUTE_ROSTER = {"grace", "maya", "olivia", "marcus", "felix"}
 
+# #249: the merge authority (emma) may not count toward the two-distinct
+# reviewer-coverage floor: she is the only identity that may run mr-merge, so
+# an emma approval is not independent of the merge decision. Roster members
+# who cannot consent (victor) are not in VERDICT_SUBSTITUTE_ROSTER either.
+MERGE_AUTHORITY = "emma"
+
 # #217 D1: the ONLY sanctioned substitute channel is the explicit flag-derived
 # function parameter. This variable name is never read for a value again: any
 # non-empty ambient value that does not equal the explicit parameter is
@@ -7421,7 +7427,7 @@ def report_deficits(mr, head, approvals_path, changes_path, clearing_path):
         username = user.get("username") if isinstance(user, dict) else None
         name = normalize_roster(username) if isinstance(username, str) else ""
         ts = parse_ts(entry.get("approved_at"))
-        if not name or (author_role is not None and name == author_role):
+        if not name or name == MERGE_AUTHORITY or (author_role is not None and name == author_role):
             continue
         if ts is not None and pipeline_created is not None and ts >= pipeline_created:
             fresh.add(name)
@@ -7590,7 +7596,13 @@ def main():
     author_name = author.get("username") if isinstance(author, dict) else None
     if not isinstance(author_name, str) or not author_name:
         refuse("author_unknown")
-    independent = [entry for entry in entries if entry[0] != author_name]
+    author_role = normalize_roster(author_name)
+    # #249: exclude the merge authority (emma) from the independent set. She is
+    # the only identity that may run mr-merge, so an emma approval is not
+    # independent of the merge decision. Exclusion is by normalized role so the
+    # author check is robust to maya.phanes / maya@phanes.ltd forms.
+    excluded = {author_role, MERGE_AUTHORITY} - {""}
+    independent = [entry for entry in entries if normalize_roster(entry[0]) not in excluded]
     if not independent:
         refuse("approvals_author_only", author_name)
     fresh = [entry for entry in independent if entry[1] is not None and entry[1] >= pipeline_created]
@@ -7798,7 +7810,7 @@ mr_merge_gate_refuse() {
       coverage_detail="${verdict#REFUSE approvals_coverage }"
       covered="${coverage_detail%% *}"
       approvers="${coverage_detail#* }"
-      echo "[ERROR] MR !$mr_iid has only $covered distinct exact-head non-author approval(s) (${approvers:-none}); the merge gate requires >= 2 distinct non-author approvals bound to the reviewed SHA $expected_sha (#190). approvals_required=0 is not sufficient. No merge sent." >&2
+      echo "[ERROR] MR !$mr_iid has only $covered distinct exact-head non-author, non-merge-authority approval(s) (${approvers:-none}); the merge gate requires >= 2 distinct non-author, non-merge-authority approvals bound to the reviewed SHA $expected_sha (#190/#249). approvals_required=0 is not sufficient. No merge sent." >&2
       echo "[HINT] Record a second independent exact-head approval: oelite-gitlab.sh mr-approve <project-path> $mr_iid <agent>" >&2 ;;
     REFUSE\ approvals_security_reviewer\ *)
       local security_detail security_path required_reviewers
