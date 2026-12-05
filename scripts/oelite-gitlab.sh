@@ -7339,10 +7339,12 @@ DEFAULT_SECURITY_PATTERNS = (
     "scripts/tests/*",
     # #265: `.gitlab-ci.yml` is a SEMANTIC security path, not a file-name one —
     # triggered_rules() classifies the CI diff (with the new file from
-    # fetch_ci_new_file) and fires only on deploy/publish job definitions,
-    # hidden templates, top-level structure, DAG/inheritance edges, or
-    # suppression removal. A provably non-deploy CI change (a test-only job,
-    # a checker row) does not consume a security verdict; anything the
+    # fetch_ci_new_file) and fires on deploy-sensitive jobs (judged on the
+    # job's name AND full body — Maya's HOLD note 163913), hidden templates,
+    # templates a deploy-sensitive job extends, needs/include/trigger BLOCKS
+    # (value-only edits included), top-level structure, DAG/inheritance key
+    # lines, or suppression removal. A change provably confined to concrete
+    # non-deploy job(s) does not consume a security verdict; anything the
     # classifier cannot prove safe fires (over-trigger = safe).
     ".gitlab-ci.yml",
     "scripts/hooks/*",
@@ -7508,82 +7510,180 @@ def changed_paths(changes):
 # scan. The full new file is fetched by the caller (zsh) and passed as a path;
 # if it is missing the classifier fires (conservative).
 _CI_FILE = ".gitlab-ci.yml"
-_CI_JOB_HEADER_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:\s*(?:#.*)?$")
-_CI_TOPLEVEL_STRUCT_RE = re.compile(
-    r"^(stages|workflow|include|default|variables|image|services|"
-    r"before_script|after_script|types|spec)\s*:")
+# Job-header recognition (E4/E4b): a top-level key line of ANY shape — the
+# name may carry a YAML anchor (`job: &anchor`) or spaces (`deploy to
+# production:`), and both exist in real pipelines. A header line that were
+# NOT recognised would attribute the job's body to the PREVIOUS job's span,
+# so a neutral body edit inside a deploy job could be judged safe — the
+# dangerous direction. Recognise broadly; judge deploy-ness on the JOB, not
+# on the header shape.
 _CI_RESERVED_TL = frozenset((
     "stages", "workflow", "include", "default", "variables", "image",
     "services", "before_script", "after_script", "types", "spec", "cache",
 ))
+_CI_TOPLEVEL_STRUCT_RE = re.compile(
+    r"^(stages|workflow|include|default|variables|image|services|"
+    r"before_script|after_script|types|spec)\s*:")
+_CI_DEPLOY_WORD_RE = re.compile(
+    r"(?i)(deploy|deployment|publish|release|promote|promotion|rollback|"
+    r"production|\bprod\b|nuget|docker|kubectl|helm|ship|pages|staging)")
 _CI_DEPLOY_TOKEN_RE = re.compile(
     r"(?i)(?:\bdeploy|\bdeployment|\bpublish|\brelease|\bpromote|\bpromotion|"
     r"\brollback|\bproduction|\bnuget\b|\bkubectl\b|\bhelm\b|\bship\b|"
     r"docker\s+(?:push|build|login)|\baws\s+s3\b|\bscp\b|\brsync\b"
     r"|^\s*environment\s*:|^\s*resource_group\s*:)")
-_CI_DEPLOY_JOB_RE = re.compile(
-    r"(?i)(deploy|deployment|publish|release|promote|promotion|rollback|"
-    r"deploy_prod|deploy_uat|prod|production|ship|nuget|docker)")
-# DAG/inheritance edges: a needs/extends/include/trigger change can move ANY
-# lane (a deploy job may need the changed job, or inherit the changed
-# template), so such a change fires wherever it sits (#265).
-_CI_DAG_RE = re.compile(r"^\s*(extends|include|trigger|needs)\s*:")
+_CI_DAG_KEY_RE = re.compile(r"^(\s*)(needs|include|trigger)\s*:")
+# Not anchored: `extends:` also appears in the inline flow form on the job
+# header line (`deploy_prod: {extends: shared_steps}`) — E5. A spurious
+# capture from a script line only ADDS a sensitive name (over-fire = safe).
+_CI_EXTENDS_RE = re.compile(r"(?i)(?:^|[\s\{\[])extends\s*:\s*(.+?)\s*$")
+_CI_STAGE_VALUE_RE = re.compile(r"(?i)^stage\s*:\s*[\"']?([A-Za-z0-9_.-]+)")
 
 
-def _ci_job_is_deploy(name):
-    if not name or name.startswith("."):
-        return False
-    if name.lower() in _CI_RESERVED_TL:
-        return False
-    return bool(_CI_DEPLOY_JOB_RE.search(name))
+def _ci_header_name(line):
+    """Job name for a column-0 top-level key line, else None.
+
+    Blank/comment lines, YAML document markers, and lines without a colon
+    return None. The name is everything before the first colon: it may carry
+    spaces or a trailing anchor (`deploy_prod: &prod_cfg`), so it is trimmed
+    but otherwise untouched."""
+    if not line or line[0] in " \t#":
+        return None
+    if line.rstrip() in ("---", "..."):
+        return None
+    idx = line.find(":")
+    if idx <= 0:
+        return None
+    name = line[:idx].rstrip()
+    if not name or name.startswith("#"):
+        return None
+    return name
 
 
 def _ci_job_spans(text):
-    """[(name, start, end)] (1-based, inclusive) for every top-level job.
+    """[(name, start, end, header_line)] (1-based, inclusive) per top-level key.
 
-    Tolerant structural scan, not a YAML parse: a job begins at a column-0
-    `name:` line that is not a reserved top-level key and runs to the line
+    Tolerant structural scan, not a YAML parse: a job begins at a column-0 key
+    line whose name is not a reserved structural key and runs to the line
     before the next column-0 key. Block scalars and mappings inside a job are
-    indented, so they never match the header pattern; anchors/comments at
-    column 0 are not `name:` lines and are skipped."""
+    indented, so they never look like a column-0 key; YAML document markers
+    and comments at column 0 are skipped. Unrecognised-shape lines keep the
+    previous job's span — the conservative fallback for a change landing on
+    such a line is the top-level-region fire, never a silent safe."""
     lines = text.splitlines()
     spans = []
-    cur_name = None
-    cur_start = None
+    cur = None
     for i, line in enumerate(lines, start=1):
-        if not line or line[0] in " \t#":
+        name = _ci_header_name(line)
+        if name is None:
             continue
-        m = _CI_JOB_HEADER_RE.match(line)
-        if not m:
-            continue
-        name = m.group(1)
         if name.lower() in _CI_RESERVED_TL:
-            if cur_name is not None:
-                spans.append((cur_name, cur_start, i - 1))
-                cur_name = cur_start = None
+            if cur is not None:
+                spans.append(cur)
+                cur = None
             continue
-        if cur_name is not None:
-            spans.append((cur_name, cur_start, i - 1))
-        cur_name, cur_start = name, i
-    if cur_name is not None:
-        spans.append((cur_name, cur_start, len(lines) or 1))
-    return spans
+        if cur is not None:
+            spans.append(cur)
+        cur = (name, i, len(lines), line)
+    if cur is not None:
+        spans.append(cur)
+    # Right-edge every span at the line before the next column-0 key.
+    fixed = []
+    for k, (name, a, _b, hdr) in enumerate(spans):
+        b = spans[k + 1][1] - 1 if k + 1 < len(spans) else len(lines)
+        fixed.append((name, a, b, hdr))
+    return fixed
 
 
 def _ci_line_job(spans, line_no):
-    for name, start, end in spans:
+    for name, start, end, _hdr in spans:
         if start <= line_no <= end:
             return name
     return None
 
 
+def _ci_extends_targets(body):
+    """Template names a job extends (E5): `extends: shared_steps`, list form,
+    and the inline flow form on the header line (`deploy_prod: {extends: x}`)."""
+    targets = []
+    for line in body:
+        m = _CI_EXTENDS_RE.search(line)
+        if not m:
+            continue
+        val = m.group(1).strip().strip("[]{}\"'")
+        for part in re.split(r"[,\s]+", val):
+            part = part.strip().strip("\"'")
+            if part:
+                targets.append(part)
+    return targets
+
+
+def _ci_job_sensitive(name, body):
+    """Deploy-ness judged on the JOB, not on one changed line (E6): a job is
+    deploy-sensitive when its NAME carries deploy vocabulary, when its
+    `stage:` value does, when it declares `environment:`/`resource_group:`,
+    when any of its lines carries a deploy token, or when it is a hidden
+    template (a leading dot — its extends consumers are unknown)."""
+    if name.startswith("."):
+        return True
+    if _CI_DEPLOY_WORD_RE.search(name):
+        return True
+    for line in body:
+        m = _CI_STAGE_VALUE_RE.match(line.strip())
+        if m and _CI_DEPLOY_WORD_RE.search(m.group(1)):
+            return True
+        if _CI_DEPLOY_TOKEN_RE.search(line):
+            return True
+    return False
+
+
+def _ci_dag_blocks(text, spans):
+    """[(start, end)] absolute line ranges of needs/include/trigger BLOCKS.
+
+    The key line alone is not enough (E1-E3): a value-only edit two lines
+    below `trigger:` leaves the key as diff context. A block runs from the
+    key line to the last line indented deeper than the key (until the next
+    non-blank line at or below the key's indent)."""
+    lines = text.splitlines()
+    blocks = []
+    for _name, start, end, _hdr in spans:
+        for i in range(start, min(end, len(lines)) + 1):
+            m = _CI_DAG_KEY_RE.match(lines[i - 1])
+            if not m:
+                continue
+            indent = len(m.group(1))
+            last = i
+            j = i
+            while j < end:
+                j += 1
+                nxt = lines[j - 1]
+                if not nxt.strip():
+                    continue
+                if len(nxt) - len(nxt.lstrip()) <= indent:
+                    break
+                last = j
+            blocks.append((i, last))
+    return blocks
+
+
+def _ci_in_block(blocks, line_no):
+    for start, end in blocks:
+        if start <= line_no <= end:
+            return True
+    return False
+
+
 def ci_change_security(changes, ci_new_path):
     """#265: (fire, reason) for a `.gitlab-ci.yml` change.
 
-    fire=False ONLY when the change is provably confined to non-deploy job
-    semantics; every other outcome fires (over-trigger = safe). Uses the
-    per-file unified diff already carried by the /changes payload plus the full
-    new file supplied by the caller; if the new content is unavailable, fires.
+    fire=False ONLY when the change is provably confined to job(s) that are
+    demonstrably not deploy lanes; every other outcome fires (over-trigger =
+    safe). A change fires when it touches a deploy-sensitive job (judged on
+    the job's name and FULL body), a hidden template, a template that a
+    deploy-sensitive job `extends:` (E5), a needs/include/trigger BLOCK
+    (E1-E3, value-only edits included), a top-level structure key, a DAG key
+    line, a suppression removal, or any changed line carrying deploy
+    vocabulary; or when the evidence needed to prove safety is unavailable.
     """
     if not isinstance(changes, dict):
         return (True, "ci diff unavailable")
@@ -7616,15 +7716,34 @@ def ci_change_security(changes, ci_new_path):
     if new_text is None:
         return (True, "ci new file unavailable; firing conservatively")
     spans = _ci_job_spans(new_text)
+    lines = new_text.splitlines()
+    dag_blocks = _ci_dag_blocks(new_text, spans)
+
+    # Sensitive job-name set: deploy-sensitive jobs and hidden templates are
+    # sensitive directly; templates that a deploy-sensitive job extends are
+    # sensitive through inheritance (E5 — the template need not be hidden).
+    sensitive_names = set()
+    body_of = {}
+    for name, a, b, hdr in spans:
+        body = [hdr] + lines[a:b]
+        body_of[name] = body
+        if _ci_job_sensitive(name, body):
+            sensitive_names.add(name)
+    # Templates that a deploy-sensitive job `extends:` inherit that job's
+    # deploy semantics (E5): a change inside such a template can move the
+    # deploy lane even though the template itself carries no deploy marker.
+    for name, a, b, hdr in spans:
+        if name not in sensitive_names:
+            continue
+        for target in _ci_extends_targets([hdr] + lines[a:b]):
+            sensitive_names.add(target)
 
     # Walk the unified diff, tracking the new-side line number of context/added
-    # lines (and the insertion point of removed lines) so each change maps to
-    # its containing job in the new file.
+    # lines (and the insertion point of removed lines).
     in_hunk = False
     new_ln = 0
-    added = []          # (new_line_no, text)
-    removed = []        # (new_line_no_at_removal, text)
-    context = []        # (new_line_no, text)
+    added = []
+    removed = []
     any_change = False
     for raw in diff.splitlines():
         if raw.startswith("@@"):
@@ -7646,7 +7765,6 @@ def ci_change_security(changes, ci_new_path):
             removed.append((new_ln, raw[1:]))
             any_change = True
         elif raw.startswith(" "):
-            context.append((new_ln, raw[1:]))
             new_ln += 1
     if not any_change:
         return (False, None)
@@ -7659,7 +7777,7 @@ def ci_change_security(changes, ci_new_path):
     for _, line in removed:
         if re.match(r"^\s*when\s*:\s*never\b", line):
             return (True, "CI suppression removed (when: never)")
-    # D1a: deploy/publish vocabulary on an added or removed line.
+    # D1a: deploy vocabulary on an added or removed line.
     for _, line in added + removed:
         if not _meaningful(line):
             continue
@@ -7671,40 +7789,29 @@ def ci_change_security(changes, ci_new_path):
         if _CI_TOPLEVEL_STRUCT_RE.match(line.strip()):
             return (True, "top-level CI structure changed (%s:)"
                     % line.strip().split(":", 1)[0])
-    # D5: DAG/inheritance edges fire wherever they sit.
-    for _, line in added + removed:
-        if not _meaningful(line):
-            continue
-        m = _CI_DAG_RE.match(line)
-        if m:
-            return (True, "CI pipeline DAG/inheritance changed (%s:)" % m.group(1))
-    # D1b/D4/D6: map every meaningful ADDED line and every REMOVED line (via
-    # its new-file insertion point) to its containing job in the NEW file.
-    # A deploy job anywhere the change lands -> fire; a hidden template (a
-    # leading dot) -> fire (its consumers are unknown, so safety cannot be
-    # proven); a change outside any job -> fire (top-level region). Only a
-    # change confined to a concrete non-deploy job is proven safe.
+    # Map every meaningful changed line (added, and removed via its new-file
+    # insertion point) to its containing job / DAG block.
     for ln, line in added + removed:
         if not _meaningful(line):
             continue
+        if _ci_in_block(dag_blocks, ln):
+            return (True, "CI needs/include/trigger block changed (value-level DAG edit)")
+        m = _CI_JOB_HEADER_RE_LINE(line)
         job = _ci_line_job(spans, ln)
         if job is None:
-            m = _CI_JOB_HEADER_RE.match(line)
-            if m and _ci_job_is_deploy(m.group(1)):
-                return (True, "deploy/publish job definition touched: %s" % m.group(1))
-            if m and not _ci_job_is_deploy(m.group(1)):
-                # a whole job added or removed by its header: non-deploy name
-                continue
+            if m and m.lower() in _CI_RESERVED_TL:
+                continue  # structural key line already caught by D2
             return (True, "non-trivial CI change outside any job (top-level region)")
-        if job.startswith("."):
-            return (True, "CI template changed (hidden job %s; consumers unknown)" % job)
-        if _ci_job_is_deploy(job):
+        if job in sensitive_names:
             return (True, "deploy/publish job definition touched: %s" % job)
-        # Concrete non-deploy job: rules/when changes here stay safe — the job
-        # cannot reach a deploy lane on its own, and a needs: bridge is caught
-        # by D5 above.
+        # Concrete, demonstrably non-deploy job: safe.
     # Proven safe: every meaningful change is confined to non-deploy job(s).
     return (False, None)
+
+
+def _CI_JOB_HEADER_RE_LINE(line):
+    name = _ci_header_name(line)
+    return name.lower() if name else None
 
 
 def triggered_rules(paths, author, substitute, security_reviewer_set=None,

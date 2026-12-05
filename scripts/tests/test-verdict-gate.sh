@@ -4764,10 +4764,206 @@ ci_new_fixture="$ci_new_template"
 : > "$CI265_CALL_LOG"
 OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
 if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
-      "$OUT" == *'CI template changed (hidden job .uat-integration-auth; consumers unknown)'* ]]; then
-  pass "S12 hidden template change: fires (consumers unknown, cannot prove safe)"
+      "$OUT" == *'deploy/publish job definition touched: .uat-integration-auth'* ]]; then
+  pass "S12 hidden template change: fires (leading-dot job is deploy-sensitive; consumers unknown)"
 else
   fail "S12 got: $OUT"
+fi
+
+# ── Maya's HOLD round (note 163913): value-level DAG edits, header shapes,
+# extends sources, and per-job deploy-ness. Changed lines are token-free —
+# that is the point: these must fire on JOB/BLOCK semantics, not vocabulary.
+
+# S13 — FIRE: child-pipeline `trigger:` retarget, value-only (key as context).
+ci265_s13="$TMPROOT/ci265-s13.yml"
+cat > "$ci265_s13" <<'YMLS13'
+build_app:
+  stage: build
+  script:
+    - make build
+
+deploy_child:
+  stage: deploy
+  trigger:
+    project: oelite/other/repo
+    branch: develop
+YMLS13
+ci265_changes="$(ci_changes_fixture $'@@ -6,3 +6,3 @@\n   trigger:\n     project: oelite/other/repo\n-    branch: main\n+    branch: develop\n')"
+ci_new_fixture="$ci265_s13"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'CI needs/include/trigger block changed (value-level DAG edit)'* ]]; then
+  pass "S13 trigger block VALUE edit: fires (key line stays context; block membership)"
+else
+  fail "S13 got: $OUT"
+fi
+
+# S14 — FIRE: `needs:` list-item retarget, value-only.
+ci265_s14="$TMPROOT/ci265-s14.yml"
+cat > "$ci265_s14" <<'YMLS14'
+deploy_prod:
+  stage: deploy
+  needs:
+    - job: build_other
+      artifacts: true
+YMLS14
+ci265_changes="$(ci_changes_fixture $'@@ -3,3 +3,3 @@\n   needs:\n-    - job: build_app\n+    - job: build_other\n       artifacts: true\n')"
+ci_new_fixture="$ci265_s14"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'CI needs/include/trigger block changed (value-level DAG edit)'* ]]; then
+  pass "S14 needs list-item retarget: fires (value-only DAG edit)"
+else
+  fail "S14 got: $OUT"
+fi
+
+# S15 — FIRE: job-level `include:` file retarget, value-only.
+ci265_s15="$TMPROOT/ci265-s15.yml"
+cat > "$ci265_s15" <<'YMLS15'
+deploy_prod:
+  stage: deploy
+  include:
+    - local: ci/steps-v2.yml
+YMLS15
+ci265_changes="$(ci_changes_fixture $'@@ -3,3 +3,3 @@\n   include:\n-    - local: ci/steps.yml\n+    - local: ci/steps-v2.yml\n')"
+ci_new_fixture="$ci265_s15"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'CI needs/include/trigger block changed (value-level DAG edit)'* ]]; then
+  pass "S15 job-level include retarget: fires (value-only DAG edit)"
+else
+  fail "S15 got: $OUT"
+fi
+
+# S16 — FIRE: anchor-valued deploy header (`job: &anchor`) + token-free body
+# edit. The old strict header regex misattributed the span (E4).
+ci265_s16="$TMPROOT/ci265-s16.yml"
+cat > "$ci265_s16" <<'YMLS16'
+deploy_prod: &prod_cfg
+  stage: deploy
+  FLAGS: beta
+  script:
+    - make bundle
+YMLS16
+ci265_changes="$(ci_changes_fixture $'@@ -2,3 +2,3 @@\n   stage: deploy\n-  FLAGS: alpha\n+  FLAGS: beta\n   script:\n')"
+ci_new_fixture="$ci265_s16"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: deploy_prod'* ]]; then
+  pass "S16 anchor-valued deploy header: body edit fires via job-name sensitivity"
+else
+  fail "S16 got: $OUT"
+fi
+
+# S17 — FIRE: a visible (non-hidden) template extended by a deploy job; a
+# token-free edit inside the template moves the deploy lane (E5).
+ci265_s17="$TMPROOT/ci265-s17.yml"
+cat > "$ci265_s17" <<'YMLS17'
+shared_steps:
+  script:
+    - echo shared v2
+
+deploy_prod: {extends: shared_steps}
+  stage: deploy
+  script:
+    - make bundle
+YMLS17
+ci265_changes="$(ci_changes_fixture $'@@ -1,3 +1,3 @@\n shared_steps:\n   script:\n-    - echo shared\n+    - echo shared v2\n')"
+ci_new_fixture="$ci265_s17"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: shared_steps'* ]]; then
+  pass "S17 template extended by a deploy job (inline flow form): template edit fires"
+else
+  fail "S17 got: $OUT"
+fi
+
+# S18 — FIRE: production job named outside the deploy vocabulary, judged on
+# its FULL body (`environment:`) — per-job, not per-line (E6).
+ci265_s18="$TMPROOT/ci265-s18.yml"
+cat > "$ci265_s18" <<'YMLS18'
+finalize:
+  stage: deploy
+  environment: production
+  NOTES: some
+  script:
+    - make bundle
+YMLS18
+ci265_changes="$(ci_changes_fixture $'@@ -3,3 +3,3 @@\n   environment: production\n-  NOTES: none\n+  NOTES: some\n   script:\n')"
+ci_new_fixture="$ci265_s18"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: finalize'* ]]; then
+  pass "S18 deploy-ness from the job BODY (environment:), name outside vocabulary: fires"
+else
+  fail "S18 got: $OUT"
+fi
+
+# S19 — FIRE: deploy job name containing spaces (GitLab allows them), body edit.
+ci265_s19="$TMPROOT/ci265-s19.yml"
+cat > "$ci265_s19" <<'YMLS19'
+deploy to production:
+  stage: deploy
+  FLAGS: beta
+  script:
+    - make bundle
+YMLS19
+ci265_changes="$(ci_changes_fixture $'@@ -2,3 +2,3 @@\n   stage: deploy\n-  FLAGS: alpha\n+  FLAGS: beta\n   script:\n')"
+ci_new_fixture="$ci265_s19"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" == *'DEFICIT: triggered reviewer maya not satisfied'* &&
+      "$OUT" == *'deploy/publish job definition touched: deploy to production'* ]]; then
+  pass "S19 space-named deploy job: fires (header recognition tolerates spaces)"
+else
+  fail "S19 got: $OUT"
+fi
+
+# S20 — SAFE: a template extended ONLY by a non-deploy job; editing it stays
+# safe (the extends-source sensitivity must not blanket-fire templates).
+ci265_s20="$TMPROOT/ci265-s20.yml"
+cat > "$ci265_s20" <<'YMLS20'
+shared_steps:
+  script:
+    - echo shared v2
+
+lint_job:
+  extends: shared_steps
+  stage: test
+  script:
+    - make lint
+YMLS20
+ci265_changes="$(ci_changes_fixture $'@@ -1,3 +1,3 @@\n shared_steps:\n   script:\n-    - echo shared\n+    - echo shared v2\n')"
+ci_new_fixture="$ci265_s20"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'rule security-path matched'* ]]; then
+  pass "S20 template extended only by a non-deploy job: stays safe (no blanket)"
+else
+  fail "S20 got: $OUT"
+fi
+
+# S21 — SAFE: a needs: block inside a TEST job; editing a NON-DAG line of that
+# job stays safe (block membership, not whole-job sensitivity).
+ci265_s21="$TMPROOT/ci265-s21.yml"
+cat > "$ci265_s21" <<'YMLS21'
+build_app:
+  stage: build
+  script:
+    - make build
+
+lint_everything:
+  stage: test
+  needs:
+    - build_app
+  script:
+    - make lint --strict
+YMLS21
+ci265_changes="$(ci_changes_fixture $'@@ -7,3 +7,3 @@\n   needs:\n     - build_app\n   script:\n-    - make lint\n+    - make lint --strict\n')"
+ci_new_fixture="$ci265_s21"
+OUT=$(cmd_mr_status oelite/test/project 999 2>&1) || true
+if [[ "$OUT" != *'rule security-path matched'* ]]; then
+  pass "S21 needs: block in a test job; non-DAG line edited: stays safe"
+else
+  fail "S21 got: $OUT"
 fi
 
 changes_fixture=""
