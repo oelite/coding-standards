@@ -62,6 +62,10 @@ Ethan (primary), Marcus (architecture review)
 - **Never create a second instance of a shared service** — not via a compose file, not via `docker run`, not via Testcontainers. If a service is down, recover it with `./oelite-stack.sh up` (idempotent); if that fails, escalate to Ethan via GitLab issue. Machine-enforced by `oelite-guard.sh` Gate E.
 - **App-only compose files are still fine** — a `docker-compose.yml` that runs your app, nginx, or an app-specific UI is not a violation. Mailpit is a shared service; only the singleton stack may run it.
 
+## Dispatch Prompt Clause (Shared-Service Containers)
+- **Never dispatch a CI-infrastructure diagnosis task with `docker run` or a per-repo `docker-compose*.yml` for a shared service** (MongoDB, Redis, ClickHouse, Kafka, RabbitMQ, MinIO, OpenSearch, Mailpit) — not on any developer machine and not inside a subagent shell. A stopped or failing shared service is reproduced by **reading the CI job traces** (`pipeline-job-trace`) or by comparing against the canonical shared stack in `infrastructure/oelite-stack/` — never by spinning up a look-alike container.
+- **Recovery, not replacement** — if a shared service is down, restart the singleton with `./oelite-stack.sh up` (idempotent); if that fails, escalate to Ethan via a GitLab issue. Creating a replacement container (any name, any image) is a Gate E violation and is machine-blocked by `oelite-guard.sh`.
+
 ## CI/CD Pipeline Requirements
 - Stage pattern: `version → build → test → pack/deploy → build_docker → deploy_k8s`
 - Skip data-layer integration tests: `dotnet test --filter "Category!=Integration"` (unless a protected-branch integration job actually runs them).
