@@ -5,5 +5,29 @@
       "Bash(security find-generic-password *)",
       "Bash(xxd *)"
     ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c 'D=\"$CLAUDE_PROJECT_DIR\"; while [ \"$D\" != \"/\" ]; do [ -f \"$D/coding-standards/scripts/hooks/oelite-guard.sh\" ] && exec bash \"$D/coding-standards/scripts/hooks/oelite-guard.sh\"; D=\"$(dirname \"$D\")\"; done; exit 0'"
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c 'D=\"$CLAUDE_PROJECT_DIR\"; while [ \"$D\" != \"/\" ]; do [ -f \"$D/AGENTS.md\" ] && { cat \"$D/AGENTS.md\"; exit 0; }; D=\"$(dirname \"$D\")\"; done'"
+          }
+        ]
+      }
+    ]
   }
 }
