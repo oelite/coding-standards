@@ -8787,6 +8787,36 @@ _CONFUSABLES = {
 _CONFUSABLE_RE = re.compile("[" + "".join(_CONFUSABLES) + "]")
 
 
+# #295 (Maya HOLD 164569): TOKEN-context fold — homoglyph-true, oriented to
+# the uppercase verdict-token vocabulary. The paragraph map folds н->n (right
+# for "coнsent"), which is WRONG for a token line ("нOLD" is a lookalike
+# HOLD); in token position every homoglyph folds to its uppercase Latin
+# homoglyph, so a lookalike WITHHOLDING token is classified (withholds — the
+# safe direction) and no homoglyph class stays silent.
+_TOKEN_FOLD_MAP = {
+    "\u041d": "H", "\u043d": "H", "\u0397": "H", "\u03b7": "H",
+    "\u04bb": "H", "\u04ba": "H",
+    "\u041e": "O", "\u043e": "O", "\u039f": "O", "\u03bf": "O",
+    "\u0415": "E", "\u0435": "E", "\u0410": "A", "\u0430": "A",
+    "\u0421": "C", "\u0441": "C", "\u0420": "P", "\u0440": "P",
+    "\u0425": "X", "\u0445": "X", "\u0423": "Y", "\u0443": "Y",
+    "\u0406": "I", "\u0456": "I", "\u0405": "S", "\u0455": "S",
+    "\u0408": "J", "\u0458": "J", "\u041b": "L", "\u043b": "L",
+    "\u0414": "D", "\u0434": "D", "\u039d": "N", "\u03bd": "V",
+}
+_TOKEN_FOLD_RE = re.compile("[" + "".join(_TOKEN_FOLD_MAP) + "]")
+
+
+def _token_fold(text):
+    """NFKC + invisible strip + token-context homoglyph fold (see
+    _TOKEN_FOLD_MAP). Used ONLY for the line-path lookalike check — never to
+    classify a CLEAR (folding the verdict-token path wholesale could bind a
+    scope from a confusable hex)."""
+    text = unicodedata.normalize("NFKC", text)
+    text = _INVISIBLE_RE.sub("", text)
+    return _TOKEN_FOLD_RE.sub(lambda m: _TOKEN_FOLD_MAP[m.group(0)], text)
+
+
 def _normalize_invisible(text):
     """NFKC-normalize (folds the fullwidth and Mathematical Alphanumeric
     planes structurally — Maya 164451), strip invisible/format codepoints
@@ -9355,7 +9385,7 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
             # folding the verdict-token path wholesale could bind a scope from
             # a confusable hex (consent manufacture), so lookalike clears are
             # annotated only.
-            folded_line = _normalize_invisible(visible)
+            folded_line = _token_fold(visible)
             if folded_line != visible:
                 fmatch = LEADING.match(folded_line)
                 if fmatch and " ".join(fmatch[1].upper().split()) in WITHHOLDING:
