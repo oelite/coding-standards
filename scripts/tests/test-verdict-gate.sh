@@ -41,6 +41,11 @@ export OELITE_VALIDATE_PATS=false
 
 source "$WRAPPER" help >/dev/null
 
+# #289/#278: offline attribution capture must be deterministic — the invoking
+# session id is environment-dependent, so the harness clears the session chain
+# once (individual tests set exactly the variable they exercise).
+unset OPENCODE_SESSION_ID CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID OELITE_SESSION_ID 2>/dev/null || true
+
 note() { # id created author body
   print -r -- "{\"id\": $1, \"system\": false, \"created_at\": \"$2\", \"author\": {\"username\": \"$3\"}, \"body\": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$4")}"
 }
@@ -5547,6 +5552,204 @@ F=$(fixture "$(note 5079 2026-12-06T10:00:00Z grace.phanes "## PASS at exact hea
 $B8H2C_BODY")")
 gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
   "S295-23 R8-H2 ϹHANGES REQUESTED (lunate sigma) classified: withholds"
+
+# ────────────────────────────────────────────────────────────────────
+print "\nPart D — #289 mr-approve evidence gate (cmd_mr_approve, stubbed transport, no network)"
+
+APPROVE_SHA='deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'
+OTHER_SHA='0123456789abcdef0123456789abcdef01234567'
+APPROVE_CALL_LOG="$TMPROOT/approve-calls.log"
+APPROVE_POST_LOG="$TMPROOT/approve-posts.log"
+approve_mr_author='sophia.phanes'
+approve_notes_fixture='[]'
+approve_notes_http=200
+approve_commits_fixture='[]'
+approve_commits_http=200
+
+api_get() {
+  if [[ "$1" == "/user" ]]; then
+    _API_STATUS=200
+    _API_RESPONSE='{"username":"emma.phanes","id":7}'
+    return 0
+  fi
+  print -r -- "GET:$1" >> "$APPROVE_CALL_LOG"
+  case "$1" in
+    */approvals)
+      _API_STATUS=200
+      _API_RESPONSE='{"approvals_required": 0, "approved_by": [{"user": {"username": "'"${APPROVE_APPROVER:-grace.phanes}"'"}}]}'
+      return 0 ;;
+    */notes*)
+      _API_STATUS="$approve_notes_http"
+      _API_RESPONSE="$approve_notes_fixture"
+      return 0 ;;
+    */commits*)
+      _API_STATUS="$approve_commits_http"
+      _API_RESPONSE="$approve_commits_fixture"
+      return 0 ;;
+    *)
+      _API_STATUS=200
+      _API_RESPONSE='{"sha": "'"$APPROVE_SHA"'", "author": {"username": "'"$approve_mr_author"'"}}'
+      return 0 ;;
+  esac
+}
+api_post() { print -r -- "POST:$1" >> "$APPROVE_POST_LOG"; _API_STATUS=201; _API_RESPONSE='{"id": 700001}'; return 0; }
+api_put() { print -r -- "unexpected PUT:$1" >> "$APPROVE_CALL_LOG"; return 99; }
+api_call() { print -r -- "unexpected api_call:$1" >> "$APPROVE_CALL_LOG"; return 99; }
+
+approve_run() {
+  : > "$APPROVE_CALL_LOG"; : > "$APPROVE_POST_LOG"
+  RC=0
+  OUT=$(cmd_mr_approve oelite/test/project 999 "$@" 2>&1) || RC=$?
+}
+
+# D1: the author is still refused first, before any evidence read.
+approve_mr_author='grace.phanes'
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'author_identity_refused'* ]] && ! grep -q '/notes' "$APPROVE_CALL_LOG" && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D1 author refusal precedes the #289 evidence read (no notes GET, no POST)"
+else
+  fail "D1 got rc=$RC out=$OUT calls=$(cat "$APPROVE_CALL_LOG")"
+fi
+approve_mr_author='sophia.phanes'
+
+# D2: no note by the approver at the head refuses (named reason, no POST).
+approve_notes_fixture="[$(note 21 2026-12-06T09:00:00Z maya.phanes '## HOLD: fixture note')]"
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'approval_requires_head_note grace.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D2 approver with no head note refuses (approval_requires_head_note, no approve POST)"
+else
+  fail "D2 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D3: a note citing an OLDER SHA is not a review at this head.
+approve_notes_fixture="[$(note 22 2026-12-06T09:00:00Z grace.phanes "## PASS at $OTHER_SHA")]"
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'approval_requires_head_note grace.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D3 note citing another SHA is not head-note evidence"
+else
+  fail "D3 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D4: a head-citing note by a DIFFERENT user is not the approver's review.
+approve_notes_fixture="[$(note 23 2026-12-06T09:00:00Z maya.phanes "reviewed at $APPROVE_SHA")]"
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'approval_requires_head_note grace.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D4 another user's head note does not satisfy the approver's evidence rule"
+else
+  fail "D4 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D5: a system note (even with the head SHA) is not review evidence.
+approve_notes_fixture='[{"id": 24, "system": true, "created_at": "2026-12-06T09:00:00Z", "author": {"username": "grace.phanes"}, "body": "'"approved at $APPROVE_SHA"'"}]'
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'approval_requires_head_note grace.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D5 system notes never count as review evidence"
+else
+  fail "D5 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D6: the legitimate flow — reviewer reviews at the head, posts, then approves —
+# proceeds unchanged, with the transport sequence read → notes → commits → POST.
+approve_notes_fixture="[$(note 25 2026-12-06T09:00:00Z grace.phanes "## PASS at exact head $APPROVE_SHA")]"
+approve_run grace
+if [[ $RC -eq 0 && "$OUT" == *'approved by grace (grace.phanes)'* ]] && grep -q 'POST:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approve' "$APPROVE_POST_LOG" &&
+   grep -q '/notes' "$APPROVE_CALL_LOG" && grep -q '/commits' "$APPROVE_CALL_LOG"; then
+  pass "D6 reviewer-reviews-then-approves works unchanged (notes + commits read, approve POST sent)"
+else
+  fail "D6 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG") calls=$(cat "$APPROVE_CALL_LOG")"
+fi
+
+# D7: emma (merge authority) may approve without a head note.
+APPROVE_APPROVER='emma.phanes'
+approve_notes_fixture='[]'
+approve_run emma
+if [[ $RC -eq 0 && "$OUT" == *'approved by emma'* ]] && grep -q 'POST:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approve' "$APPROVE_POST_LOG"; then
+  pass "D7 emma exemption: merge authority approves without a head note"
+else
+  fail "D7 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+APPROVE_APPROVER='grace.phanes'
+
+# D8: the substitute flow never bypasses the rule for a non-emma approver — the
+# substitute (here: any non-emma identity) must satisfy the same head-note rule.
+approve_notes_fixture='[]'
+approve_run olivia
+if [[ $RC -ne 0 && "$OUT" == *'approval_requires_head_note olivia.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D8 non-emma identity (substitute or otherwise) still requires its own head note"
+else
+  fail "D8 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D9: notes evidence unavailable refuses fail closed.
+approve_notes_http=500
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'head_note_evidence_unavailable'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D9 notes read failure refuses fail closed before the commits read"
+else
+  fail "D9 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+approve_notes_http=200
+
+# D10: commits evidence unavailable refuses fail closed (head note present).
+approve_notes_fixture="[$(note 25 2026-12-06T09:00:00Z grace.phanes "## PASS at exact head $APPROVE_SHA")]"
+approve_commits_http=500
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'branch_committer_evidence_unavailable'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D10 commits read failure refuses fail closed"
+else
+  fail "D10 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+approve_commits_http=200
+
+# D11: commit author_email match refuses (approver_is_branch_committer).
+approve_commits_fixture='[{"id": "c1", "author_name": "Sophia", "author_email": "daniel@phanes.ltd", "committer_email": "sophia@phanes.ltd"}]'
+approve_notes_fixture="[$(note 26 2026-12-06T09:00:00Z daniel.phanes "reviewed at $APPROVE_SHA")]"
+approve_run daniel
+if [[ $RC -ne 0 && "$OUT" == *'approver_is_branch_committer daniel.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D11 approver whose role email is a commit author_email refuses"
+else
+  fail "D11 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D12: the author-field-mismatch case (!1581): author NAME says Grace, the
+# commit EMAILS say grace@phanes.ltd — refusing is the point of AC2.
+approve_commits_fixture='[{"id": "c2", "author_name": "Grace Reviewer", "author_email": "grace@phanes.ltd", "committer_email": "grace@phanes.ltd"}]'
+approve_notes_fixture="[$(note 27 2026-12-06T09:00:00Z grace.phanes "reviewed at $APPROVE_SHA")]"
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'approver_is_branch_committer grace.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D12 author-field mismatch (name vs email) still refuses"
+else
+  fail "D12 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D13: committer_email-only match refuses (role email on the commit side).
+approve_commits_fixture='[{"id": "c3", "author_name": "Sophia", "author_email": "sophia@phanes.ltd", "committer_email": "olivia@phanes.ltd"}]'
+approve_notes_fixture="[$(note 28 2026-12-06T09:00:00Z olivia.phanes "reviewed at $APPROVE_SHA")]"
+approve_run olivia
+if [[ $RC -ne 0 && "$OUT" == *'approver_is_branch_committer olivia.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D13 committer_email-only match refuses"
+else
+  fail "D13 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D14: clean branch (no role-email match) approves after the head-note rule.
+approve_commits_fixture='[{"id": "c4", "author_name": "Sophia", "author_email": "sophia@phanes.ltd", "committer_email": "sophia@phanes.ltd"}]'
+approve_notes_fixture="[$(note 29 2026-12-06T09:00:00Z grace.phanes "reviewed at $APPROVE_SHA")]"
+approve_run grace
+if [[ $RC -eq 0 && "$OUT" == *'approved by grace (grace.phanes)'* ]] && grep -q 'POST:/projects/oelite%2Ftest%2Fproject/merge_requests/999/approve' "$APPROVE_POST_LOG"; then
+  pass "D14 unrelated committer emails do not block a legitimate reviewer approval"
+else
+  fail "D14 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
+
+# D15: a case-insensitive email match still refuses.
+approve_commits_fixture='[{"id": "c5", "author_email": "GRACE@PHANES.LTD", "committer_email": "sophia@phanes.ltd"}]'
+approve_run grace
+if [[ $RC -ne 0 && "$OUT" == *'approver_is_branch_committer grace.phanes'* ]] && ! grep -q 'POST' "$APPROVE_POST_LOG"; then
+  pass "D15 email match is case-insensitive"
+else
+  fail "D15 got rc=$RC out=$OUT posts=$(cat "$APPROVE_POST_LOG")"
+fi
 
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then

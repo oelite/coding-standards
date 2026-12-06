@@ -102,6 +102,18 @@ curl() {
   local st body
   case "$endpoint" in
     */user)                        st="$PROBE_STATUS"     body="$PROBE_BODY" ;;
+    # #289 evidence routes: the head-note and push-identity gates read MR notes
+    # and branch commits before the approve POST. The head-note body cites the
+    # CURRENT MR sha (read back from MR_BODY) so the 409 case — whose MR payload
+    # carries the moved head — still passes the gate with matching evidence.
+    */merge_requests/*/notes*)
+      st=200
+      local note_sha
+      note_sha=$(printf '%s' "$MR_BODY" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("sha",""))
+except Exception: print("")')
+      body=$(printf '[{"id":1,"system":false,"author":{"username":"grace.phanes"},"body":"reviewed at %s"}]' "$note_sha") ;;
+    */merge_requests/*/commits*)   st=200 body='[{"id":"a1","author_email":"daniel@phanes.ltd","committer_email":"daniel@phanes.ltd"}]' ;;
     */merge_requests/*/approvals)  st="$APPROVALS_STATUS" body="$APPROVALS_BODY" ;;
     */merge_requests/*)            st="$MR_STATUS"        body="$MR_BODY" ;;
     *)                             st=404                 body='' ;;

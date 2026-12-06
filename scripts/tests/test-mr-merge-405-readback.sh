@@ -52,6 +52,11 @@ security() {
 
 source "$WRAPPER" help >/dev/null
 
+# #289/#278: offline attribution capture must be deterministic — the invoking
+# session id is environment-dependent; this suite asserts the no-attribution
+# merge shape (no attribution note POST), so the session chain is cleared once.
+unset OPENCODE_SESSION_ID CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID OELITE_SESSION_ID 2>/dev/null || true
+
 # ---------------------------------------------------------------------------
 # Transport stubs. `put_status` / `reread_*` drive the scenario; every MR GET
 # BEFORE the PUT answers the pre-merge (opened) view, every MR GET AFTER the

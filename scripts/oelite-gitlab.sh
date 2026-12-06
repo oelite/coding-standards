@@ -3914,6 +3914,81 @@ print("recorded" if username in names else "absent")
 ' "$1" "${2:-}"
 }
 
+# #289: head-note evidence probe. Scans the fetched MR-notes pages for at least
+# one NON-SYSTEM note authored by $2 whose body text contains the 40-hex SHA $3
+# (a review note at this head). Prints "present" or "absent"; non-zero when the
+# stored pages are missing or malformed (fail closed — the caller refuses).
+mr_approve_head_note_probe() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import json, os, re, sys
+out_dir, approver, sha = sys.argv[1:4]
+try:
+    pages = [int(p) for p in open(os.path.join(out_dir, "pages.txt")).read().split()]
+except Exception:
+    sys.exit(1)
+if not pages:
+    print("absent")
+    raise SystemExit
+needle = re.compile(re.escape(sha))
+for p in pages:
+    try:
+        with open(os.path.join(out_dir, "page-%d.json" % p)) as fh:
+            data = json.load(fh)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(data, list):
+        sys.exit(1)
+    for note in data:
+        if not isinstance(note, dict):
+            continue
+        if note.get("system"):
+            continue
+        author = (note.get("author") or {}).get("username")
+        body = note.get("body")
+        if author == approver and isinstance(body, str) and needle.search(body):
+            print("present")
+            raise SystemExit
+print("absent")
+PY
+}
+
+# #289: push-identity probe. Scans the fetched MR-commit pages for any commit
+# whose author_email OR committer_email equals $2 (case-insensitive), which
+# catches the author-field-mismatch implementer approving under a reviewer
+# identity. Prints "match" or "absent"; non-zero on missing/malformed pages
+# (fail closed — the caller refuses).
+mr_approve_committer_probe() {
+  python3 - "$1" "$2" <<'PY'
+import json, os, sys
+out_dir, role_email = sys.argv[1:3]
+target = role_email.lower()
+try:
+    pages = [int(p) for p in open(os.path.join(out_dir, "pages.txt")).read().split()]
+except Exception:
+    sys.exit(1)
+if not pages:
+    print("absent")
+    raise SystemExit
+for p in pages:
+    try:
+        with open(os.path.join(out_dir, "page-%d.json" % p)) as fh:
+            data = json.load(fh)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(data, list):
+        sys.exit(1)
+    for commit in data:
+        if not isinstance(commit, dict):
+            continue
+        for field in ("author_email", "committer_email"):
+            value = commit.get(field)
+            if isinstance(value, str) and value.lower() == target:
+                print("match")
+                raise SystemExit
+print("absent")
+PY
+}
+
 cmd_mr_approve() {
   local agent="${3:-}"
   validate_agent "$agent" || return 1
@@ -4025,6 +4100,97 @@ cmd_mr_approve_impl() {
   fi
   if [[ "$mr_author" == "$approver" ]]; then
     echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the claimed identity is the MR author, and an author may never approve their own MR (author_identity_refused). No approval request sent." >&2
+    return 1
+  fi
+
+  # #289: approval requires EVIDENCE of review. Two independent refusals run
+  # before any approve request, and both fail closed on unavailable evidence:
+  #   1. head-note rule — every approver except the merge authority (emma, whose
+  #      approval is the merge-axis record, not a review) must have authored at
+  #      least one non-system MR note whose text cites the current head SHA
+  #      (a review note at this head; the §1.9 verdict contract already puts a
+  #      SHA on every verdict line, so nothing new is required of a reviewer
+  #      who reviewed and posted).
+  #   2. push-identity rule — an approver whose role email matches any branch
+  #      commit's author_email or committer_email is refused, even when the
+  #      author NAME field does not match (the !1581 author-field-mismatch
+  #      case). Emma is not exempt: she never pushes, and if a commit claims
+  #      her role email the refusal is correct.
+  local mr_head_sha
+  mr_head_sha=$(printf '%s' "$_API_RESPONSE" | json_get "sha" "")
+  if [[ -z "$mr_head_sha" ]]; then
+    echo "[ERROR] MR !$mr_iid approval refused for $agent: the MR read carried no usable head SHA (head_unverified); no approval request sent (fail closed)." >&2
+    return 1
+  fi
+
+  if [[ "$agent" != "emma" ]]; then
+    local approve_notes_dir approve_pages approve_note_check approve_probe_rc=0
+    approve_notes_dir=$(mktemp -d "${TMPDIR:-/tmp}/oelite-approve-notes.XXXXXX") || {
+      echo "[ERROR] MR !$mr_iid approval refused for $agent: the head-note evidence workspace could not be created (head_note_evidence_unavailable); no approval request sent (fail closed)." >&2
+      return 1
+    }
+    if ! approve_pages=$(notes_fetch_paginated \
+        "/projects/$encoded_path/merge_requests/$mr_iid/notes" "$pat" "$approve_notes_dir" \
+        "/projects/$encoded_path/merge_requests/$mr_iid/notes?per_page=$NOTES_PAGE_SIZE&page=1&sort=asc&order_by=created_at" \
+        "MR !$mr_iid" "$project_path") || [[ "${approve_pages%% *}" == "" ]]; then
+      rm -rf "$approve_notes_dir"
+      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR notes read for the head-note evidence rule failed (HTTP ${_API_STATUS:-unknown}) (head_note_evidence_unavailable); no approval request sent (fail closed)." >&2
+      return 1
+    fi
+    if [[ "${approve_pages##* }" != "0" ]]; then
+      rm -rf "$approve_notes_dir"
+      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR notes read hit the $NOTES_PAGE_CAP-page safety cap and may be truncated (head_note_evidence_unavailable); no approval request sent (fail closed)." >&2
+      return 1
+    fi
+    approve_note_check=$(mr_approve_head_note_probe "$approve_notes_dir" "$approver" "$mr_head_sha") || approve_probe_rc=$?
+    rm -rf "$approve_notes_dir"
+    if (( approve_probe_rc != 0 )) || [[ "$approve_note_check" != "present" ]]; then
+      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): no non-system note authored by $approver cites the current head SHA $mr_head_sha, and approval requires evidence of review at this head (approval_requires_head_note $approver). Post the review findings (or a bare scoped verdict line citing the SHA) as your own note first, then approve." >&2
+      return 1
+    fi
+  fi
+
+  local approve_role_email="${agent}@phanes.ltd"
+  local approve_commits_dir commit_page commit_page_count committer_check committer_probe_rc=0
+  approve_commits_dir=$(mktemp -d "${TMPDIR:-/tmp}/oelite-approve-commits.XXXXXX") || {
+    echo "[ERROR] MR !$mr_iid approval refused for $agent: the push-identity workspace could not be created (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+    return 1
+  }
+  : > "$approve_commits_dir/pages.txt"
+  commit_page=1
+  while (( commit_page <= COMMITS_PAGE_CAP )); do
+    if ! api_get "/projects/$encoded_path/merge_requests/$mr_iid/commits?per_page=$COMMITS_PAGE_SIZE&page=$commit_page" "$pat" \
+        || [[ "$_API_STATUS" != "200" ]]; then
+      rm -rf "$approve_commits_dir"
+      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commits read for the push-identity rule failed (HTTP ${_API_STATUS:-unknown}) (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+      return 1
+    fi
+    printf '%s' "$_API_RESPONSE" > "$approve_commits_dir/page-$commit_page.json"
+    print -r -- "$commit_page" >> "$approve_commits_dir/pages.txt"
+    commit_page_count=$(mr_commits_page_count "$_API_RESPONSE")
+    if [[ ! "$commit_page_count" =~ ^[0-9]+$ ]]; then
+      rm -rf "$approve_commits_dir"
+      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commits response is malformed (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+      return 1
+    fi
+    if (( commit_page_count < COMMITS_PAGE_SIZE )); then
+      break
+    fi
+    if (( commit_page == COMMITS_PAGE_CAP )); then
+      rm -rf "$approve_commits_dir"
+      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commit list hit the $COMMITS_PAGE_CAP-page safety cap and may be truncated (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+      return 1
+    fi
+    commit_page=$(( commit_page + 1 ))
+  done
+  committer_check=$(mr_approve_committer_probe "$approve_commits_dir" "$approve_role_email") || committer_probe_rc=$?
+  rm -rf "$approve_commits_dir"
+  if (( committer_probe_rc != 0 )); then
+    echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the commit pages for the push-identity rule could not be evaluated (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+    return 1
+  fi
+  if [[ "$committer_check" == "match" ]]; then
+    echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the approving identity's role email ($approve_role_email) matches a commit author or committer on the MR branch (approver_is_branch_committer $approver); an implementer may not approve their own change, regardless of the author NAME field. No approval request sent." >&2
     return 1
   fi
 
@@ -5094,6 +5260,52 @@ cmd_mr_auto_approve_impl() {
   fi
 }
 
+# #278: find the latest "[MERGE-RECORD] merged-by" line across the fetched note
+# pages. Enumerates the page-N.json files itself (the cmd_mr_status notes loop
+# writes pages without a pages.txt index). Prints "<page>|<note id>|<username>|
+# <line>"; "none" when absent or no pages exist; non-zero on malformed pages
+# (the caller reports unknown, never a fabricated absence).
+mr_status_attribution() {
+  python3 - "$1" <<'PY'
+import glob, json, os, re, sys
+out_dir = sys.argv[1]
+pages = []
+for path in glob.glob(os.path.join(out_dir, "page-*.json")):
+    m = re.fullmatch(r"page-(\d+)\.json", os.path.basename(path))
+    if not m:
+        sys.exit(1)
+    pages.append((int(m.group(1)), path))
+if not pages:
+    print("none")
+    raise SystemExit
+pages.sort()
+best = None
+for p, path in pages:
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(data, list):
+        sys.exit(1)
+    for note in data:
+        if not isinstance(note, dict):
+            continue
+        body = note.get("body")
+        if not isinstance(body, str):
+            continue
+        for line in body.splitlines():
+            if line.strip().startswith("[MERGE-RECORD] merged-by"):
+                best = (p, note.get("id"),
+                        (note.get("author") or {}).get("username") or "unknown",
+                        line.strip())
+if best is None:
+    print("none")
+else:
+    print("%s|%s|%s|%s" % best)
+PY
+}
+
 cmd_mr_status() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
@@ -5171,6 +5383,17 @@ cmd_mr_status() {
   if [[ "$sv_evidence" != EVIDENCE_* && -n "$mr_sha" ]]; then
     full_verdict=$(mr_merge_verdict_gate "$mr_sha" --mr-author "$mr_author" "$notes_dir"/page-*.json 2>/dev/null) || full_verdict=""
   fi
+  # #278 AC2: resolve the merge attribution from the [MERGE-RECORD] merged-by
+  # note BEFORE the notes pages are removed; the resolved value is printed in
+  # the summary below. Unavailable/malformed/truncated notes evidence renders
+  # the attribution as unknown, never as a fabricated absence.
+  local attr_status=""
+  case "$sv_evidence" in
+    "")
+      attr_status=$(mr_status_attribution "$notes_dir") || attr_status="" ;;
+    EVIDENCE_*)
+      attr_status="unknown-evidence" ;;
+  esac
   rm -rf "$notes_dir"
   local changes_file clearing_file deficit_out ci_new_file
   changes_file=$(mktemp)
@@ -5214,6 +5437,17 @@ cmd_mr_status() {
   done <<< "$deficit_out"
   if [[ "$full_verdict" == REFUSE* ]]; then
     echo "  DEFICIT: verdict — $full_verdict (active withhold at the reviewed head)"
+  fi
+  # #278 AC2: surface the merge attribution — one line, visible without reading
+  # session histories (the value was resolved from the notes pages above).
+  local attr_page attr_note_id attr_author attr_line
+  if [[ "$attr_status" == "unknown-evidence" ]]; then
+    echo "  Attribution:    unknown (MR notes evidence unavailable; #278)"
+  elif [[ -n "$attr_status" && "$attr_status" != "none" ]]; then
+    IFS='|' read -r attr_page attr_note_id attr_author attr_line <<< "$attr_status"
+    echo "  Attribution:    $attr_line (note ${attr_note_id:-unknown} by $attr_author; #278)"
+  else
+    echo "  Attribution:    not recorded (no [MERGE-RECORD] merged-by note found; #278)"
   fi
   rm -f "$mr_file" "$approvals_file" "$selfv_file" "$changes_file" "$clearing_file"
   return "$rc"
@@ -10039,7 +10273,7 @@ cmd_mr_merge() {
 cmd_mr_merge_impl() {
   local project_path="${1:-}"
   local mr_iid="${2:-}"
-  local agent=emma expected_sha=""
+  local agent=emma expected_sha="" automation_id=""
   local allow_failed_pipeline=0 pipeline_override_arg=""
   local substitute_reviewer="" substitute_reason=""
   local reviewer_exception="" reviewer_exception_hours="" reviewer_exception_control=""
@@ -10085,6 +10319,20 @@ cmd_mr_merge_impl() {
         # with a red pipeline; see the gate below for the enforced scope).
         allow_failed_pipeline=1
         shift ;;
+      --automation-id)
+        # #278: merge attribution. An automation with merge authority
+        # self-declares its provenance with this flag; the record is emitted as
+        # a [MERGE-RECORD] merged-by line in the merge output and appended to
+        # the MR as a note. Optional — an interactive session's invoking session
+        # id (identity-audit session chain) is the default attribution — but a
+        # self-declared automation id takes precedence over the ambient session.
+        [[ -z "$automation_id" ]] || { echo "[ERROR] Supply --automation-id only once" >&2; return 1; }
+        if [[ -z "${2:-}" || "${2:-}" == -* || ! "${2:-}" =~ '^[A-Za-z0-9._-]{1,128}$' ]]; then
+          echo "[ERROR] --automation-id must be a single token (letters, digits, dot, underscore, hyphen; 1..128 chars) so it can never smuggle record text" >&2
+          return 1
+        fi
+        automation_id="$2"
+        shift 2 ;;
       --substitute-reviewer)
         # #190c / Maya !245 note 130376: the ONE sanctioned way to change the
         # security-reviewer requirement for this merge. Explicit on the command
@@ -10166,6 +10414,28 @@ cmd_mr_merge_impl() {
   done
   [[ -n "$expected_sha" ]] || { echo "[ERROR] Supply --expect-sha or --sha <full 40-hex SHA> from the reviewed source commit." >&2; return 1; }
   mr_merge_validate_agent "$agent" "$mr_iid" || return 1
+
+  # #278: merge attribution. The invoking session id is captured from the
+  # identity-audit session chain (OPENCODE_SESSION_ID / CLAUDE_* /
+  # OELITE_SESSION_ID — the same resolution and sanitisation the durable
+  # identity audit uses); an automation self-declares with --automation-id,
+  # which takes precedence over the ambient session. Nothing is mandatory:
+  # with neither source present the merge proceeds and the record says so, so
+  # existing callers never break and an unattributed merge is visible, not
+  # silent.
+  local merged_by_kind="" merged_by_id="" attribution_record=""
+  local merge_session
+  merge_session=$(identity_audit_session)
+  if [[ -n "$automation_id" ]]; then
+    merged_by_kind="automation"
+    merged_by_id="$automation_id"
+  elif [[ -n "$merge_session" && "$merge_session" != "-" ]]; then
+    merged_by_kind="interactive-session"
+    merged_by_id="$merge_session"
+  fi
+  if [[ -n "$merged_by_kind" ]]; then
+    attribution_record="[MERGE-RECORD] merged-by $merged_by_kind $merged_by_id"
+  fi
 
   local encoded_path endpoint pat observed_sha data merge_http state merge_verified_post_hoc
   encoded_path=$(url_encode_path "$project_path") || return 1
@@ -10513,6 +10783,36 @@ print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=h
     echo "  Verification: verified post-hoc (merge PUT returned HTTP 405; MR re-read as merged at the expected SHA; PUT not retried)"
   fi
   echo "  Source branch and local worktrees preserved."
+  # #278: the attribution line is part of the merge output block AND the durable
+  # merge record. The note body is fenced (documentation, never verdict
+  # evidence) and value-free: the merged-by line and the merge identity only. A
+  # failed note write cannot unmerge and is reported with the manual-record duty.
+  if [[ -n "$attribution_record" ]]; then
+    echo "  $attribution_record"
+    local attr_payload attr_note_id
+    attr_payload=$(python3 -c '
+import json, sys
+sha, record, agent = sys.argv[1], sys.argv[2], sys.argv[3]
+body = (
+    "## Merge record — attribution (#278)\n\n"
+    "Merged at head `" + sha + "` by " + agent + ".\n\n"
+    "```\n" + record + "\n```\n\n"
+    "Recorded automatically by `oelite-gitlab.sh mr-merge`; the merged-by line is the "
+    "attribution record (interactive-session = captured invoking session id; automation = "
+    "self-declared --automation-id). Attribution requires no investigation and no session-history read."
+)
+print(json.dumps({"body": body}))
+' "$expected_sha" "$attribution_record" "$agent" 2>/dev/null) || attr_payload=""
+    if [[ -n "$attr_payload" ]] && api_post "$endpoint/notes" "$pat" "$attr_payload" &&
+       [[ "$_API_STATUS" == "200" || "$_API_STATUS" == "201" ]]; then
+      attr_note_id=$(printf '%s' "$_API_RESPONSE" | json_scalar id '')
+      echo "  Attribution:    recorded in merge note ${attr_note_id:-unknown} (#278)"
+    else
+      echo "[WARN] MR !$mr_iid attribution merge note could not be recorded (HTTP ${_API_STATUS:-unknown}); the merge stands. Record the line above in the MR manually (#278)." >&2
+    fi
+  else
+    echo "  Attribution:    not recorded (no invoking session id captured and no --automation-id given; #278)"
+  fi
   if (( ${#self_verdict_lines[@]} > 0 )); then
     # Condition B (#196, Emma 130446): the SELF_VERDICT marker is part of this
     # merge output block, not stderr alone.
@@ -13187,6 +13487,19 @@ COMMANDS:
     unverifiable probe (identity_probe_*) or a different authenticated user
     (identity_mismatch) before any approval request. Invocations without
     --expect-sha keep the exact unguarded legacy behavior.
+    Review evidence (#289): an approval requires proof that the approver
+    reviewed this change. The MR author is always refused
+    (author_identity_refused). Additionally, before any approve request:
+    (1) every approver except the merge authority (emma) must have authored at
+    least one non-system MR note whose text cites the current head SHA —
+    otherwise the approval refuses naming approval_requires_head_note; the
+    §1.9 verdict contract already puts the reviewed SHA on every verdict line,
+    so a reviewer who reviewed and posted needs nothing new; and (2) an
+    approver whose role email (<identity>@phanes.ltd) matches any branch
+    commit's author_email or committer_email is refused naming
+    approver_is_branch_committer, even when the author NAME field differs.
+    Unavailable or truncated notes/commits evidence refuses fail closed
+    (head_note_evidence_unavailable / branch_committer_evidence_unavailable).
     Example: oelite-gitlab.sh mr-approve uranus/origin-auth 15 grace
     Example: oelite-gitlab.sh mr-approve uranus/origin-auth 15 grace --expect-sha <reviewed-sha>
 
@@ -13196,7 +13509,7 @@ COMMANDS:
     identity can revoke its own approval).
     Example: oelite-gitlab.sh mr-unapprove uranus/origin-auth 15 grace
 
-  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--i-understand-failed-pipeline] [--verdict-gate] [--keep-source-branch] [--preserve-worktree] [--reviewer-exception <reviewer> <hours> <compensating-control>]
+  mr-merge <project-path> <mr-iid> [agent] --expect-sha <full 40-hex SHA> [--i-understand-failed-pipeline] [--verdict-gate] [--keep-source-branch] [--preserve-worktree] [--reviewer-exception <reviewer> <hours> <compensating-control>] [--automation-id <id>]
     Merge immediately as the specified agent (default emma). Emma-only (#138):
     any non-emma agent identity is rejected client-side before any request —
     GitLab cannot distinguish maintainer PATs at the merge endpoint (the
@@ -13283,6 +13596,19 @@ COMMANDS:
     read and merge PUT are not atomic with respect to a verdict recorded in
     the same-SHA window; exact-head SHA binding remains on the PUT and manual
     consent verification remains in force during rollout.
+    Merge attribution (#278): after a confirmed merge the wrapper records WHO
+    performed it. Default attribution is the invoking session id (the
+    identity-audit session chain: OPENCODE_SESSION_ID / CLAUDE_* /
+    OELITE_SESSION_ID), recorded as `interactive-session`; an automation
+    self-declares with `--automation-id <id>` (a single 1..128-char token),
+    recorded as `automation` and taking precedence over the ambient session.
+    The `[MERGE-RECORD] merged-by <kind> <id>` line is echoed in the merge
+    output block and appended to the MR as a fenced note, so attribution
+    requires no investigation; `mr-status` surfaces the same line from the
+    merge record. With no session id and no flag the merge proceeds and the
+    output records the attribution as not recorded (existing callers never
+    break). A failed attribution note write cannot unmerge and is reported
+    with the manual-record duty.
     Reviewer exception (#190 AC4, Emma #190 note 132808):
     --reviewer-exception <reviewer> <hours> <compensating-control> is the ONE
     sanctioned, emma-only, time-bounded waiver of a single TRIGGERED reviewer's
@@ -13336,6 +13662,10 @@ COMMANDS:
   mr-status <project-path> <mr-iid>
      Report independent merge readiness, pipeline evidence, and approval state.
      Used for merge verification before labeling an issue Done.
+     Surfacing includes the merge attribution (#278): the latest
+     `[MERGE-RECORD] merged-by <kind> <id>` line from the MR notes (the record
+     `mr-merge` appends), or an explicit not-recorded/unknown line — attribution
+     is visible without reading session histories.
      Example: oelite-gitlab.sh mr-status uranus/origin-auth 15
 
   mr-approvals <project-path> <mr-iid>
