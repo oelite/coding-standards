@@ -8762,6 +8762,32 @@ def governing_paragraph_text(masked, plain):
     return masked
 
 
+_INVISIBLE_RE = re.compile(
+    "[\u200b-\u200d\u2060\ufeff\u00ad]|"
+    "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]")
+# Confusable lookalikes that can hide the withhold vocabulary from every
+# matching pass (Maya 164389 F2: Cyrillic е/о/а/с/р/х/у inside
+# withhеld / HОLD). Folded ONLY for classification — the note text itself is
+# never rewritten; excerpts still show what the reviewer wrote.
+_CONFUSABLES = {
+    "\u0435": "e", "\u043e": "o", "\u0430": "a", "\u0441": "c",
+    "\u0440": "p", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0455": "s", "\u0458": "j",
+    "\u0415": "E", "\u041e": "O", "\u0410": "A", "\u0421": "C",
+    "\u0420": "P", "\u0425": "X", "\u0423": "Y",
+}
+_CONFUSABLE_RE = re.compile("[" + "".join(_CONFUSABLES) + "]")
+
+
+def _normalize_invisible(text):
+    """Strip invisible/format codepoints (anywhere, not just leading) and fold
+    Cyrillic confusables of the withhold vocabulary, so zero-width-split or
+    lookalike-spelled keep-backs are classified instead of silently skipped
+    (#295, Maya HOLD 164389 F2)."""
+    text = _INVISIBLE_RE.sub("", text)
+    return _CONFUSABLE_RE.sub(lambda m: _CONFUSABLES[m.group(0)], text)
+
+
 def paragraph_texts(lines):
     """#292 (BUG-253-FU): join each PARAGRAPH — a maximal run of consecutive
     non-blank, non-FENCED lines — into ONE statement for withheld-phrase
@@ -8807,8 +8833,8 @@ def paragraph_texts(lines):
                 decorated))
             plain_parts.append(decorated)
             stop += 1
-        masked_joined = " ".join(masked_parts).strip()
-        plain_joined = " ".join(plain_parts).strip()
+        masked_joined = _normalize_invisible(" ".join(masked_parts).strip())
+        plain_joined = _normalize_invisible(" ".join(plain_parts).strip())
         joined = governing_paragraph_text(masked_joined, plain_joined)
         for offset in range(index, stop):
             para_of[offset] = joined
@@ -9055,12 +9081,14 @@ def _describes_prior_state(text, expected_sha=None):
                 continue
             sm = re.match(r"(?i)^\s+at\s+(" + HEX_SHA + r")\b", after)
             if sm and expected_sha and sm.group(1).lower() != expected_sha.lower():
-                # #295 (Grace HOLD 164367 class C, Maya N4/N9): the
+                # #295 (Grace HOLD 164367 class C, Maya N4/N9 + 164389 F1): the
                 # different-head scope counts as descriptive ONLY when it ends
-                # the sentence — a live continuation ("and here", "though
-                # resolved here pending the new scan") keeps the occurrence
-                # live. Nothing but closing punctuation may follow the SHA.
-                tail = after[sm.end():]
+                # the SENTENCE — checked against the FULL sentence remainder,
+                # not the truncated window (a 26-space pad pushed "and here
+                # pending the new scan" out of a 70-char window and the scope
+                # looked sentence-final). Nothing but closing punctuation may
+                # follow the SHA.
+                tail = sentence[wmatch.end() + sm.end():]
                 if re.fullmatch(r"[\s.,;:!?)\]]*", tail):
                     continue
             return False
