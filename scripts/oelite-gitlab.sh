@@ -9010,28 +9010,44 @@ _PRIOR_STATE_LIFTED = re.compile(
     r"|(?:withheld|withholding)\s+no\s+longer")
 
 
+_WITHHOLD_SCOPED_AT = re.compile(
+    # #295 (Grace HOLD 164308): the different-head descriptiveness requires the
+    # withhold CONSTRUCTION itself to carry the scope — the withhold word
+    # IMMEDIATELY followed by "at <40-hex>" ("approval withheld at <sha-b>").
+    # A 40-hex anywhere in the sentence ("until the fix reviewed at <sha>
+    # lands") says nothing about the withhold's scope.
+    r"(?i)\b(withheld|withholding|withholds)\s+at\s+(" + HEX_SHA + r")\b")
+
+
 def _describes_prior_state(text, expected_sha=None):
-    """#295/#242: True when the withheld-phrase paragraph SAYS the withhold
-    is over, in one of two machine-checkable shapes:
+    """#295/#242 (Grace HOLD 164308 remedy): True when EVERY sentence of the
+    paragraph that carries a withhold phrase SAYS the withhold is over, in one
+    of two machine-checkable shapes:
 
       1. the lifted-withhold construction — "no longer withheld/withholding"
-         with the marker ADJACENT to the withhold word (the #242 evidence
-         shape); or
-      2. the withhold phrase scoped to a DIFFERENT full 40-hex head —
-         "approval withheld at <other-sha>" is definitionally about another
-         head, not this one.
+         (marker adjacent to the withhold word, the #242 evidence shape); or
+      2. the withhold construction itself scoped to a DIFFERENT full 40-hex
+         head — "approval withheld at <other-sha>" is definitionally about
+         another head, not this one.
 
-    Everything else after a leading scoped clear still withholds (fail
-    closed) and is annotated, so a swallowed class cannot be silent."""
+    Sentence-scoped on purpose: a paragraph that MIXES a lift with a live
+    keep-back ("...no longer withheld for the earlier CI question. However,
+    approval withheld for the new billing defect.") must WITHHOLD — the live
+    sentence wins, fail closed. Everything else after a leading scoped clear
+    still withholds and is annotated, so a swallowed class cannot be
+    silent."""
     if not WITHHELD_PHRASE.search(text):
         return False
-    if _PRIOR_STATE_LIFTED.search(text):
-        return True
-    if expected_sha:
-        for sha in re.findall(HEX_SHA, text, flags=re.I):
-            if sha.lower() != expected_sha.lower():
-                return True
-    return False
+    for sentence in re.split(r"[.;!?]", text):
+        if not WITHHELD_PHRASE.search(sentence):
+            continue
+        if _PRIOR_STATE_LIFTED.search(sentence):
+            continue
+        scoped = _WITHHOLD_SCOPED_AT.search(sentence)
+        if scoped and expected_sha and scoped.group(2).lower() != expected_sha.lower():
+            continue
+        return False
+    return True
 
 
 def _annotate(notes_out, kind, line_no, excerpt):

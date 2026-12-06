@@ -5241,6 +5241,26 @@ Approval withheld; the superseded pipeline run needs a rerun first.")")
 gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
   "S295-14 D11 'superseded pipeline run' (about a run) still withholds"
 
+# S295-15 (Grace HOLD 164308 round-2 probes): descriptiveness is
+# SENTENCE-scoped — a paragraph mixing a lift (or a different-head scope)
+# with a LIVE keep-back withholds; and the different-head branch requires
+# the withhold CONSTRUCTION itself scoped at <other-sha>.
+F=$(fixture "$(note 5029 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+My approval is no longer withheld for the earlier CI question. However, approval withheld for the new billing defect.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-15 GX1 lift + live keep-back in one paragraph: the live sentence wins"
+F=$(fixture "$(note 5030 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; approval withheld for the new billing defect.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-15 GX2 different-head scope + live keep-back in one paragraph: withholds"
+F=$(fixture "$(note 5031 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld until the fix reviewed at 0123456789abcdef0123456789abcdef01234567 lands.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-15 GX3 a cited SHA that is not the withhold's scope never makes it descriptive"
+
 print ""
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
