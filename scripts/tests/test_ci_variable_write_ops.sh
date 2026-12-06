@@ -259,11 +259,23 @@ help_out=$(zsh -c "source '$WRAPPER'; help" 2>/dev/null) || true
 # test still fails exactly as before; this only makes the failure
 # self-reporting (#301 note 163937 ask 1).
 help_bytes=${#help_out}
-if [ "$help_bytes" -lt 200 ]; then
-  echo "  [DIAG] #301: sourced help capture is only $help_bytes bytes -- re-running with stderr visible:"
+# #301: fire the diagnostic on BOTH observed failing shapes — (a) an empty or
+# short capture (the source dies before `help`), and (b) a LARGE but
+# incomplete capture (the 19.5.3-host signature: full-size help missing the
+# ci-variable sections — a content miss the size threshold cannot see). The
+# help text is a static heredoc with no credential material, so a bounded
+# fingerprint is safe to print.
+help_has_ci=0
+printf '%s' "$help_out" | grep -q "ci-variable-set <project-path>" && help_has_ci=1
+if [ "$help_bytes" -lt 200 ] || [ "$help_has_ci" -eq 0 ]; then
+  echo "  [DIAG] #301: sourced help capture deficient ($help_bytes bytes, ci-variable section present=$help_has_ci) -- fingerprinting:"
   diag_out=$(zsh -c "source '$WRAPPER'; help" 2>&1) || true
-  printf '%s\n' "$diag_out" | head -12 | sed 's/^/    [DIAG-stderr] /'
-  echo "    [DIAG] stdout bytes=$help_bytes stderr+stdout bytes=${#diag_out}"
+  echo "    [DIAG] stdout bytes=$help_bytes stderr+stdout bytes=${#diag_out} diag-lines=$(printf '%s' "$diag_out" | wc -l | tr -d ' ')"
+  echo "    [DIAG] ci-variable-set marker in stderr+stdout capture: $(printf '%s' "$diag_out" | grep -c 'ci-variable-set <project-path>' || true)"
+  echo "    [DIAG] first 6 lines of the stderr+stdout capture:"
+  printf '%s\n' "$diag_out" | head -6 | sed 's/^/      | /'
+  echo "    [DIAG] last 4 lines of the stderr+stdout capture:"
+  printf '%s\n' "$diag_out" | tail -4 | sed 's/^/      | /'
   echo "    [DIAG] option state: $(zsh -c 'setopt 2>/dev/null | grep -i functionargzero || echo functionargzero-unset-or-default')"
 fi
 
