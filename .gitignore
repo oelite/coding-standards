@@ -2,6 +2,8 @@
 .DS_Store
 .oe-scope
 .env
+.env.*
+!.env.example
 .mongo.key
 *.key
 
