@@ -8783,6 +8783,13 @@ _CONFUSABLES = {
     "\u041d": "H", "\u043d": "n", "\u043b": "l", "\u041b": "L",
     "\u0434": "d", "\u0414": "D", "\u04bb": "h", "\u04bb": "h",
     "\u03bd": "n",
+    # Maya 164664 R8-H2: Greek capital eta + В/К/Т + lunate/final sigma —
+    # the retraction-word shapes ("witΗeld", "witВeld", "ϹHANGES
+    # REQUESTED") must classify, never stay silent.
+    "\u0397": "H", "\u03b7": "H",
+    "\u0412": "B", "\u0432": "B", "\u041a": "K", "\u043a": "K",
+    "\u0422": "T", "\u0442": "T", "\u03a4": "T", "\u03c4": "T",
+    "\u03f9": "c", "\u03c2": "s", "\u03c3": "s",
 }
 _CONFUSABLE_RE = re.compile("[" + "".join(_CONFUSABLES) + "]")
 
@@ -8803,6 +8810,12 @@ _TOKEN_FOLD_MAP = {
     "\u0406": "I", "\u0456": "I", "\u0405": "S", "\u0455": "S",
     "\u0408": "J", "\u0458": "J", "\u041b": "L", "\u043b": "L",
     "\u0414": "D", "\u0434": "D", "\u039d": "N", "\u03bd": "V",
+    # Maya 164664 R8-H1: BLOCKED/CONDITIONAL token lookalikes — В/К/Κ/Т/τ,
+    # and lunate/final sigma for CHANGES REQUESTED
+    "\u0412": "B", "\u0432": "B", "\u041a": "K", "\u043a": "K",
+    "\u039a": "K", "\u03ba": "K", "\u0422": "T", "\u0442": "T",
+    "\u03a4": "T", "\u03c4": "T",
+    "\u03f9": "C", "\u03c2": "s", "\u03c3": "s",
 }
 _TOKEN_FOLD_RE = re.compile("[" + "".join(_TOKEN_FOLD_MAP) + "]")
 
@@ -8812,9 +8825,9 @@ def _token_fold(text):
     _TOKEN_FOLD_MAP). Used ONLY for the line-path lookalike check — never to
     classify a CLEAR (folding the verdict-token path wholesale could bind a
     scope from a confusable hex)."""
-    text = unicodedata.normalize("NFKC", text)
     text = _INVISIBLE_RE.sub("", text)
-    return _TOKEN_FOLD_RE.sub(lambda m: _TOKEN_FOLD_MAP[m.group(0)], text)
+    text = _TOKEN_FOLD_RE.sub(lambda m: _TOKEN_FOLD_MAP[m.group(0)], text)
+    return unicodedata.normalize("NFKC", text)
 
 
 def _normalize_invisible(text):
@@ -8824,9 +8837,9 @@ def _normalize_invisible(text):
     withhold vocabulary, so zero-width-split or lookalike-spelled keep-backs
     are classified instead of silently skipped (#295, Maya HOLDs 164389
     F2 / 164451). Classification only — the note text is never rewritten."""
-    text = unicodedata.normalize("NFKC", text)
     text = _INVISIBLE_RE.sub("", text)
-    return _CONFUSABLE_RE.sub(lambda m: _CONFUSABLES[m.group(0)], text)
+    text = _CONFUSABLE_RE.sub(lambda m: _CONFUSABLES[m.group(0)], text)
+    return unicodedata.normalize("NFKC", text)
 
 
 def paragraph_texts(lines, notes_out=None):
@@ -9124,8 +9137,15 @@ def _describes_prior_state(text, expected_sha=None):
     inside one sentence keeps the live occurrence withholding (fail closed)."""
     if not WITHHELD_PHRASE.search(text) and not _WITHHOLD_WORD.search(text):
         return False
+    # #295 (Maya 164664 R8-H1/H2): descriptiveness requires at least ONE
+    # accounted occurrence. A keep-back whose folded shape is a withholding
+    # TOKEN (ВLOCKED, ΚONDITIONAL, ϹHANGES REQUESTED) or a retraction-word
+    # lookalike (witΗeld) contains NO scanned withhold word — a vacuous True
+    # here classified it descriptive and swallowed it. No occurrences = live.
+    saw_occurrence = False
     for sentence in re.split(r"[.;!?]", text):
         for wmatch in _WITHHOLD_WORD.finditer(sentence):
+            saw_occurrence = True
             before = sentence[max(0, wmatch.start() - 24):wmatch.start()]
             after = sentence[wmatch.end():wmatch.end() + 70]
             if _LIFTED_BEFORE.search(before) or _LIFTED_AFTER.search(after):
@@ -9143,7 +9163,7 @@ def _describes_prior_state(text, expected_sha=None):
                 if re.fullmatch(r"[\s.,;:!?)\]]*", tail):
                     continue
             return False
-    return True
+    return saw_occurrence
 
 
 def _annotate(notes_out, kind, line_no, excerpt):
@@ -9387,9 +9407,12 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
             # annotated only.
             folded_line = _token_fold(visible)
             if folded_line != visible:
-                # #295 (Maya 164569 remedy c / Grace 164388): EVERY
-                # fold-changed line is annotated — silence is structurally
-                # impossible for any homoglyph class, mapped or not.
+                # #295 (Maya 164569 remedy c / Grace 164388; corrected per
+                # Maya 164664): EVERY fold-changed line is annotated. Silence
+                # is structurally impossible for MAPPED classes; an UNMAPPED
+                # homoglyph leaves the line unchanged (no fold, no annotation)
+                # and is handled by extending the maps — the guarantee is over
+                # mapped classes, not "any homoglyph".
                 _annotate(notes_out, "lookalike-normalized", idx + 1, raw)
                 fmatch = LEADING.match(folded_line)
                 if fmatch and " ".join(fmatch[1].upper().split()) in WITHHOLDING:

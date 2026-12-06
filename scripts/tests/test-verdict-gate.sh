@@ -5512,6 +5512,42 @@ else
   fail "S295-22 nu-shape silent: $OUT"
 fi
 
+# S295-23 (Maya HOLD 164664 R8-H1/H2): BLOCKED/CONDITIONAL/CHANGES-REQUESTED
+# token lookalikes (В/К/Τ/Ϲ homoglyphs) are classified — withholds; the
+# retraction-word lookalike (withΗeld) binds; the fold runs BEFORE NFKC so
+# the lunate sigma Ϲ (NFKC -> Σ) is still seen by the map; invalid
+# lookalikes (Κ/Τ at the C position) are correctly inert.
+B8H1_BODY=$'\u0412LOCKED pending the secrets rerun.'
+B8H1B_BODY=$'BLOC\u041aED pending the secrets rerun.'
+B8H1D_BODY=$'CONDI\u03a4IONAL on the secrets rerun.'
+B8H2A_BODY=$'My consent is with\u0397eld pending X.'
+B8H2C_BODY=$'\u03f9HANGES REQUESTED on the secrets rerun.'
+F=$(fixture "$(note 5075 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H1_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H1 ВLOCKED keep-back classified: withholds"
+F=$(fixture "$(note 5076 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H1B_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H1 BLOCКED (K homoglyph) keep-back classified: withholds"
+F=$(fixture "$(note 5077 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H1D_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H1 CONDIΤIONAL (T homoglyph) keep-back classified: withholds"
+F=$(fixture "$(note 5078 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H2A_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H2 withΗeld retraction-word lookalike binds: withholds"
+F=$(fixture "$(note 5079 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H2C_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H2 ϹHANGES REQUESTED (lunate sigma) classified: withholds"
+
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
   exit 1
