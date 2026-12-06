@@ -9387,14 +9387,19 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
             # annotated only.
             folded_line = _token_fold(visible)
             if folded_line != visible:
+                # #295 (Maya 164569 remedy c / Grace 164388): EVERY
+                # fold-changed line is annotated — silence is structurally
+                # impossible for any homoglyph class, mapped or not.
+                _annotate(notes_out, "lookalike-normalized", idx + 1, raw)
                 fmatch = LEADING.match(folded_line)
                 if fmatch and " ".join(fmatch[1].upper().split()) in WITHHOLDING:
-                    _annotate(notes_out, "lookalike-normalized", idx + 1, raw)
+                    # asymmetric: a lookalike WITHHOLDING token withholds;
+                    # a lookalike CLEAR never clears (a folded verdict-token
+                    # path could bind a scope from a confusable hex).
                     yield "HOLD", None, None, None
                     continue
                 if fmatch or LABEL.search(folded_line) or BARE_LABEL.fullmatch(folded_line) \
                         or WITHHELD_PHRASE.search(folded_line):
-                    _annotate(notes_out, "lookalike-normalized", idx + 1, raw)
                     continue
             continue
         pending = False

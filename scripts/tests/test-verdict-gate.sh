@@ -5470,6 +5470,48 @@ else
   fail "S295-21 P7110 got: $OUT"
 fi
 
+# S295-22 (Maya HOLD 164569 round-7 classes + Grace 164388 pin-presence
+# demand — ADDED at this head; the 11b80a6 commit message overclaimed these
+# pins, corrected here): token-position homoglyph keeps are classified
+# (withhold — the safe direction); a lookalike CLEAR never clears; the
+# nu-shape is documented inert (nu is not an H homoglyph). Bodies are
+# precomputed with $'...' because zsh does not interpret \uXXXX inside
+# double quotes.
+R7H1A_BODY=$'\u041dOLD pending the secrets rerun.'
+R7H1B_BODY=$'\u043dOLD pending the secrets rerun.'
+R7H2_BODY=$'\u0397OLD pending the secrets rerun.'
+R7CLEAR_BODY=$'\u0420ASS at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'
+R7NU_BODY=$'\u03bdOLD pending the secrets rerun.'
+F=$(fixture "$(note 5070 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7H1A_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-22 R7-H1 capital-Cyrillic-n token keep-back classified: withholds"
+F=$(fixture "$(note 5071 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7H1B_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-22 R7-H1 lowercase-Cyrillic-n token keep-back classified: withholds"
+F=$(fixture "$(note 5072 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7H2_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-22 R7-H2 Greek-capital-eta token keep-back classified: withholds"
+F=$(fixture "$(note 5073 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7CLEAR_BODY")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-22 control: lookalike CLEAR never clears (annotated only)"
+F=$(fixture "$(note 5074 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7NU_BODY")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" != PROCEED* ]] || [[ "$OUT" == *'lookalike-normalized'* ]]; then
+  pass "S295-22 nu-shape: classified or annotated, never fully silent"
+else
+  fail "S295-22 nu-shape silent: $OUT"
+fi
+
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
   exit 1
