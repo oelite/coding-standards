@@ -63,6 +63,10 @@ GET_APPROVALS_STATUS=200 GET_APPROVALS_BODY=''
 # override this stub explicitly for their own /user probes.
 GET_USER_STATUS=200 GET_USER_BODY='{"username":"emma.phanes"}' GET_USER_RC=0
 GET_NOTES_BODY='[]'
+# #289 evidence stub: the mr-approve push-identity gate reads the branch
+# commits; serve commits authored by the MR author (daniel), never by the
+# approver (grace), so the gate passes and the gap-3 classification is reached.
+GET_COMMITS_BODY='[{"id":"a1","author_email":"daniel@phanes.ltd","committer_email":"daniel@phanes.ltd"}]'
 PUT_STATUS=200 PUT_BODY='' PUT_RC=0
 POST_STATUS=201 POST_BODY='' POST_RC=0
 
@@ -84,6 +88,7 @@ curl() {
         */changes)   resp='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}' code=200 ;;  # #190c non-security diff
         */user)      resp="$GET_USER_BODY" code="$GET_USER_STATUS" trc="$GET_USER_RC" ;;
         */notes*)    resp="$GET_NOTES_BODY" code=200 ;;  # #173/#209: roster clearing verdict at the head
+        */commits*)  resp="$GET_COMMITS_BODY" code=200 ;;  # #289: push-identity evidence for mr-approve
         *)           resp="$GET_MR_BODY" code="$GET_MR_STATUS" ;;
       esac ;;
     PUT) resp="$PUT_BODY" code="$PUT_STATUS" trc="$PUT_RC" ;;
@@ -125,7 +130,11 @@ APPROVALS_EMPTY='{"approvals_required":0,"approved_by":[]}'
 # #209: consent is positive evidence. This fixture is one bare roster clearing
 # verdict (grace) at the reviewed head, so the merge path has real verdict
 # evidence; a zero-verdict history now refuses (see the #209 case below).
-NOTES_CLEAR_JSON='[{"id":900001,"system":false,"created_at":"2026-11-24T00:30:00Z","author":{"username":"grace.phanes"},"body":"## PASS"}]'
+# #289: a second, non-verdict grace note cites the head SHA — the mr-approve
+# head-note rule consumes it (a review note at this head) while the verdict
+# classifier leaves a no-verdict-token note inert, so "## PASS" stays grace's
+# latest verdict statement.
+NOTES_CLEAR_JSON='[{"id":900001,"system":false,"created_at":"2026-11-24T00:30:00Z","author":{"username":"grace.phanes"},"body":"## PASS"},{"id":900002,"system":false,"created_at":"2026-11-24T00:35:00Z","author":{"username":"grace.phanes"},"body":"reviewed at '$SHA'"}]'
 MERGED_JSON=$(printf '{"state":"merged","sha":"%s","diff_refs":{"head_sha":"%s"}}' "$SHA" "$SHA")
 
 reset_merge_fixture() {

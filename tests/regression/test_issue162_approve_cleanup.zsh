@@ -59,6 +59,16 @@ CURL_LOG="$repo/curl.log"
 PAT_STUB="fixture-reviewer-token"
 POST_STATUS=201 POST_RC=0 POST_BODY=''
 GET_STATUS=200 GET_RC=0 GET_BODY=''
+# #289 evidence stubs: the head-note and push-identity gates read the MR notes
+# and branch commits before any approve POST is sent, so the fixture must serve
+# evidence that passes both gates (an approver head-note citing the MR sha and
+# commits not authored by the approver) — the same fixture treatment the #289
+# commit applied to test-identity-audit.sh. The #162 classification paths below
+# then exercise the approve POST/readback exactly as before.
+HEAD_SHA='e15a9c04d1e2f3a4b5c6d7e8f9a0b1c2d3e4f506'
+NOTES_BODY='[{"id":1,"system":false,"author":{"username":"grace.phanes"},"body":"reviewed at '$HEAD_SHA'"}]'
+COMMITS_BODY='[{"id":"a1","author_email":"daniel@phanes.ltd","committer_email":"daniel@phanes.ltd"}]'
+MR_BODY='{"iid":15,"sha":"'$HEAD_SHA'","author":{"username":"daniel.phanes"}}'
 
 get_pat() { print -r -- "$PAT_STUB"; }
 
@@ -86,9 +96,22 @@ curl() {
   # #254: the author-identity read is a GET on the MR itself. Route it to a
   # well-formed MR authored by daniel so the author check resolves without
   # consuming the per-case GET_STATUS/GET_BODY used by the /user probe and the
-  # approvals readback.
+  # approvals readback. #289: the head-note (notes) and push-identity (commits)
+  # evidence reads are routed first so the gates always see usable evidence
+  # here; the sha-less-MR case below overrides MR_BODY to pin the
+  # head_unverified refusal.
+  if [[ "$method" == GET && "$endpoint" == */merge_requests/*/notes* ]]; then
+    if [[ -n "$tmpfile" ]]; then print -r -- "$NOTES_BODY" > "$tmpfile"; fi
+    print -n -- 200
+    return 0
+  fi
+  if [[ "$method" == GET && "$endpoint" == */merge_requests/*/commits* ]]; then
+    if [[ -n "$tmpfile" ]]; then print -r -- "$COMMITS_BODY" > "$tmpfile"; fi
+    print -n -- 200
+    return 0
+  fi
   if [[ "$method" == GET && "$endpoint" == */merge_requests/* && "$endpoint" != */approvals ]]; then
-    if [[ -n "$tmpfile" ]]; then print -r -- '{"iid":15,"author":{"username":"daniel.phanes"}}' > "$tmpfile"; fi
+    if [[ -n "$tmpfile" ]]; then print -r -- "$MR_BODY" > "$tmpfile"; fi
     print -n -- 200
     return 0
   fi
@@ -192,6 +215,16 @@ GET_STATUS=200
 GET_BODY='not json at all'
 approve_run
 if [[ $RC -ne 0 && "$OUT" == *'approval_readback_malformed'* ]]; then pass 'malformed readback refuses (approval_readback_malformed)'; else fail "malformed readback accepted: $OUT"; fi
+
+# #289 ordering pin: a 200 MR read whose payload carries NO usable head SHA is
+# a genuinely unusable payload even though the transport succeeded — the gate
+# refuses head_unverified before the approve POST (it must not fall through to
+# the POST classification).
+MR_BODY='{"iid":15,"author":{"username":"daniel.phanes"}}'
+approve_run
+MR_BODY='{"iid":15,"sha":"'$HEAD_SHA'","author":{"username":"daniel.phanes"}}'
+if [[ $RC -ne 0 && "$OUT" == *'head_unverified'* ]]; then pass 'sha-less 200 MR read refuses head_unverified'; else fail "sha-less MR read not refused: $OUT"; fi
+if ! grep -q '^POST ' "$CURL_LOG"; then pass 'sha-less MR read sends no approve POST'; else fail 'sha-less MR read still POSTed'; fi
 
 # ────────────────────────────────────────────────────────────────────
 # Defect 2: worktree-cleanup scope. Fixture mirrors the observed

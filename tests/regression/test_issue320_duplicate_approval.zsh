@@ -91,6 +91,11 @@ curl() {
   local st body
   case "$endpoint" in
     */user)                        st="$PROBE_STATUS"     body="$PROBE_BODY" ;;
+    # #289 evidence routes: serve head-note evidence (grace note citing the MR
+    # sha) and commits not authored by grace so the head-note and push-identity
+    # gates pass and the #320 duplicate-approval classification is exercised.
+    */merge_requests/*/notes*)     st=200 body='[{"id":1,"system":false,"author":{"username":"grace.phanes"},"body":"reviewed at '$HEAD_SHA'"}]' ;;
+    */merge_requests/*/commits*)   st=200 body='[{"id":"a1","author_email":"daniel@phanes.ltd","committer_email":"daniel@phanes.ltd"}]' ;;
     */merge_requests/*/approvals)  st="$APPROVALS_STATUS" body="$APPROVALS_BODY" ;;
     */merge_requests/*)            st="$MR_STATUS"        body="$MR_BODY" ;;
     *)                             st=404                 body='' ;;
