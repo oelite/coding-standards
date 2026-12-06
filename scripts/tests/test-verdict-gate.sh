@@ -5296,6 +5296,25 @@ Approval withheld pending the secrets scan; the earlier round was at deadbeefdea
 gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
   "S295-16 F2 inline-code-cited SHA does not scope the occurrence: withholds"
 
+# S295-18 (Grace HOLD 164367 class C + Maya N4/N9): the different-head
+# scope counts as descriptive ONLY when it ENDS the sentence — a live
+# continuation keeps the occurrence live.
+F=$(fixture "$(note 5045 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef and here.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-18 H3 scope + live continuation ('and here') withholds"
+F=$(fixture "$(note 5046 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef and here pending the new scan.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-18 N4 scope + live continuation ('and here pending') withholds"
+F=$(fixture "$(note 5047 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef, though resolved here pending the new scan.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-18 N9 scope + live continuation ('though resolved here') withholds"
+
 print ""
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then

@@ -9010,59 +9010,59 @@ _PRIOR_STATE_LIFTED = re.compile(
     r"|(?:withheld|withholding)\s+no\s+longer")
 
 
-_WITHHOLD_SCOPED_AT = re.compile(
-    # #295 (Grace HOLD 164308): the different-head descriptiveness requires the
-    # withhold CONSTRUCTION itself to carry the scope — the withhold word
-    # IMMEDIATELY followed by "at <40-hex>" ("approval withheld at <sha-b>").
-    # A 40-hex anywhere in the sentence ("until the fix reviewed at <sha>
-    # lands") says nothing about the withhold's scope.
-    r"(?i)\b(withheld|withholding|withholds)\s+at\s+(" + HEX_SHA + r")\b")
-
-
-_LIFTED_OCCURRENCE = re.compile(
-    # #295 (Maya HOLD 164324): the lifted construction must involve the
-    # withhold word of the OCCURRENCE itself — "no longer withheld",
-    # "withheld no longer", "no longer hold" — not merely appear nearby.
-    r"(?i)(?:no\s+longer|not\s+any\s+longer)\s+"
-    r"(?:withheld|withholding|withholds|hold)"
-    r"|(?:withheld|withholding|withholds|held)\s+no\s+longer")
+_WITHHOLD_WORD = re.compile(
+    # #295 (Maya HOLD 164343, Grace HOLD 164342): the accounting unit is the
+    # withhold WORD itself — including the base verb "withhold" (Grace
+    # N2b/N3: "I withhold my approval for Y" was never accounted) and the
+    # bare verb "hold" (Maya M1b: "I no longer hold my approval" — and its
+    # live twin "I hold my approval for Y" must not be unaudited). Cost,
+    # accepted and documented: benign "on hold" prose in a note that LEADS
+    # with a scoped clear now withholds too — the safe direction.
+    r"(?i)\b(withheld|withholding|withholds|withhold|hold)\b")
+_LIFTED_BEFORE = re.compile(r"(?i)(no\s+longer|not\s+any\s+longer)\s*$")
+_LIFTED_AFTER = re.compile(r"(?i)^\s+no\s+longer\b")
 
 
 def _describes_prior_state(text, expected_sha=None):
-    """#295/#242 (Maya HOLD 164324 + Grace HOLD 164308 remedies): True when
-    EVERY withhold-phrase OCCURRENCE in the paragraph says the withhold is
-    over, in one of two machine-checkable shapes:
+    """#295/#242 (Maya HOLD 164343 + Grace HOLD 164342 remedies): True when
+    EVERY withhold-word occurrence in the paragraph is lifted or
+    different-head-scoped, with TIGHT LOCAL ADJACENCY:
 
-      1. the lifted-withhold construction involving THAT occurrence's
-         withhold word ("no longer withheld" adjacent to it — the #242
-         evidence shape); or
-      2. the occurrence's withhold construction scoped to a DIFFERENT full
-         40-hex head ("approval withheld at <other-sha>" — definitionally
-         about another head).
+      1. lifted — the marker ends immediately before the word ("no longer
+         withheld", "not any longer withheld") or "no longer" opens
+         immediately after it ("withheld no longer"); the #242 evidence
+         shape; or
+      2. scoped to a DIFFERENT full 40-hex head — the word is immediately
+         followed by "at <other-sha>" ("approval withheld at <sha-b>" is
+         definitionally about another head; a SHA merely cited later in the
+         sentence — "until the fix reviewed at <sha> lands" — is NOT the
+         withhold's scope).
 
-    Accounting is per sentence AND per occurrence: a comma-joined mix inside
-    one sentence ("no longer withheld for the billing gap, but withheld for
-    the new secrets findings") keeps the second, live occurrence withholding
-    — fail closed. Everything else after a leading scoped clear still
-    withholds and is annotated, so a swallowed class cannot be silent."""
-    if not WITHHELD_PHRASE.search(text):
+    A windowed search reached a NEIGHBOURING occurrence's construction (the
+    N2b/N3/N4 bridge), so the adjacency is local by construction. Every
+    withhold word is accounted — including consent-object-less sentences
+    ("However, still withholding on the new billing defect", Maya M3), which
+    the WITHHELD_PHRASE filter used to skip. Semicolons, periods, colons,
+    exclamation and question marks all bound a sentence; a comma-joined mix
+    inside one sentence keeps the live occurrence withholding (fail closed)."""
+    if not WITHHELD_PHRASE.search(text) and not _WITHHOLD_WORD.search(text):
         return False
     for sentence in re.split(r"[.;!?]", text):
-        if not WITHHELD_PHRASE.search(sentence):
-            continue
-        # Per-WITHHOLD-WORD accounting (WITHHELD_PHRASE's lazy span can bridge
-        # two occurrences into one match, so the consent+withhold match is not
-        # the right unit). The window is asymmetric: a scope follows the
-        # withhold word ("withheld at <40-hex>"), so look further ahead than
-        # behind.
-        for wmatch in re.finditer(
-                r"(?i)\b(?:withheld|withholding|withholds|hold)\b", sentence):
-            window = sentence[max(0, wmatch.start() - 30):min(len(sentence), wmatch.end() + 60)]
-            if _LIFTED_OCCURRENCE.search(window):
+        for wmatch in _WITHHOLD_WORD.finditer(sentence):
+            before = sentence[max(0, wmatch.start() - 24):wmatch.start()]
+            after = sentence[wmatch.end():wmatch.end() + 70]
+            if _LIFTED_BEFORE.search(before) or _LIFTED_AFTER.search(after):
                 continue
-            scoped = _WITHHOLD_SCOPED_AT.search(window)
-            if scoped and expected_sha and scoped.group(2).lower() != expected_sha.lower():
-                continue
+            sm = re.match(r"(?i)^\s+at\s+(" + HEX_SHA + r")\b", after)
+            if sm and expected_sha and sm.group(1).lower() != expected_sha.lower():
+                # #295 (Grace HOLD 164367 class C, Maya N4/N9): the
+                # different-head scope counts as descriptive ONLY when it ends
+                # the sentence — a live continuation ("and here", "though
+                # resolved here pending the new scan") keeps the occurrence
+                # live. Nothing but closing punctuation may follow the SHA.
+                tail = after[sm.end():]
+                if re.fullmatch(r"[\s.,;:!?)\]]*", tail):
+                    continue
             return False
     return True
 
@@ -9231,12 +9231,20 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
                 continue
             yield None, None, None, "verdict_ambiguous"
             continue
-        elif WITHHELD_PHRASE.search(para_of[idx]):
+        elif WITHHELD_PHRASE.search(para_of[idx]) or (
+                starts_bare_clear and _WITHHOLD_WORD.search(para_of[idx])):
             # "approval withheld" is an unambiguous consent-withholding phrase
             # even when it is not in the canonical verdict position (house
             # style: "*OFFLINE PASS; approval withheld on CI.*"). Fail closed.
             # #292: the search runs over the whole PARAGRAPH (para_of[idx]),
             # not one physical line, so a hard-wrapped retraction still matches.
+            # #295 (Maya HOLD 164343 remedy b): with a LEADING bare scoped
+            # clear, ANY withhold-word paragraph is examined — including
+            # consent-object-less keep-backs ("However, still withholding on
+            # the new billing defect") that the WITHHELD_PHRASE structural
+            # rule used to skip; the per-word accounting then decides live
+            # (withhold) vs lifted (descriptive). Without a leading clear the
+            # structural rule is unchanged.
             # Emit at most one prose record per paragraph.
             pkey = para_start[idx]
             if pkey in prose_para_done:
