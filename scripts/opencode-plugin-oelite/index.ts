@@ -11,7 +11,10 @@
  * On block, the plugin throws with the guard's stderr message — OpenCode
  * surfaces the error to the agent and aborts the tool call.
  *
- * Human bypass: set OELITE_HUMAN=1 in the env.
+ * Human bypass: OELITE_HUMAN=1 is honoured BY THE GUARD itself, not here
+ * (issue #303): the guard narrows the bypass to Gates A-D/F/G and still
+ * enforces Gate E (no second shared-service instance). The plugin therefore
+ * never short-circuits — it always defers to oelite-guard.sh.
  *
  * The plugin resolves the guard script relative to the project root using
  * the well-known path `<root>/coding-standards/scripts/hooks/oelite-guard.sh`.
@@ -49,7 +52,9 @@ function resolveGuardPath(projectRoot: string): string {
  *         is the guard's stderr so the agent sees the full diagnostic.
  */
 function runGuard(guardPath: string, tool: string, args: Record<string, unknown>): void {
-  if (process.env.OELITE_HUMAN === "1") return;
+  // Issue #303: no plugin-level OELITE_HUMAN short-circuit. The guard itself
+  // honours the human bypass but still evaluates Gate E, so the plugin must
+  // always hand the payload to the guard.
 
   let payload: Record<string, unknown>;
   switch (tool) {

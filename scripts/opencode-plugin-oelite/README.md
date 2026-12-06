@@ -17,8 +17,11 @@ container and the guard itself blocks root writes.
 | **C. Protected-branch** | Blocks edits in worktrees whose branch is `develop`, `main`, or `master`. |
 | **D. Issue-IID / Scope** | Advisory only. When a worktree has `.oe-scope`, the plugin surfaces its declared scope in block messages. |
 
-Human bypass: `OELITE_HUMAN=1` in the environment (same convention as the
-pre-commit hook).
+Human bypass: `OELITE_HUMAN=1` in the environment is honoured BY THE GUARD
+itself, not by this plugin (issue #303): Gates A-D/F/G are bypassed for
+human maintenance, but Gate E (no second shared-service instance) still
+applies — recover the shared stack with `./oelite-stack.sh up` instead.
+The plugin never short-circuits; it always defers to `oelite-guard.sh`.
 
 ## Install
 

@@ -52,10 +52,15 @@ assert_allows 'docker run nginx:alpine' "$TMPROOT/.worktrees/fixture" 'app image
 assert_allows 'docker run -v ./mongo:/data nginx:alpine' "$TMPROOT/.worktrees/fixture" 'volume path ./mongo:/data does not trigger the image boundary'
 assert_allows "docker compose -f $SHARED_STACK_COMPOSE up -d" "$TMPROOT/.worktrees/fixture" 'shared-stack compose remains allowed'
 
-# The sanctioned human-maintenance override must remain effective.
+# Issue #303: the human override no longer exempts Gate E — a docker run for a
+# shared service is still blocked under OELITE_HUMAN=1.
 rc=0
-run_guard 'docker run docker.io/library/mongo:8.0' "$TMPROOT/.worktrees/fixture" 1 >/dev/null || rc=$?
-if (( rc == 0 )); then pass 'OELITE_HUMAN=1 still bypasses Gate E'; else fail "human override failed (rc=$rc)"; fi
+out="$(run_guard 'docker run docker.io/library/mongo:8.0' "$TMPROOT/.worktrees/fixture" 1)" || rc=$?
+if (( rc == 2 )) && [[ "$out" == *standalone-infra-cmd* ]]; then
+  pass 'OELITE_HUMAN=1 no longer exempts Gate E (issue #303)'
+else
+  fail "human override unexpectedly allowed Gate E violation (rc=$rc; $out)"
+fi
 
 printf 'Results: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))
