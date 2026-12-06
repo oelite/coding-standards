@@ -8767,28 +8767,39 @@ _INVISIBLE_RE = re.compile(
     "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]")
 # Confusable lookalikes that can hide the withhold vocabulary from every
 # matching pass (Maya 164389 F2: Cyrillic е/о/а/с/р/х/у inside
-# withhеld / HОLD). Folded ONLY for classification — the note text itself is
-# never rewritten; excerpts still show what the reviewer wrote.
+# withhеld / HОLD; Maya 164451 round-6: Greek omicron ο, capital Cyrillic Н,
+# shha һ, л/д/н). Folded ONLY for classification — the note text itself is
+# never rewritten; excerpts still show what the reviewer wrote. The map is
+# bounded and documented; NFKC (below) covers the fullwidth and Mathematical
+# Alphanumeric planes structurally.
 _CONFUSABLES = {
     "\u0435": "e", "\u043e": "o", "\u0430": "a", "\u0441": "c",
     "\u0440": "p", "\u0445": "x", "\u0443": "y", "\u0456": "i",
     "\u0455": "s", "\u0458": "j",
     "\u0415": "E", "\u041e": "O", "\u0410": "A", "\u0421": "C",
     "\u0420": "P", "\u0425": "X", "\u0423": "Y",
+    # Maya 164451: Greek omicron, capital Cyrillic Н/О, shha һ, л/д/н (+caps)
+    "\u03bf": "o", "\u039f": "O",
+    "\u041d": "H", "\u043d": "n", "\u043b": "l", "\u041b": "L",
+    "\u0434": "d", "\u0414": "D", "\u04bb": "h", "\u04bb": "h",
+    "\u03bd": "n",
 }
 _CONFUSABLE_RE = re.compile("[" + "".join(_CONFUSABLES) + "]")
 
 
 def _normalize_invisible(text):
-    """Strip invisible/format codepoints (anywhere, not just leading) and fold
-    Cyrillic confusables of the withhold vocabulary, so zero-width-split or
-    lookalike-spelled keep-backs are classified instead of silently skipped
-    (#295, Maya HOLD 164389 F2)."""
+    """NFKC-normalize (folds the fullwidth and Mathematical Alphanumeric
+    planes structurally — Maya 164451), strip invisible/format codepoints
+    (anywhere, not just leading) and fold Cyrillic/Greek confusables of the
+    withhold vocabulary, so zero-width-split or lookalike-spelled keep-backs
+    are classified instead of silently skipped (#295, Maya HOLDs 164389
+    F2 / 164451). Classification only — the note text is never rewritten."""
+    text = unicodedata.normalize("NFKC", text)
     text = _INVISIBLE_RE.sub("", text)
     return _CONFUSABLE_RE.sub(lambda m: _CONFUSABLES[m.group(0)], text)
 
 
-def paragraph_texts(lines):
+def paragraph_texts(lines, notes_out=None):
     """#292 (BUG-253-FU): join each PARAGRAPH — a maximal run of consecutive
     non-blank, non-FENCED lines — into ONE statement for withheld-phrase
     matching, so a hard-wrapped retraction whose consent object and withhold
@@ -8833,8 +8844,16 @@ def paragraph_texts(lines):
                 decorated))
             plain_parts.append(decorated)
             stop += 1
+        raw_joined = " ".join(plain_parts).strip()
         masked_joined = _normalize_invisible(" ".join(masked_parts).strip())
-        plain_joined = _normalize_invisible(" ".join(plain_parts).strip())
+        plain_joined = _normalize_invisible(raw_joined)
+        # #295 (Maya 164451 remedy c — structural guarantee): when the fold
+        # CHANGED a consent-bearing paragraph, say so — an unmapped lookalike
+        # class can then never be silent, only annotated.
+        if raw_joined != masked_joined and (
+                _CONSENT_NOUN_RE.search(raw_joined)
+                or _WITHHOLD_WORD.search(masked_joined)):
+            _annotate(notes_out, "lookalike-normalized", index + 1, raw_joined)
         joined = governing_paragraph_text(masked_joined, plain_joined)
         for offset in range(index, stop):
             para_of[offset] = joined
@@ -9036,6 +9055,8 @@ _PRIOR_STATE_LIFTED = re.compile(
     r"|(?:withheld|withholding)\s+no\s+longer")
 
 
+_CONSENT_NOUN_RE = re.compile(
+    r"(?i)\b(?:approvals?|consents?|verdicts?|sign[- ]?offs?)\b")
 _WITHHOLD_WORD = re.compile(
     # #295 (Maya HOLD 164343, Grace HOLD 164342): the accounting unit is the
     # withhold WORD itself — including the base verb "withhold" (Grace
@@ -9174,7 +9195,7 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
     # re-establishes consent). Verdict-token parsing (LEADING/LABEL/BARE_LABEL)
     # stays line-anchored so an explicit blocking token is classified exactly as
     # before; fences and inline code spans are never joined.
-    para_of, para_start = paragraph_texts(lines)
+    para_of, para_start = paragraph_texts(lines, notes_out=notes_out)
     prose_para_done = set()
     # #291 structural closing condition: when the note's FINAL non-empty line is
     # a bare scoped clearing verdict, a consent+withhold PROSE line is descriptive
@@ -9326,6 +9347,25 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
                 explicit_seen = True
             continue
         else:
+            # #295 (Maya 164451 remedy c): a line whose FOLDED form would
+            # classify but whose raw form does not (lookalike token lines,
+            # e.g. fullwidth ＨＯＬＤ, Cyrillic НOLD) is never silent.
+            # Asymmetric by design: a lookalike WITHHOLDING token withholds
+            # (the safe direction); a lookalike CLEARING token NEVER clears —
+            # folding the verdict-token path wholesale could bind a scope from
+            # a confusable hex (consent manufacture), so lookalike clears are
+            # annotated only.
+            folded_line = _normalize_invisible(visible)
+            if folded_line != visible:
+                fmatch = LEADING.match(folded_line)
+                if fmatch and " ".join(fmatch[1].upper().split()) in WITHHOLDING:
+                    _annotate(notes_out, "lookalike-normalized", idx + 1, raw)
+                    yield "HOLD", None, None, None
+                    continue
+                if fmatch or LABEL.search(folded_line) or BARE_LABEL.fullmatch(folded_line) \
+                        or WITHHELD_PHRASE.search(folded_line):
+                    _annotate(notes_out, "lookalike-normalized", idx + 1, raw)
+                    continue
             continue
         pending = False
         # #188: the same withheld-phrase prose exemption for statements that

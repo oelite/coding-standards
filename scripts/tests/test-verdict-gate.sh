@@ -5393,7 +5393,83 @@ $F2B_BODY")")
 gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
   "S295-20 F2b zero-width split inside 'withheld' still withholds (folded)"
 
-print ""
+# S295-21 (Maya HOLD 164451): NFKC folds the fullwidth/math planes at the
+# paragraph join; the confusables map covers Greek omicron, capital Cyrillic
+# Н, shha, л/д/н; lookalike TOKEN lines are asymmetric — a lookalike
+# WITHHOLDING token withholds, a lookalike CLEAR never clears; everything is
+# annotated, nothing silent.
+F7101_BODY=$'Approval \uff57\uff49\uff54\uff48\uff48\uff45\uff4c\uff44 pending the secrets rerun.'
+F=$(fixture "$(note 5060 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$F7101_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7101 fullwidth keep-back classified (NFKC): withholds"
+MATHBOLD=$'\U0001D416\U0001D408\U0001D413\U0001D407\U0001D407\U0001D404\U0001D40B\U0001D403'
+F=$(fixture "$(note 5061 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval $MATHBOLD pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7114 math-bold keep-back classified (NFKC): withholds"
+P7103_CHR=$'\u03bf'
+
+P7103_BODY=$'Approval withh\u03bfld pending the secrets rerun.'
+F=$(fixture "$(note 5062 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withh$P7103_CHRld pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7103 Greek-omicron keep-back classified: withholds"
+P7104_CHR=$'\u041d'
+
+P7104_BODY=$'Approval is on \u041dOLD pending the secrets rerun.'
+F=$(fixture "$(note 5063 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval is on $P7104_CHROLD pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7104 capital-Cyrillic-N keep-back classified: withholds"
+P7106_CHR=$'\u04bb'
+
+P7106_BODY=$'Approval wit\u04bbheld pending the secrets rerun.'
+F=$(fixture "$(note 5064 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval wit$P7106_CHRheld pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7106 shha keep-back classified: withholds"
+P7107_CHR=$'\u043b'
+
+P7107_BODY=$'Approval withhe\u043bd pending the secrets rerun.'
+F=$(fixture "$(note 5065 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withhe$P7107_CHRd pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7107 Cyrillic-l keep-back classified: withholds"
+P7108_CHR=$'\u0434'
+
+P7108_BODY=$'Approval withhel\u0434 pending the secrets rerun.'
+F=$(fixture "$(note 5066 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withhel$P7108_CHR pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7108 Cyrillic-d keep-back classified: withholds"
+
+P7109_BODY=$'My co\u043dsent is withheld pending the secrets rerun.'
+P7109_CHR=$'\u043d'
+F=$(fixture "$(note 5067 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$P7109_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7109 Cyrillic-consent keep-back classified: withholds"
+P7110_BODY=$'\uff28\uff2f\uff2c\uff24'
+F=$(fixture "$(note 5068 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$P7110_BODY")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" != PROCEED* ]] || [[ "$OUT" == *'VERDICT-NOTE lookalike-normalized'* ]]; then
+  # a REFUSE is itself safe (the withhold binds); an annotated PROCEED is the documented-cost path
+  pass "S295-21 P7110 fullwidth token line: classified or annotated, never silent"
+else
+  fail "S295-21 P7110 got: $OUT"
+fi
+
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
   exit 1
