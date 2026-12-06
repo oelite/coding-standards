@@ -95,6 +95,11 @@ curl() {
   local st body
   case "$endpoint" in
     */merge_requests/*/approvals) st=200; body="$APPROVALS_BODY" ;;
+    # #289: the successful non-author approval must satisfy the review-evidence
+    # gate: a non-system head-note by the approver (ethan.phanes) citing the
+    # head SHA, and branch commits whose emails never match ethan@phanes.ltd.
+    */merge_requests/*/notes*)    st=200; body='[{"id":1,"system":false,"created_at":"2026-12-01T00:00:00Z","author":{"username":"ethan.phanes"},"body":"reviewed at '"$HEAD_SHA"'"}]' ;;
+    */merge_requests/*/commits*)  st=200; body='[{"id":"c1","author_name":"Daniel","author_email":"daniel@phanes.ltd","committer_email":"daniel@phanes.ltd"}]' ;;
     */merge_requests/*)           st="$MR_GET_STATUS"; body='{"iid":7,"sha":"'$HEAD_SHA'","author":{"username":"'"$MR_AUTHOR"'"}}' ;;
     */issues/*)                   st=200; body='{"iid":254}' ;;
     *)                            st=404; body='' ;;

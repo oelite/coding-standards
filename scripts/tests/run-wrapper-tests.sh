@@ -81,6 +81,11 @@ export OELITE_VALIDATE_PATS=false
 #    production `set -euo pipefail` under which the SIGPIPE bug fired. ──
 source "$WRAPPER" help >/dev/null
 
+# #289/#278: offline attribution capture must be deterministic — the invoking
+# session id is environment-dependent, so the harness clears the session chain
+# once (individual tests set exactly the variable they exercise).
+unset OPENCODE_SESSION_ID CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID OELITE_SESSION_ID 2>/dev/null || true
+
 print "\nTEST 16 (#111): repository root resolution is independent of CWD"
 EXPECTED_ROOT="$(dirname "$(git -C "$SCRIPT_DIR" rev-parse --git-common-dir)")"
 ACTUAL_ROOT="$(cd "$EXPECTED_ROOT" && main_repo_root)"
@@ -1964,6 +1969,122 @@ merge_case pipeline-failed-stale 1 'stale or other-SHA evidence' read emma --sha
 merge_case pipeline-pending 1 "head pipeline is 'running'" read emma --sha "$REVIEWED_SHA" "$override"
 merge_case pipeline-canceled 1 "head pipeline is 'canceled'" read emma --sha "$REVIEWED_SHA" "$override"
 merge_case pipeline-missing 1 'no head pipeline evidence' read emma --sha "$REVIEWED_SHA" "$override"
+
+print "\nTEST 41b (#278): merge attribution — session id capture, --automation-id, mr-status surfacing"
+ATTR_NOTE_LOG="$TMPROOT/attr-note-payload.log"
+api_post() { print -r -- "POST:$1" >> "$MERGE_CALL_LOG"; print -r -- "${3:-}" >> "$ATTR_NOTE_LOG"; _API_STATUS=201; _API_RESPONSE='{"id": 555001}'; return 0; }
+
+attr_run() {
+  # Reset the merge-fixture scenario state: the preceding merge_case may have
+  # left pipeline-missing/other failing shapes in the shared globals.
+  scenario=matching
+  server_sha="$REVIEWED_SHA"
+  pipeline_status=success
+  pipeline_sha="$server_sha"
+  : > "$MERGE_CALL_LOG"; : > "$MERGE_PAYLOAD_LOG"; : > "$ATTR_NOTE_LOG"
+  : > "$MERGE_SEQUENCE_LOG"; : > "$MERGE_IDENTITY_LOG"
+  RC=0
+  OUT=$(cd "$TMPROOT" && cmd_mr_merge oelite/test/project 999 "$@" 2>&1) || RC=$?
+}
+
+# 1: the invoking session id is captured as the default attribution.
+OPENCODE_SESSION_ID=ses_attr_test_278
+attr_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[MERGE-RECORD] merged-by interactive-session ses_attr_test_278'* &&
+      "$OUT" == *'Attribution:    recorded in merge note 555001 (#278)'* ]] &&
+   grep -q 'POST:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes' "$MERGE_CALL_LOG" &&
+   python3 -c 'import json,sys; b=json.load(open(sys.argv[1]))["body"]; assert "merged-by interactive-session ses_attr_test_278" in b and "```" in b' "$ATTR_NOTE_LOG" 2>/dev/null; then
+  pass '#278 session capture: merge record line + fenced attribution note (default interactive-session)'
+else
+  fail "#278 session capture got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# 2: CLAUDE_* fallback chain is honoured when OPENCODE_SESSION_ID is absent.
+unset OPENCODE_SESSION_ID
+CLAUDE_SESSION_ID=ses_claude_fallback_278
+attr_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'[MERGE-RECORD] merged-by interactive-session ses_claude_fallback_278'* ]]; then
+  pass '#278 session capture: CLAUDE_SESSION_ID fallback chain resolves'
+else
+  fail "#278 CLAUDE fallback got rc=$RC out=$OUT"
+fi
+unset CLAUDE_SESSION_ID
+
+# 3: --automation-id self-declares and takes precedence over the ambient session.
+OPENCODE_SESSION_ID=ses_attr_test_278
+attr_run emma --sha "$REVIEWED_SHA" --automation-id aut_22ca016bd001cUczxCp26No6Lg
+if [[ $RC -eq 0 && "$OUT" == *'[MERGE-RECORD] merged-by automation aut_22ca016bd001cUczxCp26No6Lg'* &&
+      "$OUT" != *'interactive-session'* ]] &&
+   grep -q 'POST:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes' "$MERGE_CALL_LOG" &&
+   python3 -c 'import json,sys; b=json.load(open(sys.argv[1]))["body"]; assert "merged-by automation aut_22ca016bd001cUczxCp26No6Lg" in b and "ses_attr_test_278" not in b' "$ATTR_NOTE_LOG" 2>/dev/null; then
+  pass '#278 automation id: self-declared attribution wins over the ambient session'
+else
+  fail "#278 automation id got rc=$RC out=$OUT"
+fi
+unset OPENCODE_SESSION_ID
+
+# 4: without any attribution source the merge proceeds and records the gap.
+attr_run emma --sha "$REVIEWED_SHA"
+if [[ $RC -eq 0 && "$OUT" == *'Attribution:    not recorded (no invoking session id captured and no --automation-id given; #278)'* ]] &&
+   ! grep -q 'POST:/projects/oelite%2Ftest%2Fproject/merge_requests/999/notes' "$MERGE_CALL_LOG" &&
+   [[ ! -s "$ATTR_NOTE_LOG" ]]; then
+  pass '#278 no attribution source: merge proceeds, gap is recorded in the output block (flag not mandatory)'
+else
+  fail "#278 no-attribution got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# 5: a malformed --automation-id is refused client-side before any request.
+attr_run emma --sha "$REVIEWED_SHA" --automation-id 'bad id with spaces'
+if [[ $RC -ne 0 && "$OUT" == *'--automation-id must be a single token'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass '#278 malformed automation id refused before any request'
+else
+  fail "#278 malformed automation id got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+attr_run emma --sha "$REVIEWED_SHA" --automation-id aut_one --automation-id aut_two
+if [[ $RC -ne 0 && "$OUT" == *'Supply --automation-id only once'* ]] && [[ ! -s "$MERGE_CALL_LOG" ]]; then
+  pass '#278 duplicate --automation-id refused before any request'
+else
+  fail "#278 duplicate automation id got rc=$RC out=$OUT calls=$(cat "$MERGE_CALL_LOG")"
+fi
+
+# 6: mr-status surfaces the attribution from the merge-record note (one line).
+status_attr_mr='{"iid":999,"state":"merged","title":"t","sha":"'"$REVIEWED_SHA"'","head_pipeline":{"id":1,"status":"success","sha":"'"$REVIEWED_SHA"'","created_at":"'"$PIPELINE_TS"'"}}'
+api_get() {
+  case "$1" in
+    */repository/files/.gitlab-ci.yml/raw*) _API_STATUS=404; _API_RESPONSE='{"message":"404"}'; return 0 ;;
+    */notes*) _API_STATUS=200; _API_RESPONSE='[{"id": 71, "system": false, "created_at": "2026-12-06T10:00:00Z", "author": {"username": "emma.phanes"}, "body": "## Merge record — attribution (#278)\n\n```\n[MERGE-RECORD] merged-by automation aut_278status\n```"}]'; return 0 ;;
+    */approvals) _API_STATUS=200; _API_RESPONSE='{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"'"$APPROVE_TS"'"},{"user":{"username":"felix.phanes"},"approved_at":"'"$APPROVE_TS"'"}]}'; return 0 ;;
+    */changes) _API_STATUS=200; _API_RESPONSE='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}'; return 0 ;;
+    *) _API_STATUS=200; _API_RESPONSE="$status_attr_mr"; return 0 ;;
+  esac
+}
+RC=0
+OUT=$(cd "$TMPROOT" && cmd_mr_status oelite/test/project 999 2>&1) || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *'Attribution:    [MERGE-RECORD] merged-by automation aut_278status (note 71 by emma.phanes; #278)'* ]]; then
+  pass '#278 mr-status surfaces the attribution line from the merge record'
+else
+  fail "#278 mr-status attribution got rc=$RC out=$OUT"
+fi
+
+# 7: an MR without an attribution record renders the explicit not-recorded line
+#    (never a fabricated attribution).
+api_get() {
+  case "$1" in
+    */repository/files/.gitlab-ci.yml/raw*) _API_STATUS=404; _API_RESPONSE='{"message":"404"}'; return 0 ;;
+    */notes*) _API_STATUS=200; _API_RESPONSE='[{"id": 72, "system": false, "created_at": "2026-12-06T10:00:00Z", "author": {"username": "grace.phanes"}, "body": "Verdict: PASS at '"$REVIEWED_SHA"'"}]'; return 0 ;;
+    */approvals) _API_STATUS=200; _API_RESPONSE='{"approvals_required":0,"approved_by":[{"user":{"username":"grace.phanes"},"approved_at":"'"$APPROVE_TS"'"},{"user":{"username":"felix.phanes"},"approved_at":"'"$APPROVE_TS"'"}]}'; return 0 ;;
+    */changes) _API_STATUS=200; _API_RESPONSE='{"changes":[{"old_path":"scripts/tooling.sh","new_path":"scripts/tooling.sh"}]}'; return 0 ;;
+    *) _API_STATUS=200; _API_RESPONSE="$status_attr_mr"; return 0 ;;
+  esac
+}
+RC=0
+OUT=$(cd "$TMPROOT" && cmd_mr_status oelite/test/project 999 2>&1) || RC=$?
+if [[ $RC -eq 0 && "$OUT" == *'Attribution:    not recorded (no [MERGE-RECORD] merged-by note found; #278)'* ]]; then
+  pass '#278 mr-status renders not-recorded when no merged-by note exists'
+else
+  fail "#278 mr-status not-recorded got rc=$RC out=$OUT"
+fi
+unset -f api_get api_post
 
 print "\nTEST 42 (#165 AC-5): mr-status renders the recorded-approval axis, never 'approved' from approvals_required=0"
 # SCRIPT_DIR is redefined to the wrapper's own directory by the sourced
