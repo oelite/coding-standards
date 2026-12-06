@@ -9019,34 +9019,51 @@ _WITHHOLD_SCOPED_AT = re.compile(
     r"(?i)\b(withheld|withholding|withholds)\s+at\s+(" + HEX_SHA + r")\b")
 
 
+_LIFTED_OCCURRENCE = re.compile(
+    # #295 (Maya HOLD 164324): the lifted construction must involve the
+    # withhold word of the OCCURRENCE itself — "no longer withheld",
+    # "withheld no longer", "no longer hold" — not merely appear nearby.
+    r"(?i)(?:no\s+longer|not\s+any\s+longer)\s+"
+    r"(?:withheld|withholding|withholds|hold)"
+    r"|(?:withheld|withholding|withholds|held)\s+no\s+longer")
+
+
 def _describes_prior_state(text, expected_sha=None):
-    """#295/#242 (Grace HOLD 164308 remedy): True when EVERY sentence of the
-    paragraph that carries a withhold phrase SAYS the withhold is over, in one
-    of two machine-checkable shapes:
+    """#295/#242 (Maya HOLD 164324 + Grace HOLD 164308 remedies): True when
+    EVERY withhold-phrase OCCURRENCE in the paragraph says the withhold is
+    over, in one of two machine-checkable shapes:
 
-      1. the lifted-withhold construction — "no longer withheld/withholding"
-         (marker adjacent to the withhold word, the #242 evidence shape); or
-      2. the withhold construction itself scoped to a DIFFERENT full 40-hex
-         head — "approval withheld at <other-sha>" is definitionally about
-         another head, not this one.
+      1. the lifted-withhold construction involving THAT occurrence's
+         withhold word ("no longer withheld" adjacent to it — the #242
+         evidence shape); or
+      2. the occurrence's withhold construction scoped to a DIFFERENT full
+         40-hex head ("approval withheld at <other-sha>" — definitionally
+         about another head).
 
-    Sentence-scoped on purpose: a paragraph that MIXES a lift with a live
-    keep-back ("...no longer withheld for the earlier CI question. However,
-    approval withheld for the new billing defect.") must WITHHOLD — the live
-    sentence wins, fail closed. Everything else after a leading scoped clear
-    still withholds and is annotated, so a swallowed class cannot be
-    silent."""
+    Accounting is per sentence AND per occurrence: a comma-joined mix inside
+    one sentence ("no longer withheld for the billing gap, but withheld for
+    the new secrets findings") keeps the second, live occurrence withholding
+    — fail closed. Everything else after a leading scoped clear still
+    withholds and is annotated, so a swallowed class cannot be silent."""
     if not WITHHELD_PHRASE.search(text):
         return False
     for sentence in re.split(r"[.;!?]", text):
         if not WITHHELD_PHRASE.search(sentence):
             continue
-        if _PRIOR_STATE_LIFTED.search(sentence):
-            continue
-        scoped = _WITHHOLD_SCOPED_AT.search(sentence)
-        if scoped and expected_sha and scoped.group(2).lower() != expected_sha.lower():
-            continue
-        return False
+        # Per-WITHHOLD-WORD accounting (WITHHELD_PHRASE's lazy span can bridge
+        # two occurrences into one match, so the consent+withhold match is not
+        # the right unit). The window is asymmetric: a scope follows the
+        # withhold word ("withheld at <40-hex>"), so look further ahead than
+        # behind.
+        for wmatch in re.finditer(
+                r"(?i)\b(?:withheld|withholding|withholds|hold)\b", sentence):
+            window = sentence[max(0, wmatch.start() - 30):min(len(sentence), wmatch.end() + 60)]
+            if _LIFTED_OCCURRENCE.search(window):
+                continue
+            scoped = _WITHHOLD_SCOPED_AT.search(window)
+            if scoped and expected_sha and scoped.group(2).lower() != expected_sha.lower():
+                continue
+            return False
     return True
 
 

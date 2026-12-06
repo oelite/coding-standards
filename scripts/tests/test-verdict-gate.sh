@@ -5261,6 +5261,41 @@ Approval withheld until the fix reviewed at 0123456789abcdef0123456789abcdef0123
 gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
   "S295-15 GX3 a cited SHA that is not the withhold's scope never makes it descriptive"
 
+# S295-16 (Maya HOLD 164324 probes M1/M1b/M2/M3/M4/F2): descriptiveness is
+# accounted per WITHHOLD WORD — a lift (or a different-head scope) covering
+# one occurrence never launders a second, live occurrence in the same
+# sentence or paragraph; a merely-cited SHA is not the withhold's scope.
+F=$(fixture "$(note 5032 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval is no longer withheld for the billing gap, but withheld for the new secrets findings.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M1 comma-joined lift + live keep-back in one sentence: withholds"
+F=$(fixture "$(note 5033 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+I no longer hold my approval; approval withheld pending KYB.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M1b lifted hold + live withheld (semicolon split): withholds"
+F=$(fixture "$(note 5034 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; approval withheld here too.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M2 different-head scope + live unscoped occurrence: withholds"
+F=$(fixture "$(note 5035 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld pending the secrets scan; the earlier round was at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M3 an incidental SHA never scopes the live occurrence: withholds"
+F=$(fixture "$(note 5036 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at this head (not at the earlier deadbeefdeadbeefdeadbeefdeadbeefdeadbeef).")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M4 withhold explicitly at THIS head: withholds"
+F=$(fixture "$(note 5037 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld pending the secrets scan; the earlier round was at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 F2 inline-code-cited SHA does not scope the occurrence: withholds"
+
 print ""
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
