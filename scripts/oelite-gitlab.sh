@@ -8996,37 +8996,59 @@ def pipeline_scoped_withhold(text):
     return False
 
 
-_PRIOR_STATE_MARKER = re.compile(
-    # #295/#242: words that mark withheld-phrase prose as TALKING ABOUT a
-    # prior withholding rather than MAKING one. A fresh conditional withhold
-    # ("withheld until X lands") carries none of these and still withholds.
-    r"(?i)\b(?:no longer|previously|earlier|prior|superseded|withdrawn|"
-    r"retracted|lifted|overridden|discharged|that hold|that withholding|"
-    r"that approval|that verdict)\b")
+# #295/#242 (remedy for Maya HOLD note 164205): prose after a leading scoped
+# clear is descriptive ONLY when it grammatically says the withhold is over —
+# the lifted-withhold construction ("no longer withheld") with the marker
+# ADJACENT to the withhold word, or a withhold scoped to a DIFFERENT full
+# 40-hex head (definitionally about another head). A bare-word proximity list
+# swallowed live withholds ("The earlier concern is addressed; approval
+# withheld for now." — maya probes P05/P06/P07/P10), so temporal words are
+# never accepted on their own.
+_PRIOR_STATE_LIFTED = re.compile(
+    r"(?i)(?:no\s+longer|not\s+any\s+longer)\s+"
+    r"(?:withheld|withholding|withholds|hold)"
+    r"|(?:withheld|withholding)\s+no\s+longer")
 
 
-def _describes_prior_state(text):
-    """#295/#242: True when the withheld-phrase paragraph references a prior
-    withholding as past/lifted — a prior-state marker near (within 4 words of)
-    the withhold word. `resolved`/`closed` are accepted only in that
-    adjacency, so "until X is resolved" (a future condition) never qualifies."""
-    match = WITHHELD_PHRASE.search(text)
-    if not match or not _PRIOR_STATE_MARKER.search(text):
+def _describes_prior_state(text, expected_sha=None):
+    """#295/#242: True when the withheld-phrase paragraph SAYS the withhold
+    is over, in one of two machine-checkable shapes:
+
+      1. the lifted-withhold construction — "no longer withheld/withholding"
+         with the marker ADJACENT to the withhold word (the #242 evidence
+         shape); or
+      2. the withhold phrase scoped to a DIFFERENT full 40-hex head —
+         "approval withheld at <other-sha>" is definitionally about another
+         head, not this one.
+
+    Everything else after a leading scoped clear still withholds (fail
+    closed) and is annotated, so a swallowed class cannot be silent."""
+    if not WITHHELD_PHRASE.search(text):
         return False
-    span = text[max(0, match.start() - 60):match.end() + 60]
-    return bool(_PRIOR_STATE_MARKER.search(span))
+    if _PRIOR_STATE_LIFTED.search(text):
+        return True
+    if expected_sha:
+        for sha in re.findall(HEX_SHA, text, flags=re.I):
+            if sha.lower() != expected_sha.lower():
+                return True
+    return False
 
 
 def _annotate(notes_out, kind, line_no, excerpt):
     """#295 machine-readable annotation channel: the gate REPORTS what it
     ignored (and where a prose withhold came from) instead of staying silent —
     silence on ignored verdict-like text was indistinguishable from absence
-    (#267). The excerpt is the masked, whitespace-collapsed line (<=60 chars);
-    annotation lines are documentation printed after the gate's decision line
-    and are never consent evidence."""
+    (#267). The excerpt is whitespace-collapsed, inline-code-masked (a code
+    span's content must never reach the VERDICT-NOTE/[DETAIL] surface — Maya
+    HOLD 164205 G8), and truncated to <=60 chars. Annotation lines are
+    documentation printed after the gate's decision line and are never consent
+    evidence."""
     if notes_out is None:
         return
-    text = re.sub(r"\s+", " ", excerpt or "").strip()
+    text = re.sub(r"(`+)(.+?)\1",
+                  lambda m: m[0] if re.fullmatch(HEX_SHA, m[2], re.I) else "\ufffc",
+                  excerpt or "")
+    text = re.sub(r"\s+", " ", text).strip()
     notes_out.append({"kind": kind, "line": line_no, "excerpt": text[:60]})
 
 
@@ -9193,13 +9215,18 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
             # Token-led withholding never reaches this branch (it is classified
             # by the LEADING/LABEL paths above), so a real `## HOLD` is untouched.
             if ends_bare_clear or (starts_bare_clear
-                                   and _describes_prior_state(para_of[idx])):
+                                   and _describes_prior_state(para_of[idx],
+                                                              expected_sha)):
                 # #291 the FINAL bare scoped clear re-establishes consent;
                 # #295 (#242) a LEADING bare scoped clear does too — but only
-                # for prose that references the prior withholding as
-                # past/lifted (marker-gated: B25/D14 fresh conditional
-                # withholds still fail closed). Token-led withholding
-                # (`## HOLD`) is never affected.
+                # for prose that SAYS the withhold is over ("no longer
+                # withheld", or a withhold scoped to a different head).
+                # Anything else still withholds (fail closed) and is
+                # annotated below. Token-led withholding (`## HOLD`) is never
+                # affected.
+                if starts_bare_clear:
+                    _annotate(notes_out, "descriptive-withheld-prose",
+                              idx + 1, para_of[idx])
                 continue
             # #190b: if the note already carries an explicit verdict and this
             # line scopes the withhold to a pipeline-pending qualifier, it is

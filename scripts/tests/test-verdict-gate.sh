@@ -5083,8 +5083,12 @@ F=$(fixture \
   "$(note 5005 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
   "$(note 5006 2026-12-06T11:00:00Z grace.phanes '`HOLD` was the earlier note.')")
 OUT=$(gate "$REVIEWED_SHA" "$F")
-if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE ignored-inline note 5006 line 1 -- `HOLD` was the earlier note.'* ]]; then
-  pass "S295-4 #267 inline-code-only verdict text ignored AND reported; does not displace the clear"
+# the excerpt is inline-code-MASKED (#295: a code span's content must never
+# reach the VERDICT-NOTE surface — Maya HOLD 164205 G8), so the reported line
+# carries the U+FFFC sentinel in place of `HOLD`.
+S295_4_EXPECT="VERDICT-NOTE ignored-inline note 5006 line 1 -- "$'\uFFFC'" was the earlier note."
+if [[ "$OUT" == PROCEED* && "$OUT" == *"$S295_4_EXPECT"* ]]; then
+  pass "S295-4 #267 inline-code-only verdict text ignored AND reported (masked excerpt); does not displace the clear"
 else
   fail "S295-4 got: $OUT"
 fi
@@ -5149,6 +5153,93 @@ F=$(fixture "$(note 5016 2026-12-06T10:00:00Z grace.phanes "## PASS at exact hea
 PASSED the full offline suite.")")
 gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
   "S295-9 #284 one line-anchored verdict + ordinary prose elsewhere governs"
+
+# S295-10..13 (Maya HOLD 164205 remedies): the marker-gate class she proved
+# swallowing live withholds must ALL withhold; the #242 shapes must govern
+# WITH a visible descriptive annotation (nothing silent).
+
+# S295-10 (P05): leading clear + "approval withheld for now" still withholds.
+F=$(fixture "$(note 5017 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+The earlier concern is addressed; approval withheld for now.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-10 P05 live withhold after a leading clear still withholds"
+
+# S295-11 (P06/P07): 'superseded review pending; approval withheld' and
+# 'as noted in my earlier review, approval withheld pending rerun' withhold.
+F=$(fixture "$(note 5018 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Superseded review pending; approval withheld.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-11 P06 live withhold ('superseded review pending') still withholds"
+F=$(fixture "$(note 5019 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+As noted in my earlier review, approval withheld pending the secrets scan rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-11 P07 live withhold ('earlier review ... withheld pending') still withholds"
+
+# S295-12 (P10): 'I discharged the earlier conditions; approval withheld for
+# the new billing findings' withholds — the marker must not jump clauses.
+F=$(fixture "$(note 5020 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+I discharged the earlier conditions; approval withheld for the new billing findings.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-12 P10 live withhold (discharged conditions, withheld for new findings) still withholds"
+
+# S295-13: the #242 shapes govern WITH the descriptive annotation visible;
+# a withhold scoped to a DIFFERENT head is about that head, not this one.
+F=$(fixture "$(note 5021 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+My approval is no longer withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE descriptive-withheld-prose note 5021 line 3 -- My approval is no longer withheld at '* ]]; then
+  pass "S295-13 #242 lifted-withhold shape governs WITH a visible annotation (nothing silent)"
+else
+  fail "S295-13 got: $OUT"
+fi
+F=$(fixture "$(note 5022 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; the reviewed head is fine.")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE descriptive-withheld-prose note 5022 line 3 -- Approval withheld at '* ]]; then
+  pass "S295-13b withhold scoped to a DIFFERENT head is descriptive about that head"
+else
+  fail "S295-13b got: $OUT"
+fi
+
+# S295-14 (Grace HOLD 164255 probes D1/D2/D3/D5/D6/D11): temporal words
+# NEAR the withhold phrase never qualify — only the lifted-withhold
+# construction or a different-head scope is descriptive. All six withhold.
+F=$(fixture "$(note 5023 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld until the earlier-noted security addendum lands.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D1 'until the earlier-noted addendum lands' still withholds"
+F=$(fixture "$(note 5024 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Consent withheld pending the previously flagged KYB fix.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D2 'previously flagged' (not adjacent) still withholds"
+F=$(fixture "$(note 5025 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+I am withholding approval over the prior incident follow-up.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D3 present-progressive 'withholding approval over the prior incident' withholds"
+F=$(fixture "$(note 5026 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Withholding approval; the deadline is no longer extendable.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D5 'no longer' modifying a NON-verdict word still withholds"
+F=$(fixture "$(note 5027 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld; the previous condition discharged for CI only.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D6 'previous condition discharged' (about a condition) still withholds"
+F=$(fixture "$(note 5028 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld; the superseded pipeline run needs a rerun first.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D11 'superseded pipeline run' (about a run) still withholds"
 
 print ""
 print "Results: $PASS passed, $FAIL failed"
