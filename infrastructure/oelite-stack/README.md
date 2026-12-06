@@ -1038,11 +1038,28 @@ The canonical implementation is committed and versioned at **`coding-standards/s
 
 Behavior:
 - **`UAT_CHECK_BACKEND=kubectl`** (default): inspects the `oelite.io/sha` annotation on running deployments in the `oelite-uat` namespace, using `$PHANES_K8S` as the kubeconfig when set.
-- **`UAT_CHECK_BACKEND=gitlab`**: queries the GitLab Environments/Deployments API (`CI_API_V4_URL` + `CI_PROJECT_ID` + `GITLAB_TOKEN`/`CI_JOB_TOKEN`) for the project's `uat` environment deployment history.
+- **`UAT_CHECK_BACKEND=gitlab`**: queries the GitLab Environments/Deployments API (`CI_API_V4_URL` + `CI_PROJECT_ID` + `GITLAB_TOKEN`/`CI_JOB_TOKEN`) for the project's `uat` environment deployment history. The query is **paginated** (`per_page=100` + `X-Next-Page` walk, bounded by `UAT_DEPLOYMENTS_MAX_PAGES`, default 20) so an older valid UAT deployment beyond page 1 is never missed (kortex !499 hardening, Maya review 128912).
 - **Empty/missing SHA** → usage error, exit 1.
 - **SHA absent from UAT** → clear error, exit 1 (fails closed). **SHA present** → success message, exit 0.
-- **`--test`** flag runs the built-in self-tests (kubectl + gitlab backends, present/absent/empty cases).
+- **Invalid SHA shape** (not `^[0-9a-fA-F]{7,64}$`) → error, exit 1 — the SHA is shape-validated *before* it is used in any query pattern.
+- **gitlab backend match** is exact on the JSON `"sha"` field — never a loose substring.
+- **Fail-closed pagination**: exhausting the page bound, a non-numeric `X-Next-Page` header, a non-monotonic (cyclic) next page, or an empty/failed page response all exit 1. The token is used only inside the curl header array; it and the response body are never echoed.
+- **`--test`** flag runs the built-in self-tests (10 cases: kubectl + gitlab backends, present/absent, page-2 pagination hit, SHA-absent-across-pages, invalid SHA shape, non-numeric next page, empty response).
 - Idempotent and side-effect free — safe to run in CI.
+
+**CI image pinning (consuming repos):** the `verify:uat-deployed` CI job must pin its image (never `:latest`) with bash+curl presence checks:
+
+```yaml
+verify:uat-deployed:
+  stage: deploy_k8s
+  image: alpine:3.22.2            # pinned — never :latest (kortex !499 pattern)
+  before_script:
+    - apk add --no-cache bash curl
+    - bash --version | head -n 1  # presence check — fail fast
+    - curl --version | head -n 1
+  script:
+    - bash ./scripts/verify-uat-deployed.sh "$CI_COMMIT_SHA"
+```
 
 Alternatively, query the GitLab Environments API directly for the project's UAT deployment history. The key requirement: the Production deploy MUST fail if the SHA was never deployed to UAT.
 
