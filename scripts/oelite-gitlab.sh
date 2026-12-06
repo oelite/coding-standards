@@ -8720,10 +8720,14 @@ def note_lines(body):
         if fence:
             if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
                 fence = None
-            yield "", True
+            # #295/#267: keep the fenced line's raw text. Every consumer gates
+            # on `fenced` before reading `raw`, so content is still never
+            # CLASSIFIED — but the gate can now REPORT verdict-like text it
+            # ignored inside a fence instead of staying silent.
+            yield line, True
         elif marker:
             fence = marker[1]
-            yield "", True
+            yield line, True
         else:
             yield line, False
 
@@ -8891,6 +8895,41 @@ def classify_statement(statement, quoted):
     return token, sha, conditions, None
 
 
+def note_line_is_bare_scoped_clear(raw, expected_sha):
+    """True when ONE physical line is a bare, unquoted, SCOPED clearing verdict
+    (`Verdict: PASS/APPROVED/CLEARED/RELEASED at <40-hex>`, or the same token
+    leading its own line with the same scope) whose scope is the reviewed head.
+
+    Shared by the #291 closing condition (the note's FINAL such line) and the
+    #295 leading condition (the note's FIRST non-empty line): both treat
+    withheld-phrase PROSE elsewhere in the note as descriptive — the explicit
+    clear re-establishes consent."""
+    text = decorate(raw)
+    # Mask inline code exactly as verdicts_in does: a backticked verdict token is
+    # documentation, never a decision (a backticked full SHA stays scope-visible).
+    visible = re.sub(r"(`+)(.+?)\1",
+                     lambda m: m[0] if re.fullmatch(HEX_SHA, m[2], re.I) else "\ufffc",
+                     text)
+    quoted = raw.startswith(("    ", "\t")) or raw.lstrip().startswith(">")
+    label = LABEL.search(visible)
+    if label and label.start() == 0:
+        statement = label[1]
+    elif LEADING.match(visible):
+        statement = visible
+    else:
+        return False
+    token, sha, _conditions, refusal = classify_statement(statement, quoted)
+    if refusal is not None or token not in CLEARING or sha is None or quoted:
+        return False
+    # #293: scope-blindness fix. classify_statement() returns a lower-cased,
+    # full 40-hex scope (a short/ambiguous scope already refused above), so a
+    # case-insensitive equality against the reviewed head is the gate's own
+    # normalisation — no other form reaches here.
+    if expected_sha is None:
+        return False
+    return sha.lower() == expected_sha.lower()
+
+
 def note_ends_with_bare_scoped_clear(lines, expected_sha):
     """#291 structural rule closing condition: True when the note's FINAL
     non-empty, non-fenced line is a bare, unquoted, SCOPED clearing verdict
@@ -8921,30 +8960,7 @@ def note_ends_with_bare_scoped_clear(lines, expected_sha):
         last = raw
     if last is None:
         return False
-    text = decorate(last)
-    # Mask inline code exactly as verdicts_in does: a backticked verdict token is
-    # documentation, never a decision (a backticked full SHA stays scope-visible).
-    visible = re.sub(r"(`+)(.+?)\1",
-                     lambda m: m[0] if re.fullmatch(HEX_SHA, m[2], re.I) else "\ufffc",
-                     text)
-    quoted = last.startswith(("    ", "\t")) or last.lstrip().startswith(">")
-    label = LABEL.search(visible)
-    if label and label.start() == 0:
-        statement = label[1]
-    elif LEADING.match(visible):
-        statement = visible
-    else:
-        return False
-    token, sha, _conditions, refusal = classify_statement(statement, quoted)
-    if refusal is not None or token not in CLEARING or sha is None or quoted:
-        return False
-    # #293: scope-blindness fix. classify_statement() returns a lower-cased,
-    # full 40-hex scope (a short/ambiguous scope already refused above), so a
-    # case-insensitive equality against the reviewed head is the gate's own
-    # normalisation — no other form reaches here.
-    if expected_sha is None:
-        return False
-    return sha.lower() == expected_sha.lower()
+    return note_line_is_bare_scoped_clear(last, expected_sha)
 
 
 def parse_ts(value):
@@ -8980,8 +8996,42 @@ def pipeline_scoped_withhold(text):
     return False
 
 
+_PRIOR_STATE_MARKER = re.compile(
+    # #295/#242: words that mark withheld-phrase prose as TALKING ABOUT a
+    # prior withholding rather than MAKING one. A fresh conditional withhold
+    # ("withheld until X lands") carries none of these and still withholds.
+    r"(?i)\b(?:no longer|previously|earlier|prior|superseded|withdrawn|"
+    r"retracted|lifted|overridden|discharged|that hold|that withholding|"
+    r"that approval|that verdict)\b")
+
+
+def _describes_prior_state(text):
+    """#295/#242: True when the withheld-phrase paragraph references a prior
+    withholding as past/lifted — a prior-state marker near (within 4 words of)
+    the withhold word. `resolved`/`closed` are accepted only in that
+    adjacency, so "until X is resolved" (a future condition) never qualifies."""
+    match = WITHHELD_PHRASE.search(text)
+    if not match or not _PRIOR_STATE_MARKER.search(text):
+        return False
+    span = text[max(0, match.start() - 60):match.end() + 60]
+    return bool(_PRIOR_STATE_MARKER.search(span))
+
+
+def _annotate(notes_out, kind, line_no, excerpt):
+    """#295 machine-readable annotation channel: the gate REPORTS what it
+    ignored (and where a prose withhold came from) instead of staying silent —
+    silence on ignored verdict-like text was indistinguishable from absence
+    (#267). The excerpt is the masked, whitespace-collapsed line (<=60 chars);
+    annotation lines are documentation printed after the gate's decision line
+    and are never consent evidence."""
+    if notes_out is None:
+        return
+    text = re.sub(r"\s+", " ", excerpt or "").strip()
+    notes_out.append({"kind": kind, "line": line_no, "excerpt": text[:60]})
+
+
 def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
-                expected_sha=None):
+                expected_sha=None, notes_out=None):
     """Yield (token, sha, conditions, refusal) per verdict statement found in
     the note's (line, fenced) pairs. Bare `Verdict` labels consume the next
     non-empty line as the statement; inline code spans are masked with a
@@ -9048,11 +9098,31 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
     # (the explicit final clear re-establishes consent) and must not open a HOLD.
     # Token-led withholding (`## HOLD`) is deliberately NOT suppressed by this.
     ends_bare_clear = note_ends_with_bare_scoped_clear(lines, expected_sha)
+    # #295 (#242): the note's FIRST non-empty line being a bare scoped clear
+    # makes later withheld-phrase prose DESCRIPTIVE — but only when that prose
+    # actually REFERENCES the prior withholding as past/lifted (a prior-state
+    # marker near the withhold word). A fresh conditional withhold after a
+    # leading clear ("Approval withheld until the security addendum lands",
+    # B25/D14) still withholds: the marker gate keeps the fail-closed
+    # direction, and #242's evidence shape ("the earlier HOLD was resolved")
+    # is exactly a prior-state reference. Token-led withholding (`## HOLD`)
+    # is never affected.
+    starts_bare_clear = False
+    for raw, fenced in lines:
+        if fenced or not raw.strip():
+            continue
+        starts_bare_clear = note_line_is_bare_scoped_clear(raw, expected_sha)
+        break
     for idx, (raw, fenced) in enumerate(lines):
         if fenced:
             if pending:
                 yield None, None, None, "verdict_ambiguous"
                 pending = False
+            # #267: verdict-like text inside a fence is documentation — the
+            # gate must SAY it ignored it rather than reporting absence.
+            if raw.strip() and (LEADING.match(decorate(raw)) or LABEL.search(raw)
+                                or WITHHELD_PHRASE.search(raw)):
+                _annotate(notes_out, "ignored-fenced", idx + 1, raw)
             continue
         if not raw.strip() or re.match(r"^\s*(?:AUTHORIZATION|Superseded|Durable)\s*:", raw, re.I):
             continue
@@ -9090,7 +9160,20 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
         elif pending or LEADING.match(visible):
             statement = visible
         elif LEADING.match(text.lstrip("`\"'\u201c\u2018")):
-            # Quoted verdict token opening a prose line: refuse, not ignore.
+            # A verdict-token-shaped line whose leading token exists ONLY inside
+            # inline code (masking erased it from the visible text) is
+            # documentation: ignore it and say so (#267). A token wrapped in
+            # plain quotation marks is NOT a code span: it still refuses
+            # (quoted tokens can withhold but never clear, and an ambiguous
+            # refusal is the fail-closed reading).
+            if LEADING.match(visible):
+                # unreachable in practice (caught by the earlier branch), kept
+                # fail-closed: treat as an ambiguous statement.
+                yield None, None, None, "verdict_ambiguous"
+                continue
+            if text.lstrip().startswith("`") and not author_is_mr_author:
+                _annotate(notes_out, "ignored-inline", idx + 1, raw)
+                continue
             yield None, None, None, "verdict_ambiguous"
             continue
         elif WITHHELD_PHRASE.search(para_of[idx]):
@@ -9109,7 +9192,14 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
             # (the explicit final clear re-establishes consent) — no HOLD record.
             # Token-led withholding never reaches this branch (it is classified
             # by the LEADING/LABEL paths above), so a real `## HOLD` is untouched.
-            if ends_bare_clear:
+            if ends_bare_clear or (starts_bare_clear
+                                   and _describes_prior_state(para_of[idx])):
+                # #291 the FINAL bare scoped clear re-establishes consent;
+                # #295 (#242) a LEADING bare scoped clear does too — but only
+                # for prose that references the prior withholding as
+                # past/lifted (marker-gated: B25/D14 fresh conditional
+                # withholds still fail closed). Token-led withholding
+                # (`## HOLD`) is never affected.
                 continue
             # #190b: if the note already carries an explicit verdict and this
             # line scopes the withhold to a pipeline-pending qualifier, it is
@@ -9135,6 +9225,7 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
             # `Verdict:` label path below is exempted for the MR author only,
             # #188), and a roster reviewer's prose still withholds (#222).
             if not author_prose_exempt:
+                _annotate(notes_out, "prose-withhold", idx + 1, para_of[idx])
                 yield "HOLD", None, None, None
                 explicit_seen = True
             continue
@@ -9156,6 +9247,15 @@ def verdicts_in(lines, author_is_mr_author=False, author_prose_exempt=False,
         # WITHHOLDING token is never suppressed, so a PASS/HOLD mix still
         # fails closed as multi-distinct.
         if token in CLEARING and seen_clear:
+            continue
+        # #267: a QUOTED clearing statement is ignored and reported — quoted
+        # text can never clear (that is the standing rule), so the ambiguous
+        # refusal only poisoned notes that quoted their own earlier verdict
+        # line or documented waiver shapes. Quoted WITHHOLDING statements keep
+        # withholding (fail-closed), and a NON-quoted ambiguous clear (e.g. a
+        # bad scope clause on an unquoted line) still refuses.
+        if quoted and token in CLEARING and not author_is_mr_author:
+            _annotate(notes_out, "ignored-quoted-clear", idx + 1, raw)
             continue
         if refusal is None and token in CLEARING:
             seen_clear = True
@@ -9403,6 +9503,11 @@ def main():
     # exact reviewed head (§1.9.4 AUTHORIZATION grammar), or a later clearing
     # self-verdict from the same author supersedes it (latest wins).
     self_verdicts = []
+    # #295/#267: machine-readable report of what the classifier IGNORED
+    # (fenced / inline-code / quoted verdict-like text) and where each
+    # withheld-phrase prose record came from. Printed after the decision line
+    # as VERDICT-NOTE records — documentation, never consent evidence.
+    annotations = []
     for created, note_id, lines, reviewer in ordered:
         # #188: only the MR author's own withheld-phrase prose is exempt; every
         # other author (including a note author that cannot be resolved) is
@@ -9422,7 +9527,10 @@ def main():
             mr_author is not None and reviewer is not None
             and reviewer not in ROSTER)
         records = list(verdicts_in(lines, author_is_mr_author, author_prose_exempt,
-                                   expected_sha))
+                                   expected_sha, notes_out=annotations))
+        for ann in annotations:
+            if "note" not in ann:
+                ann["note"] = note_id
         if not records:
             continue
         if author_is_mr_author and reviewer in ROSTER:
@@ -9597,6 +9705,17 @@ def main():
         if token == "CONDITIONAL":
             refuse("verdict_conditional_undischarged", note_id or "unknown", reviewer)
         if cause == "prose-only-withhold":
+            detail = next((a for a in annotations
+                           if a.get("note") == note_id
+                           and a.get("kind") == "prose-withhold"), None)
+            if detail is not None:
+                # #295/#242: the refusal diagnostic names WHERE the withhold
+                # came from. Stderr, not the machine refusal line: the refusal
+                # contract stays 3-field (note, reviewer) and the operator
+                # still sees the phrase and line on the merge path.
+                print("[DETAIL] #242 withheld phrase at note %s line %d: %s"
+                      % (note_id or "unknown", detail["line"], detail["excerpt"]),
+                      file=sys.stderr)
             refuse("verdict_prose_only_withhold", note_id or "unknown", reviewer)
         refuse("verdict", note_id or "unknown", reviewer, token)
 
@@ -9690,6 +9809,13 @@ def main():
         refuse("verdict_absent", expected_sha)
 
     print("PROCEED")
+    # #267: report what the classifier ignored instead of staying silent —
+    # silence was indistinguishable from absence. These lines are
+    # documentation after the decision; the shell consumers match only the
+    # exact PROCEED/REFUSE/CLEARING/SELF_VERDICT prefixes.
+    for ann in annotations:
+        print("VERDICT-NOTE", ann["kind"], "note", ann["note"], "line",
+              ann["line"], "--", ann["excerpt"])
     for clearing_reviewer, clearing_note, clearing_token in clearing_records:
         print("CLEARING", clearing_reviewer,
               str(clearing_note) if clearing_note is not None else "unknown",
@@ -9994,6 +10120,8 @@ cmd_mr_merge_impl() {
         echo "[ERROR] MR !$mr_iid note $blocking_id carries a qualified, quoted, mixed or otherwise non-unambiguous verdict statement; the latest verdict is ambiguous and the merge is refused (fail closed). No merge sent." >&2 ;;
       REFUSE\ verdict_prose_only_withhold\ *)
         echo "[ERROR] MR !$mr_iid has an active HOLD from $blocking_reviewer (note $blocking_id) at the reviewed SHA $expected_sha, classified as prose-only-withhold (verdict_prose_only_withhold): the note is not a verdict statement, but a roster reviewer's prose note binds as withholding at the current head. No merge sent." >&2
+        # #295/#242: the python gate prints the withheld phrase and line to
+        # stderr ([DETAIL] line) — the machine refusal stays 3-field.
         echo "[HINT] Remedy: $blocking_reviewer posts ONE bare scoped verdict as their latest note ('Verdict: PASS at $expected_sha' to clear, or '## HOLD: <reason> at $expected_sha' to keep the hold explicit), or Emma records a §1.9.4 AUTHORIZATION note. A prose update never clears a verdict; avoid verdict vocabulary in reviewer status notes (#222)." >&2 ;;
       REFUSE\ verdict_self_author_withheld\ *)
         echo "[ERROR] MR !$mr_iid carries a WITHHOLDING self-verdict (verdict_self_author_withheld): the MR author ($blocking_reviewer) records $blocking_verdict on their own MR (note $blocking_id) at the reviewed SHA $expected_sha; the author's own objection must be PO-overridden before merge. No merge sent." >&2

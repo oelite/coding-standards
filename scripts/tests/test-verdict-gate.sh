@@ -1975,8 +1975,13 @@ F=$(fixture \
   "$(note 3344 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
 
     Verdict: PASS at $REVIEWED_SHA")")
-gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 3344' \
-  "B51-quoted #293 indented (quoted) closing clear still refuses"
+# #295/#267: the indented (quoted) closing clear is now IGNORED AND REPORTED
+# (ignored-quoted-clear) rather than refusing ambiguous — a quoted statement
+# can never clear, so the note's genuine withhold GOVERNS and the merge is
+# still refused (the #293 intent "the indented clear is not a decision" is
+# preserved, now with the withhold honoured instead of an ambiguity).
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 3344 grace HOLD' \
+  "B51-quoted #293 indented (quoted) closing clear is not a decision; the withhold governs (#295/#267)"
 
 # B51-backticked: a backticked token is documentation, never a decision.
 F=$(fixture \
@@ -5025,6 +5030,125 @@ fi
 
 changes_fixture=""
 ci_new_fixture=""
+
+# ────────────────────────────────────────────────────────────────────
+# Part S295 — #295 one statement model (#242 + #267 + #284 + #292).
+# Every new case is PAIRED with a prior scoped clear so displacement is
+# observable, and every inert case carries a pair-control proving it does
+# NOT displace the clear (and creates no consent of its own).
+# ────────────────────────────────────────────────────────────────────
+print "\nPart S295 — #295 one statement model"
+
+# S295-1 (#242): a note that LEADS with a bare scoped clear and later
+# REFERENCES the prior withholding as past/lifted GOVERNS (the prose is
+# descriptive).
+F=$(fixture "$(note 5001 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+My approval is no longer withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-1 #242 leading bare scoped clear + prior-referencing withheld prose governs"
+
+# S295-1c pair-control: the SAME prose WITHOUT the leading clear still
+# withholds (prose-only-withhold), and the refusal diagnostic names the
+# phrase and line on stderr (#242 AC).
+F=$(fixture "$(note 5002 2026-12-06T10:00:00Z grace.phanes "My approval is no longer withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+s295_err="$TMPROOT/s295-detail.err"
+OUT=$(mr_merge_verdict_gate "$REVIEWED_SHA" --mr-author daniel.phanes "$F" 2>"$s295_err")
+if [[ "$OUT" == 'REFUSE verdict_prose_only_withhold 5002 grace' &&
+      "$(cat "$s295_err")" == *'[DETAIL] #242 withheld phrase at note 5002 line 1: My approval is no longer withheld at deadbeef'* ]]; then
+  pass "S295-1c pair-control: prose alone withholds + refusal names the phrase and line (#242 AC)"
+else
+  fail "S295-1c got: $OUT err: $(cat "$s295_err")"
+fi
+
+# S295-2 (marker gate): a leading clear + a FRESH conditional withhold still
+# withholds — the descriptive rule never swallows a live withhold.
+F=$(fixture "$(note 5003 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld until the security addendum lands.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-2 leading clear + fresh conditional withhold still withholds (marker gate)"
+
+# S295-3 (safety pair): a leading clear + a TOKEN `## HOLD` still fails
+# multi-distinct — the descriptive rule is prose-only, never token-led.
+F=$(fixture "$(note 5004 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+## HOLD")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-3 leading clear + token HOLD still fails closed (multi-distinct)"
+
+# S295-4 (#267): an inline-code-only verdict-shaped note is IGNORED AND
+# REPORTED; paired with a prior scoped clear it does NOT displace it.
+F=$(fixture \
+  "$(note 5005 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5006 2026-12-06T11:00:00Z grace.phanes '`HOLD` was the earlier note.')")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE ignored-inline note 5006 line 1 -- `HOLD` was the earlier note.'* ]]; then
+  pass "S295-4 #267 inline-code-only verdict text ignored AND reported; does not displace the clear"
+else
+  fail "S295-4 got: $OUT"
+fi
+
+# S295-4c pair-control: the ignored note ALONE creates no consent (absence
+# is still fail-closed) — inertness never manufactures a clear.
+F=$(fixture "$(note 5007 2026-12-06T10:00:00Z grace.phanes '`HOLD` was the earlier note.')")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == REFUSE* ]]; then
+  pass "S295-4c pair-control: an ignored-only note yields no consent (verdict_absent family)"
+else
+  fail "S295-4c got: $OUT"
+fi
+
+# S295-5 (#267): a QUOTED clear is ignored AND reported; paired with a prior
+# real clear the real one governs (the quote does not void it).
+F=$(fixture \
+  "$(note 5008 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5009 2026-12-06T11:00:00Z grace.phanes "> PASS at $REVIEWED_SHA")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE ignored-quoted-clear note 5009 line 1 -- > PASS at '* ]]; then
+  pass "S295-5 #267 quoted clear ignored AND reported; the real clear governs"
+else
+  fail "S295-5 got: $OUT"
+fi
+
+# S295-6 (#267): fenced verdict-like text is ignored AND reported; paired
+# with a prior scoped clear it does not displace it.
+F=$(fixture \
+  "$(note 5010 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5011 2026-12-06T11:00:00Z grace.phanes '```text
+PASS at exact head '"$REVIEWED_SHA"'
+```')")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE ignored-fenced note 5011 line 2 -- PASS at exact head '* ]]; then
+  pass "S295-6 #267 fenced verdict text ignored AND reported; does not displace the clear"
+else
+  fail "S295-6 got: $OUT"
+fi
+
+# S295-7 (safety pair): a QUOTED withhold still withholds — the ignore rules
+# never swallow a withhold.
+F=$(fixture \
+  "$(note 5012 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5013 2026-12-06T11:00:00Z grace.phanes '> HOLD')")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-7 quoted HOLD still withholds (safety pair)"
+
+# S295-8 (safety pair): inline-code masking never erases an anchor of a real
+# retraction (the #292 B52-6 carve-out unchanged): prose outside the span
+# keeps the withhold governing.
+F=$(fixture \
+  "$(note 5014 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5015 2026-12-06T11:00:00Z grace.phanes 'approval `withheld` at '"$REVIEWED_SHA")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-8 inline-code carve-out unchanged: a real retraction still withholds"
+
+# S295-9 (#284): ONE line-anchored verdict statement + ordinary prose
+# elsewhere is recognised and governs (no ambiguity from the prose).
+F=$(fixture "$(note 5016 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+PASSED the full offline suite.")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-9 #284 one line-anchored verdict + ordinary prose elsewhere governs"
 
 print ""
 print "Results: $PASS passed, $FAIL failed"
