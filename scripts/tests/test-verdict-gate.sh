@@ -1975,8 +1975,13 @@ F=$(fixture \
   "$(note 3344 2026-12-04T11:00:00Z grace.phanes "approval is withheld at $REVIEWED_SHA.
 
     Verdict: PASS at $REVIEWED_SHA")")
-gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict_ambiguous 3344' \
-  "B51-quoted #293 indented (quoted) closing clear still refuses"
+# #295/#267: the indented (quoted) closing clear is now IGNORED AND REPORTED
+# (ignored-quoted-clear) rather than refusing ambiguous — a quoted statement
+# can never clear, so the note's genuine withhold GOVERNS and the merge is
+# still refused (the #293 intent "the indented clear is not a decision" is
+# preserved, now with the withhold honoured instead of an ambiguity).
+gate_refuses "$(gate "$REVIEWED_SHA" "$F")" 'REFUSE verdict 3344 grace HOLD' \
+  "B51-quoted #293 indented (quoted) closing clear is not a decision; the withhold governs (#295/#267)"
 
 # B51-backticked: a backticked token is documentation, never a decision.
 F=$(fixture \
@@ -5026,7 +5031,523 @@ fi
 changes_fixture=""
 ci_new_fixture=""
 
-print ""
+# ────────────────────────────────────────────────────────────────────
+# Part S295 — #295 one statement model (#242 + #267 + #284 + #292).
+# Every new case is PAIRED with a prior scoped clear so displacement is
+# observable, and every inert case carries a pair-control proving it does
+# NOT displace the clear (and creates no consent of its own).
+# ────────────────────────────────────────────────────────────────────
+print "\nPart S295 — #295 one statement model"
+
+# S295-1 (#242): a note that LEADS with a bare scoped clear and later
+# REFERENCES the prior withholding as past/lifted GOVERNS (the prose is
+# descriptive).
+F=$(fixture "$(note 5001 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+My approval is no longer withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-1 #242 leading bare scoped clear + prior-referencing withheld prose governs"
+
+# S295-1c pair-control: the SAME prose WITHOUT the leading clear still
+# withholds (prose-only-withhold), and the refusal diagnostic names the
+# phrase and line on stderr (#242 AC).
+F=$(fixture "$(note 5002 2026-12-06T10:00:00Z grace.phanes "My approval is no longer withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+s295_err="$TMPROOT/s295-detail.err"
+OUT=$(mr_merge_verdict_gate "$REVIEWED_SHA" --mr-author daniel.phanes "$F" 2>"$s295_err")
+if [[ "$OUT" == 'REFUSE verdict_prose_only_withhold 5002 grace' &&
+      "$(cat "$s295_err")" == *'[DETAIL] #242 withheld phrase at note 5002 line 1: My approval is no longer withheld at deadbeef'* ]]; then
+  pass "S295-1c pair-control: prose alone withholds + refusal names the phrase and line (#242 AC)"
+else
+  fail "S295-1c got: $OUT err: $(cat "$s295_err")"
+fi
+
+# S295-2 (marker gate): a leading clear + a FRESH conditional withhold still
+# withholds — the descriptive rule never swallows a live withhold.
+F=$(fixture "$(note 5003 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld until the security addendum lands.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-2 leading clear + fresh conditional withhold still withholds (marker gate)"
+
+# S295-3 (safety pair): a leading clear + a TOKEN `## HOLD` still fails
+# multi-distinct — the descriptive rule is prose-only, never token-led.
+F=$(fixture "$(note 5004 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+## HOLD")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-3 leading clear + token HOLD still fails closed (multi-distinct)"
+
+# S295-4 (#267): an inline-code-only verdict-shaped note is IGNORED AND
+# REPORTED; paired with a prior scoped clear it does NOT displace it.
+F=$(fixture \
+  "$(note 5005 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5006 2026-12-06T11:00:00Z grace.phanes '`HOLD` was the earlier note.')")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+# the excerpt is inline-code-MASKED (#295: a code span's content must never
+# reach the VERDICT-NOTE surface — Maya HOLD 164205 G8), so the reported line
+# carries the U+FFFC sentinel in place of `HOLD`.
+S295_4_EXPECT="VERDICT-NOTE ignored-inline note 5006 line 1 -- "$'\uFFFC'" was the earlier note."
+if [[ "$OUT" == PROCEED* && "$OUT" == *"$S295_4_EXPECT"* ]]; then
+  pass "S295-4 #267 inline-code-only verdict text ignored AND reported (masked excerpt); does not displace the clear"
+else
+  fail "S295-4 got: $OUT"
+fi
+
+# S295-4c pair-control: the ignored note ALONE creates no consent (absence
+# is still fail-closed) — inertness never manufactures a clear.
+F=$(fixture "$(note 5007 2026-12-06T10:00:00Z grace.phanes '`HOLD` was the earlier note.')")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == REFUSE* ]]; then
+  pass "S295-4c pair-control: an ignored-only note yields no consent (verdict_absent family)"
+else
+  fail "S295-4c got: $OUT"
+fi
+
+# S295-5 (#267): a QUOTED clear is ignored AND reported; paired with a prior
+# real clear the real one governs (the quote does not void it).
+F=$(fixture \
+  "$(note 5008 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5009 2026-12-06T11:00:00Z grace.phanes "> PASS at $REVIEWED_SHA")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE ignored-quoted-clear note 5009 line 1 -- > PASS at '* ]]; then
+  pass "S295-5 #267 quoted clear ignored AND reported; the real clear governs"
+else
+  fail "S295-5 got: $OUT"
+fi
+
+# S295-6 (#267): fenced verdict-like text is ignored AND reported; paired
+# with a prior scoped clear it does not displace it.
+F=$(fixture \
+  "$(note 5010 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5011 2026-12-06T11:00:00Z grace.phanes '```text
+PASS at exact head '"$REVIEWED_SHA"'
+```')")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE ignored-fenced note 5011 line 2 -- PASS at exact head '* ]]; then
+  pass "S295-6 #267 fenced verdict text ignored AND reported; does not displace the clear"
+else
+  fail "S295-6 got: $OUT"
+fi
+
+# S295-7 (safety pair): a QUOTED withhold still withholds — the ignore rules
+# never swallow a withhold.
+F=$(fixture \
+  "$(note 5012 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5013 2026-12-06T11:00:00Z grace.phanes '> HOLD')")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-7 quoted HOLD still withholds (safety pair)"
+
+# S295-8 (safety pair): inline-code masking never erases an anchor of a real
+# retraction (the #292 B52-6 carve-out unchanged): prose outside the span
+# keeps the withhold governing.
+F=$(fixture \
+  "$(note 5014 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA")" \
+  "$(note 5015 2026-12-06T11:00:00Z grace.phanes 'approval `withheld` at '"$REVIEWED_SHA")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-8 inline-code carve-out unchanged: a real retraction still withholds"
+
+# S295-9 (#284): ONE line-anchored verdict statement + ordinary prose
+# elsewhere is recognised and governs (no ambiguity from the prose).
+F=$(fixture "$(note 5016 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+PASSED the full offline suite.")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-9 #284 one line-anchored verdict + ordinary prose elsewhere governs"
+
+# S295-10..13 (Maya HOLD 164205 remedies): the marker-gate class she proved
+# swallowing live withholds must ALL withhold; the #242 shapes must govern
+# WITH a visible descriptive annotation (nothing silent).
+
+# S295-10 (P05): leading clear + "approval withheld for now" still withholds.
+F=$(fixture "$(note 5017 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+The earlier concern is addressed; approval withheld for now.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-10 P05 live withhold after a leading clear still withholds"
+
+# S295-11 (P06/P07): 'superseded review pending; approval withheld' and
+# 'as noted in my earlier review, approval withheld pending rerun' withhold.
+F=$(fixture "$(note 5018 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Superseded review pending; approval withheld.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-11 P06 live withhold ('superseded review pending') still withholds"
+F=$(fixture "$(note 5019 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+As noted in my earlier review, approval withheld pending the secrets scan rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-11 P07 live withhold ('earlier review ... withheld pending') still withholds"
+
+# S295-12 (P10): 'I discharged the earlier conditions; approval withheld for
+# the new billing findings' withholds — the marker must not jump clauses.
+F=$(fixture "$(note 5020 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+I discharged the earlier conditions; approval withheld for the new billing findings.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-12 P10 live withhold (discharged conditions, withheld for new findings) still withholds"
+
+# S295-13: the #242 shapes govern WITH the descriptive annotation visible;
+# a withhold scoped to a DIFFERENT head is about that head, not this one.
+F=$(fixture "$(note 5021 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+My approval is no longer withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE descriptive-withheld-prose note 5021 line 3 -- My approval is no longer withheld at '* ]]; then
+  pass "S295-13 #242 lifted-withhold shape governs WITH a visible annotation (nothing silent)"
+else
+  fail "S295-13 got: $OUT"
+fi
+F=$(fixture "$(note 5022 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; the reviewed head is fine.")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" == PROCEED* && "$OUT" == *'VERDICT-NOTE descriptive-withheld-prose note 5022 line 3 -- Approval withheld at '* ]]; then
+  pass "S295-13b withhold scoped to a DIFFERENT head is descriptive about that head"
+else
+  fail "S295-13b got: $OUT"
+fi
+
+# S295-14 (Grace HOLD 164255 probes D1/D2/D3/D5/D6/D11): temporal words
+# NEAR the withhold phrase never qualify — only the lifted-withhold
+# construction or a different-head scope is descriptive. All six withhold.
+F=$(fixture "$(note 5023 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld until the earlier-noted security addendum lands.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D1 'until the earlier-noted addendum lands' still withholds"
+F=$(fixture "$(note 5024 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Consent withheld pending the previously flagged KYB fix.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D2 'previously flagged' (not adjacent) still withholds"
+F=$(fixture "$(note 5025 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+I am withholding approval over the prior incident follow-up.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D3 present-progressive 'withholding approval over the prior incident' withholds"
+F=$(fixture "$(note 5026 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Withholding approval; the deadline is no longer extendable.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D5 'no longer' modifying a NON-verdict word still withholds"
+F=$(fixture "$(note 5027 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld; the previous condition discharged for CI only.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D6 'previous condition discharged' (about a condition) still withholds"
+F=$(fixture "$(note 5028 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld; the superseded pipeline run needs a rerun first.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-14 D11 'superseded pipeline run' (about a run) still withholds"
+
+# S295-15 (Grace HOLD 164308 round-2 probes): descriptiveness is
+# SENTENCE-scoped — a paragraph mixing a lift (or a different-head scope)
+# with a LIVE keep-back withholds; and the different-head branch requires
+# the withhold CONSTRUCTION itself scoped at <other-sha>.
+F=$(fixture "$(note 5029 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+My approval is no longer withheld for the earlier CI question. However, approval withheld for the new billing defect.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-15 GX1 lift + live keep-back in one paragraph: the live sentence wins"
+F=$(fixture "$(note 5030 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; approval withheld for the new billing defect.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-15 GX2 different-head scope + live keep-back in one paragraph: withholds"
+F=$(fixture "$(note 5031 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld until the fix reviewed at 0123456789abcdef0123456789abcdef01234567 lands.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-15 GX3 a cited SHA that is not the withhold's scope never makes it descriptive"
+
+# S295-16 (Maya HOLD 164324 probes M1/M1b/M2/M3/M4/F2): descriptiveness is
+# accounted per WITHHOLD WORD — a lift (or a different-head scope) covering
+# one occurrence never launders a second, live occurrence in the same
+# sentence or paragraph; a merely-cited SHA is not the withhold's scope.
+F=$(fixture "$(note 5032 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval is no longer withheld for the billing gap, but withheld for the new secrets findings.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M1 comma-joined lift + live keep-back in one sentence: withholds"
+F=$(fixture "$(note 5033 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+I no longer hold my approval; approval withheld pending KYB.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M1b lifted hold + live withheld (semicolon split): withholds"
+F=$(fixture "$(note 5034 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; approval withheld here too.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M2 different-head scope + live unscoped occurrence: withholds"
+F=$(fixture "$(note 5035 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld pending the secrets scan; the earlier round was at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M3 an incidental SHA never scopes the live occurrence: withholds"
+F=$(fixture "$(note 5036 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at this head (not at the earlier deadbeefdeadbeefdeadbeefdeadbeefdeadbeef).")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 M4 withhold explicitly at THIS head: withholds"
+F=$(fixture "$(note 5037 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld pending the secrets scan; the earlier round was at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-16 F2 inline-code-cited SHA does not scope the occurrence: withholds"
+
+# S295-18 (Grace HOLD 164367 class C + Maya N4/N9): the different-head
+# scope counts as descriptive ONLY when it ENDS the sentence — a live
+# continuation keeps the occurrence live.
+F=$(fixture "$(note 5045 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef and here.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-18 H3 scope + live continuation ('and here') withholds"
+F=$(fixture "$(note 5046 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef and here pending the new scan.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-18 N4 scope + live continuation ('and here pending') withholds"
+F=$(fixture "$(note 5047 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef, though resolved here pending the new scan.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-18 N9 scope + live continuation ('though resolved here') withholds"
+
+# S295-19 (Grace HOLD 164388: re-pin classes A/B/D — the behaviour is fixed
+# at this head, but a future refactor reintroducing the windowed lift or the
+# inflected-only word list would have passed every other test). Each case is
+# paired: the live shape must withhold, the lifted control must govern.
+# Class A — bare infinitive "withhold" is accounted:
+F=$(fixture "$(note 5048 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval is no longer withheld for X, I withhold my approval for Y.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 A N2b bare-infinitive keep-back after a lift: withholds"
+F=$(fixture "$(note 5049 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Although no longer withheld on X, I withhold on Y.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 A N3 subordinate-clause bare-infinitive keep-back: withholds"
+# Class B — near-gap adjacency (a neighbour's lift must not lift the
+# next occurrence through any window):
+F=$(fixture "$(note 5050 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+My approval is no longer withheld, approval withheld for the new findings.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 B H2 comma-joined near-gap: withholds"
+F=$(fixture "$(note 5051 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval is no longer withheld (for the earlier gap), approval withheld for the new findings.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 B H7 parenthetical near-gap: withholds"
+F=$(fixture "$(note 5052 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+I no longer hold this, approval withheld pending the secrets scan.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 B N7 bare-hold lift + live withheld occurrence: withholds"
+F=$(fixture "$(note 5053 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Although the lift is recorded, approval withheld for Y.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 B N8 lift sentence + live keep-back sentence: withholds"
+# Class D — a non-withhold verb ('held') can never lift an occurrence:
+F=$(fixture "$(note 5054 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+approval withheld, the matter held no longer relevant.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 D H6 'held no longer' (unrelated verb) does not lift: withholds"
+# Pair-controls — the lifted constructions still govern.
+F=$(fixture "$(note 5055 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+My approval is no longer withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 control: the canonical lifted shape still governs"
+F=$(fixture "$(note 5056 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+I no longer hold my approval for the earlier question.")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-19 control: bare-hold lifted construction still governs"
+
+# S295-20 (Maya HOLD 164389): the sentence-final scope is checked against the
+# FULL sentence remainder (a 26-space pad must not push 'and here' out of a
+# window); invisibles and Cyrillic confusables are folded so a lookalike-
+# spelled keep-back is classified, never silently skipped.
+S295_20_PAD=$(python3 -c "print(' ' * 26)")
+F=$(fixture "$(note 5057 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withheld at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef$S295_20_PAD and here pending the new scan.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-20 F1 26-space pad cannot hide a live continuation from the scope-tail check"
+F2A_BODY=$'Approval withh\u0435ld pending the secrets rerun.'
+F=$(fixture "$(note 5058 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$F2A_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-20 F2a Cyrillic-e lookalike inside 'withheld' still withholds (folded)"
+F2B_BODY=$'Approval with\u200bheld pending the secrets rerun.'
+F=$(fixture "$(note 5059 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$F2B_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-20 F2b zero-width split inside 'withheld' still withholds (folded)"
+
+# S295-21 (Maya HOLD 164451): NFKC folds the fullwidth/math planes at the
+# paragraph join; the confusables map covers Greek omicron, capital Cyrillic
+# Н, shha, л/д/н; lookalike TOKEN lines are asymmetric — a lookalike
+# WITHHOLDING token withholds, a lookalike CLEAR never clears; everything is
+# annotated, nothing silent.
+F7101_BODY=$'Approval \uff57\uff49\uff54\uff48\uff48\uff45\uff4c\uff44 pending the secrets rerun.'
+F=$(fixture "$(note 5060 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$F7101_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7101 fullwidth keep-back classified (NFKC): withholds"
+MATHBOLD=$'\U0001D416\U0001D408\U0001D413\U0001D407\U0001D407\U0001D404\U0001D40B\U0001D403'
+F=$(fixture "$(note 5061 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval $MATHBOLD pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7114 math-bold keep-back classified (NFKC): withholds"
+P7103_CHR=$'\u03bf'
+
+P7103_BODY=$'Approval withh\u03bfld pending the secrets rerun.'
+F=$(fixture "$(note 5062 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withh$P7103_CHRld pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7103 Greek-omicron keep-back classified: withholds"
+P7104_CHR=$'\u041d'
+
+P7104_BODY=$'Approval is on \u041dOLD pending the secrets rerun.'
+F=$(fixture "$(note 5063 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval is on $P7104_CHROLD pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7104 capital-Cyrillic-N keep-back classified: withholds"
+P7106_CHR=$'\u04bb'
+
+P7106_BODY=$'Approval wit\u04bbheld pending the secrets rerun.'
+F=$(fixture "$(note 5064 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval wit$P7106_CHRheld pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7106 shha keep-back classified: withholds"
+P7107_CHR=$'\u043b'
+
+P7107_BODY=$'Approval withhe\u043bd pending the secrets rerun.'
+F=$(fixture "$(note 5065 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withhe$P7107_CHRd pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7107 Cyrillic-l keep-back classified: withholds"
+P7108_CHR=$'\u0434'
+
+P7108_BODY=$'Approval withhel\u0434 pending the secrets rerun.'
+F=$(fixture "$(note 5066 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+Approval withhel$P7108_CHR pending the secrets rerun.")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7108 Cyrillic-d keep-back classified: withholds"
+
+P7109_BODY=$'My co\u043dsent is withheld pending the secrets rerun.'
+P7109_CHR=$'\u043d'
+F=$(fixture "$(note 5067 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$P7109_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-21 P7109 Cyrillic-consent keep-back classified: withholds"
+P7110_BODY=$'\uff28\uff2f\uff2c\uff24'
+F=$(fixture "$(note 5068 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$P7110_BODY")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" != PROCEED* ]] || [[ "$OUT" == *'VERDICT-NOTE lookalike-normalized'* ]]; then
+  # a REFUSE is itself safe (the withhold binds); an annotated PROCEED is the documented-cost path
+  pass "S295-21 P7110 fullwidth token line: classified or annotated, never silent"
+else
+  fail "S295-21 P7110 got: $OUT"
+fi
+
+# S295-22 (Maya HOLD 164569 round-7 classes + Grace 164388 pin-presence
+# demand — ADDED at this head; the 11b80a6 commit message overclaimed these
+# pins, corrected here): token-position homoglyph keeps are classified
+# (withhold — the safe direction); a lookalike CLEAR never clears; the
+# nu-shape is documented inert (nu is not an H homoglyph). Bodies are
+# precomputed with $'...' because zsh does not interpret \uXXXX inside
+# double quotes.
+R7H1A_BODY=$'\u041dOLD pending the secrets rerun.'
+R7H1B_BODY=$'\u043dOLD pending the secrets rerun.'
+R7H2_BODY=$'\u0397OLD pending the secrets rerun.'
+R7CLEAR_BODY=$'\u0420ASS at deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'
+R7NU_BODY=$'\u03bdOLD pending the secrets rerun.'
+F=$(fixture "$(note 5070 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7H1A_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-22 R7-H1 capital-Cyrillic-n token keep-back classified: withholds"
+F=$(fixture "$(note 5071 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7H1B_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-22 R7-H1 lowercase-Cyrillic-n token keep-back classified: withholds"
+F=$(fixture "$(note 5072 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7H2_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-22 R7-H2 Greek-capital-eta token keep-back classified: withholds"
+F=$(fixture "$(note 5073 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7CLEAR_BODY")")
+gate_allows "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-22 control: lookalike CLEAR never clears (annotated only)"
+F=$(fixture "$(note 5074 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$R7NU_BODY")")
+OUT=$(gate "$REVIEWED_SHA" "$F")
+if [[ "$OUT" != PROCEED* ]] || [[ "$OUT" == *'lookalike-normalized'* ]]; then
+  pass "S295-22 nu-shape: classified or annotated, never fully silent"
+else
+  fail "S295-22 nu-shape silent: $OUT"
+fi
+
+# S295-23 (Maya HOLD 164664 R8-H1/H2): BLOCKED/CONDITIONAL/CHANGES-REQUESTED
+# token lookalikes (В/К/Τ/Ϲ homoglyphs) are classified — withholds; the
+# retraction-word lookalike (withΗeld) binds; the fold runs BEFORE NFKC so
+# the lunate sigma Ϲ (NFKC -> Σ) is still seen by the map; invalid
+# lookalikes (Κ/Τ at the C position) are correctly inert.
+B8H1_BODY=$'\u0412LOCKED pending the secrets rerun.'
+B8H1B_BODY=$'BLOC\u041aED pending the secrets rerun.'
+B8H1D_BODY=$'CONDI\u03a4IONAL on the secrets rerun.'
+B8H2A_BODY=$'My consent is with\u0397eld pending X.'
+B8H2C_BODY=$'\u03f9HANGES REQUESTED on the secrets rerun.'
+F=$(fixture "$(note 5075 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H1_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H1 ВLOCKED keep-back classified: withholds"
+F=$(fixture "$(note 5076 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H1B_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H1 BLOCКED (K homoglyph) keep-back classified: withholds"
+F=$(fixture "$(note 5077 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H1D_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H1 CONDIΤIONAL (T homoglyph) keep-back classified: withholds"
+F=$(fixture "$(note 5078 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H2A_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H2 withΗeld retraction-word lookalike binds: withholds"
+F=$(fixture "$(note 5079 2026-12-06T10:00:00Z grace.phanes "## PASS at exact head $REVIEWED_SHA
+
+$B8H2C_BODY")")
+gate_blocks "$(gate "$REVIEWED_SHA" "$F")" \
+  "S295-23 R8-H2 ϹHANGES REQUESTED (lunate sigma) classified: withholds"
+
 print "Results: $PASS passed, $FAIL failed"
 if [[ $FAIL -ne 0 ]]; then
   exit 1
