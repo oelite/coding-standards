@@ -180,6 +180,111 @@ if [[ "${1:-}" == project-approvals-set ]]; then
     project_approvals_set_parse_args "${@[2,-1]}" ) || exit 1
 fi
 
+# ── #306: protected-tag protection writer (oelite/helios/nexus#243 AC2) ────
+# Syntax:
+#   protected-tags-set <project> [agent] --tag <name> --create-access-level <0|30|40>
+#
+# Creates a protected-tag rule so that only the named access level may create
+# tags matching <name>. Level 0 (No one) is the gate that closes the
+# historical-commit deploy path: the in-repo `rules:` guard in a NEW commit
+# cannot retroactively change an OLD commit's CI config, so a tag named `uat`
+# on such a commit would still run its old deploy job. Only the rule that
+# decides who may create the tag at all closes that path.
+#
+# Emma-only, matching the sanctioned posture for server-state writes
+# (mr-merge, project-approvals-set). Parsing runs BEFORE the credential loader
+# so a non-emma caller is refused with ZERO requests. Path/tag matching uses
+# core zsh globs rather than the `=~` operator, which loads zsh/regex (#240).
+protected_tags_set_parse_args() {
+  local project_path="${1:-}"
+  local LC_ALL=C
+  if [[ -z "$project_path" || "$project_path" != */* ||
+        "$project_path" == /* || "$project_path" == */ ||
+        "$project_path" == *//* || "$project_path" == *[^A-Za-z0-9_./-]* ]]; then
+    echo "[ERROR] protected-tags-set requires a namespaced project path (e.g. oelite/helios/nexus)." >&2
+    return 1
+  fi
+  shift
+  if [[ -n "${1:-}" && "${1:-}" != --* ]]; then
+    agent="${1:-}"
+    shift
+  fi
+  if [[ -z "$agent" || -z "${AGENT_IDS[$agent]:-}" ]]; then
+    echo "[ERROR] protected-tags-set: unknown agent." >&2
+    return 1
+  fi
+  # Identity gate before ANY request, including loader startup requests.
+  if [[ "$agent" != emma ]]; then
+    echo "[ERROR] protected-tags-set is Emma-only (nexus #243 AC2 tag-protection gate): '$agent' cannot change protected tags. No request was sent." >&2
+    return 1
+  fi
+  local flag value
+  while (( $# > 0 )); do
+    flag="$1"
+    case "$flag" in
+      --tag|--create-access-level)
+        value="${2:-}"
+        if [[ -z "$value" || "$value" == --* ]]; then
+          echo "[ERROR] protected-tags-set: $flag requires a value." >&2
+          return 1
+        fi ;;
+      *) echo "[ERROR] Unknown protected-tags-set option: $flag. See help." >&2; return 1 ;;
+    esac
+    case "$flag" in
+      --tag)
+        if [[ "$seen_tag" == 1 ]]; then
+          echo "[ERROR] Duplicate protected-tags-set option: --tag." >&2
+          return 1
+        fi
+        seen_tag=1
+        if (( ${#value} > 255 )); then
+          echo "[ERROR] protected-tags-set: --tag must be 1..255 characters." >&2
+          return 1
+        fi
+        # The allowlist below also guarantees the name needs no JSON escaping
+        # in the POST body (no quote, backslash, or control character).
+        if [[ "$value" == *[^A-Za-z0-9._/-]* ]]; then
+          echo "[ERROR] protected-tags-set: --tag may contain only letters, digits, '.', '_', '/' and '-' (no whitespace or control characters)." >&2
+          return 1
+        fi
+        case "$value" in
+          -*|.|..|/*|*/|*//*|*..*)
+            echo "[ERROR] protected-tags-set: --tag '$value' is not a valid git tag name." >&2
+            return 1 ;;
+        esac
+        tag_name="$value" ;;
+      --create-access-level)
+        if [[ "$seen_level" == 1 ]]; then
+          echo "[ERROR] Duplicate protected-tags-set option: --create-access-level." >&2
+          return 1
+        fi
+        seen_level=1
+        case "$value" in
+          0|30|40) ;;
+          *)
+            echo "[ERROR] protected-tags-set: --create-access-level must be 0 (No one), 30 (Developer) or 40 (Maintainer)." >&2
+            return 1 ;;
+        esac
+        create_level="$value" ;;
+    esac
+    shift 2
+  done
+  if [[ "$seen_tag" != 1 ]]; then
+    echo "[ERROR] protected-tags-set: --tag <name> is mandatory." >&2
+    return 1
+  fi
+  if [[ "$seen_level" != 1 ]]; then
+    echo "[ERROR] protected-tags-set: --create-access-level <0|30|40> is mandatory." >&2
+    return 1
+  fi
+  return 0
+}
+
+if [[ "${1:-}" == protected-tags-set ]]; then
+  ( typeset agent="emma" tag_name="" create_level="" seen_tag=0 seen_level=0
+    protected_tags_set_parse_args "${@[2,-1]}" ) || exit 1
+fi
+
 # ── Durable identity audit (#254) ──────────────────────────────────────────
 # The wrapper selects its credential from an agent-name argument and holds all
 # twelve PATs, so a recorded approval proves only that two NAMES consented, not
@@ -12161,6 +12266,314 @@ for label, key in (("push", "push_access_levels"), ("merge", "merge_access_level
   return 1
 }
 
+# ── #306: protected tags (oelite/helios/nexus#243 AC2) ─────────────────────
+# Syntax:
+#   protected-tags <project-path> [agent]
+#
+# Lists the project's protected-tag rules (GET /projects/:id/protected_tags)
+# as a value-free table: tag name and the create-access-level label. This is
+# the read-only evidence surface for the tag-deploy guard — a rule with
+# create access "No one (0)" on `uat`/`main`/`master`/`develop` means nobody
+# can create such a tag on ANY commit, including historical commits whose
+# `.gitlab-ci.yml` still admits tag pipelines. Strictly read-only: it never
+# echoes a token or the raw response body, and a malformed/ambiguous response
+# fails closed with no partial table. Defaults to emma's PAT.
+cmd_protected_tags() {
+  local project_path="${1:-}"
+  local agent="${2:-emma}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  validate_agent "$agent" || return 1
+
+  local pat
+  pat=$(get_pat "$agent")
+
+  local entries_file
+  entries_file=$(mktemp) || { echo "[ERROR] protected-tags: cannot create a temporary file." >&2; return 1; }
+  if ! protected_tags_collect "$project_path" "$pat" "$entries_file"; then
+    rm -f "$entries_file"
+    return 1
+  fi
+
+  local render_ok=0
+  python3 - "$entries_file" "$project_path" <<'PYTAGS' || render_ok=1
+import json, sys
+
+path, project = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as handle:
+        entries = json.load(handle)
+except ValueError:
+    sys.exit(1)
+if not isinstance(entries, list):
+    sys.exit(1)
+
+LABELS = {0: "No one", 30: "Developer", 40: "Maintainer"}
+
+
+def render(levels):
+    rendered = []
+    for level in levels:
+        if not isinstance(level, dict):
+            sys.exit(1)
+        value = level.get("access_level")
+        if isinstance(value, bool) or not isinstance(value, int):
+            sys.exit(1)
+        label = level.get("access_level_description")
+        if not isinstance(label, str) or not label:
+            label = LABELS.get(value, "Unknown")
+        rendered.append("{} ({})".format(label, value))
+    return ", ".join(rendered) or "(none)"
+
+
+rows = []
+for entry in entries:
+    if not isinstance(entry, dict):
+        sys.exit(1)
+    name = entry.get("name")
+    levels = entry.get("create_access_levels")
+    if not isinstance(name, str) or not name or not isinstance(levels, list):
+        sys.exit(1)
+    rows.append((name, render(levels)))
+
+lines = ["Project:              {}".format(project),
+         "Protected tags:       {}".format(len(rows))]
+if not rows:
+    lines.append("No protected tags found.")
+else:
+    lines.append("{:<40} | CREATE ACCESS LEVEL".format("NAME"))
+    lines.append("-" * 70)
+    for name, access in sorted(rows):
+        lines.append("{:<40} | {}".format(name[:38], access))
+for line in lines:
+    print(line)
+PYTAGS
+  rm -f "$entries_file"
+  if (( render_ok != 0 )); then
+    echo "[ERROR] protected-tags: malformed or ambiguous protected-tag evidence for $project_path; no table printed." >&2
+    return 1
+  fi
+  return 0
+}
+
+# Syntax:
+#   protected-tags-set <project-path> [agent] --tag <name> --create-access-level <0|30|40>
+#
+# Creates a protected-tag rule (POST /projects/:id/protected_tags). Emma-only
+# (see protected_tags_set_parse_args). Fail-closed contract:
+#   * an existing rule with exactly the requested level is a verified no-op;
+#   * an existing rule with a different level is REFUSED (POST cannot update a
+#     rule, and removing it is a separate, explicitly authorized action) —
+#     protection is never silently rewritten or weakened;
+#   * only HTTP 2xx counts as write-attempted, and acceptance is never
+#     verification: success is reported only after an independent read-back.
+# Output is value-free — no token, no raw response body.
+cmd_protected_tags_set() {
+  emulate -L zsh
+  unsetopt xtrace
+  local project_path="${1:-}"
+  local agent="emma" tag_name="" create_level="" seen_tag=0 seen_level=0
+  protected_tags_set_parse_args "$@" || return 1
+
+  local pat
+  if ! pat=$(get_pat "$agent" 2>/dev/null) || [[ -z "$pat" ]]; then
+    echo "[ERROR] protected-tags-set: no GitLab credential available; verify with setup." >&2
+    return 1
+  fi
+
+  local level_label
+  level_label=$(protected_tags_level_label "$create_level")
+
+  # Preflight read: authoritative current state.
+  local existing_levels
+  if ! existing_levels=$(protected_tags_levels_for "$project_path" "$pat" "$tag_name"); then
+    echo "[ERROR] protected-tags-set preflight: unable to read current protected tags for $project_path (fail closed). No write attempted." >&2
+    return 1
+  fi
+
+  if [[ -n "$existing_levels" ]]; then
+    if [[ "$existing_levels" == "$create_level" ]]; then
+      echo "[OK] protected-tags-set: tag '$tag_name' is already protected with create access $level_label ($create_level) on $project_path (no write needed)."
+      return 0
+    fi
+    echo "[ERROR] protected-tags-set: tag '$tag_name' is already protected on $project_path with create access level(s) $existing_levels; requested $level_label ($create_level). POST /projects/:id/protected_tags cannot change an existing rule, and removing the current protection is a separate, explicitly authorized action. No write attempted." >&2
+    return 1
+  fi
+
+  local encoded_path payload
+  encoded_path=$(url_encode_path "$project_path")
+  # tag_name is allowlisted by the parser (letters, digits, '.', '_', '/', '-'),
+  # so it cannot terminate or escape this JSON string.
+  payload="{\"name\":\"$tag_name\",\"create_access_level\":$create_level}"
+
+  _API_STATUS=""; _API_RESPONSE=""; _API_HEADERS=""
+  if ! api_post "/projects/$encoded_path/protected_tags" "$pat" "$payload" >/dev/null 2>&1 || [[ "$_API_STATUS" != 201 && "$_API_STATUS" != 200 ]]; then
+    echo "[ERROR] protected-tags-set write: HTTP ${_API_STATUS:-none} protecting tag '$tag_name' on $project_path; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  # Read-back: a write response is never verification; re-read and assert.
+  local verified_levels
+  if ! verified_levels=$(protected_tags_levels_for "$project_path" "$pat" "$tag_name"); then
+    echo "[ERROR] protected-tags-set read-back: unable to read protected tags for $project_path; the write was attempted but NOT verified." >&2
+    return 1
+  fi
+  if [[ "$verified_levels" != "$create_level" ]]; then
+    echo "[ERROR] protected-tags-set read-back mismatch: requested create access $create_level, observed '${verified_levels:-absent}' for tag '$tag_name' on $project_path. The write was NOT verified." >&2
+    return 1
+  fi
+
+  print "[READBACK] project=$project_path"
+  print "[READBACK] tag=$tag_name create_access_level=$create_level ($level_label) (verified)"
+  echo "[OK] protected-tags-set: tag '$tag_name' protected with create access $level_label ($create_level) on $project_path."
+}
+
+# Collect every protected-tag entry into ONE JSON array written to <out_file>.
+# Follows GitLab's X-Next-Page up to a bounded 10 pages (1000 entries) and
+# fails closed rather than print a truncated list: a full page with no forward
+# pagination metadata is ambiguous evidence, not a last page.
+protected_tags_collect() {
+  local project_path="$1" pat="$2" out_file="$3"
+  local encoded_path page=1 pages=0 raw_file
+  local _API_STATUS="" _API_RESPONSE="" _API_HEADERS=""
+  encoded_path=$(url_encode_path "$project_path")
+  raw_file=$(mktemp) || return 1
+  : > "$raw_file"
+
+  while :; do
+    pages=$(( pages + 1 ))
+    if (( pages > 10 )); then
+      echo "[ERROR] protected-tags: pagination exceeded 10 pages (1000 entries) on $project_path; refusing a partial table." >&2
+      rm -f "$raw_file"
+      return 1
+    fi
+    _API_STATUS=""; _API_RESPONSE=""; _API_HEADERS=""
+    if ! api_get "/projects/$encoded_path/protected_tags?per_page=100&page=$page" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+      echo "[ERROR] protected-tags: unable to read protected tags for $project_path (HTTP ${_API_STATUS:-none})." >&2
+      api_error_hint "$_API_STATUS" "$project_path"
+      rm -f "$raw_file"
+      return 1
+    fi
+    printf '%s\n' "$_API_RESPONSE" >> "$raw_file"
+
+    local next_page page_count page_rc=0
+    next_page=$(api_header "x-next-page")
+    if [[ -n "$next_page" ]]; then
+      if ! is_uint "$next_page"; then
+        echo "[ERROR] protected-tags: malformed X-Next-Page header on $project_path; refusing to trust incomplete pagination." >&2
+        rm -f "$raw_file"
+        return 1
+      fi
+      page="$next_page"
+      continue
+    fi
+    page_count=$(printf '%s' "$_API_RESPONSE" | python3 -c 'import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+sys.stdout.write(str(len(data)) if isinstance(data, list) else "-1")' 2>/dev/null) || page_rc=1
+    if (( page_rc != 0 )) || [[ "$page_count" == "-1" ]]; then
+      echo "[ERROR] protected-tags: malformed protected-tag response for $project_path; no table printed." >&2
+      rm -f "$raw_file"
+      return 1
+    fi
+    if [[ "$page_count" == "100" ]]; then
+      echo "[ERROR] protected-tags: page 1 is full but GitLab returned no X-Next-Page header on $project_path; refusing a possibly truncated table." >&2
+      rm -f "$raw_file"
+      return 1
+    fi
+    break
+  done
+
+  local merge_ok=0
+  python3 - "$raw_file" "$out_file" <<'PYMERGE' || merge_ok=1
+import json, sys
+
+entries = []
+with open(sys.argv[1]) as handle:
+    for line in handle:
+        line = line.strip()
+        if not line:
+            continue
+        data = json.loads(line)
+        if not isinstance(data, list):
+            sys.exit(1)
+        entries.extend(data)
+with open(sys.argv[2], "w") as handle:
+    json.dump(entries, handle)
+PYMERGE
+  rm -f "$raw_file"
+  (( merge_ok == 0 )) || return 1
+  return 0
+}
+
+# Print the sorted comma-separated create access levels of <tag> from a
+# collected entries file; prints nothing when the tag is not protected.
+# Exits nonzero on malformed evidence (fail closed).
+protected_tags_entry_levels() {
+  python3 - "$1" "$2" <<'PYENTRY'
+import json, sys
+
+path, tag = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as handle:
+        entries = json.load(handle)
+except ValueError:
+    sys.exit(1)
+if not isinstance(entries, list):
+    sys.exit(1)
+
+found = None
+for entry in entries:
+    if not isinstance(entry, dict):
+        sys.exit(1)
+    name = entry.get("name")
+    levels = entry.get("create_access_levels")
+    if not isinstance(name, str) or not name or not isinstance(levels, list):
+        sys.exit(1)
+    parsed = []
+    for level in levels:
+        if not isinstance(level, dict):
+            sys.exit(1)
+        value = level.get("access_level")
+        if isinstance(value, bool) or not isinstance(value, int):
+            sys.exit(1)
+        parsed.append(value)
+    if name == tag:
+        found = parsed
+
+if found is not None:
+    print(",".join(str(value) for value in sorted(found)))
+PYENTRY
+}
+
+# <project> <pat> <tag> -> create access levels of <tag> ("" when absent).
+protected_tags_levels_for() {
+  local project_path="$1" pat="$2" tag="$3"
+  local entries_file rc=0
+  entries_file=$(mktemp) || return 1
+  if ! protected_tags_collect "$project_path" "$pat" "$entries_file"; then
+    rm -f "$entries_file"
+    return 1
+  fi
+  protected_tags_entry_levels "$entries_file" "$tag" || rc=$?
+  rm -f "$entries_file"
+  return "$rc"
+}
+
+# 0 => "No one", 30 => "Developer", 40 => "Maintainer" (GitLab's documented
+# create-access levels for protected tags).
+protected_tags_level_label() {
+  case "$1" in
+    0)  print -r -- "No one" ;;
+    30) print -r -- "Developer" ;;
+    40) print -r -- "Maintainer" ;;
+    *)  print -r -- "Unknown" ;;
+  esac
+}
+
 cmd_pipeline_must_succeed() {
   local project_path="${1:-}"
   local agent="${2:-}"
@@ -13733,6 +14146,19 @@ COMMANDS:
       Enable or disable protected-branch Code Owner approval, creating a
       missing protected branch with least-privilege defaults.
 
+  protected-tags <project-path> [agent]
+      List protected tags (read-only): tag name and create-access level.
+      Defaults to emma's PAT; never echoes a token or the raw response.
+
+  protected-tags-set <project-path> [agent] --tag <name> --create-access-level <0|30|40>
+      Create a protected-tag rule so only the named access level may create
+      tags matching <name>. 0 = No one, 30 = Developer, 40 = Maintainer.
+      Emma-only. An existing rule is never rewritten: the same level is a
+      verified no-op, a different level fails closed. Success is reported only
+      after an independent read-back.
+      Example: oelite-gitlab.sh protected-tags-set oelite/helios/nexus emma \\
+        --tag uat --create-access-level 0
+
   pipeline-must-succeed <project-path> <agent> <on|off>
       Enable or disable the project successful-pipeline merge requirement.
 
@@ -14067,6 +14493,8 @@ case "$command" in
   protected-branches) cmd_protected_branches "$@" ;;
   protected-branch-show) cmd_protected_branch_show "$@" ;;
   protected-branch-code-owner) cmd_protected_branch_code_owner "$@" ;;
+  protected-tags) cmd_protected_tags "$@" ;;
+  protected-tags-set) cmd_protected_tags_set "$@" ;;
   pipeline-must-succeed) cmd_pipeline_must_succeed "$@" ;;
   approvals-set)  cmd_approvals_set "$@" ;;
   project-permissions) cmd_project_permissions "$@" ;;
