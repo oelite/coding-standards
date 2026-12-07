@@ -70,6 +70,17 @@ expect "docker run registry-qualified shared image (clickhouse)" block \
 expect "docker run shared image with flags before run (minio)" block \
   "$(bash_payload 'docker -H unix:///var/run/docker.sock run -d minio/minio:latest')"
 
+# Absolute-path invocations (review !319 maya 167022): the run-verb regex must
+# keep `/` in its leading class, or a path-qualified docker is never matched.
+expect "absolute-path docker /usr/bin (minio)" block \
+  "$(bash_payload '/usr/bin/docker run -d minio/minio:latest')"
+
+expect "absolute-path docker /usr/local/bin (minio)" block \
+  "$(bash_payload '/usr/local/bin/docker run -d minio/minio:latest')"
+
+expect "absolute-path docker /opt (mongo)" block \
+  "$(bash_payload '/opt/docker run mongo:8.2.3')"
+
 expect "docker run kafka image" block \
   "$(bash_payload 'docker run confluentinc/cp-kafka:8.3.0')"
 

@@ -358,7 +358,10 @@ check_docker_segment() {
   # `docker ... run` shape reaching a shared image is fail-closed blocked;
   # the shared-image matcher on the whole segment keeps false positives
   # limited to segments that actually name a shared service.
-  if [[ "$segment" =~ (^|[[:space:]])docker([[:space:]]+[^[:space:]]+)*[[:space:]]+run([[:space:]]|$) ]] \
+  # The leading class MUST keep `/` so an absolute-path invocation
+  # (`/usr/bin/docker run …`, `/opt/docker run …`) is matched too — dropping
+  # it reintroduces a fail-open regression (review !319: maya 167022).
+  if [[ "$segment" =~ (^|[[:space:]/])docker([[:space:]]+[^[:space:]]+)*[[:space:]]+run([[:space:]]|$) ]] \
      && docker_cmd_targets_shared_infra "$segment"; then
     block "$segment" "standalone-infra-cmd" "Bash(docker run)"
   fi
