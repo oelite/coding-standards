@@ -351,7 +351,14 @@ check_compose_file() {
 check_docker_segment() {
   local segment="$1" base_dir="$2" compose_arg default_cf saw_compose_file=0
   # `docker run` is never the sanctioned way to manage the singleton.
-  if [[ "$segment" =~ (^|[[:space:]/])docker[[:space:]]+(-[^[:space:]]+[[:space:]]+)*run([[:space:]]|$) ]] \
+  # Tokens between `docker` and the `run` verb may include flag VALUES
+  # (e.g. `docker -H unix:///var/run/docker.sock run minio/minio`), so the
+  # bridge accepts any non-space tokens, not only `-flag` tokens (issue
+  # orion#457). Within a single segment (already split on ; && || |) any
+  # `docker ... run` shape reaching a shared image is fail-closed blocked;
+  # the shared-image matcher on the whole segment keeps false positives
+  # limited to segments that actually name a shared service.
+  if [[ "$segment" =~ (^|[[:space:]])docker([[:space:]]+[^[:space:]]+)*[[:space:]]+run([[:space:]]|$) ]] \
      && docker_cmd_targets_shared_infra "$segment"; then
     block "$segment" "standalone-infra-cmd" "Bash(docker run)"
   fi
