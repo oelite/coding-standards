@@ -65,6 +65,7 @@ Ethan (primary), Marcus (architecture review)
 ## Dispatch Prompt Clause (Shared-Service Containers)
 - **Never dispatch a CI-infrastructure diagnosis task with `docker run` or a per-repo `docker-compose*.yml` for a shared service** (MongoDB, Redis, ClickHouse, Kafka, RabbitMQ, MinIO, OpenSearch, Mailpit) — not on any developer machine and not inside a subagent shell. A stopped or failing shared service is reproduced by **reading the CI job traces** (`pipeline-job-trace`) or by comparing against the canonical shared stack in `infrastructure/oelite-stack/` — never by spinning up a look-alike container.
 - **Recovery, not replacement** — if a shared service is down, restart the singleton with `./oelite-stack.sh up` (idempotent); if that fails, escalate to Ethan via a GitLab issue. Creating a replacement container (any name, any image) is a Gate E violation and is machine-blocked by `oelite-guard.sh`.
+- **Runtime coverage caveat (orion#457 AC2)** — `oelite-guard.sh` blocks `docker run`/per-repo compose shapes when it is *invoked* (verified offline by `scripts/hooks/test-gate-e.sh`), but interception depends on the IDE wiring: the OpenCode plugin hooks only the `bash`/`edit`/`write`/`patch`/`multiedit` tool ids, so a harness whose shell tool carries a different id (or a Code-Mode execution path) may not route through the guard. After any harness/plugin change, re-run `scripts/hooks/test-gate-e.sh` AND spot-check one live `docker run --pull=never <shared-image>:<nonexistent-tag>` probe from a subagent shell.
 
 ## CI/CD Pipeline Requirements
 - Stage pattern: `version → build → test → pack/deploy → build_docker → deploy_k8s`
@@ -89,6 +90,7 @@ Ethan (primary), Marcus (architecture review)
 - [ ] No per-repo `docker-compose.dev.yml` was added (grep across monorepo)
 - [ ] **No per-repo shared-service containers running**: `docker ps --filter "name=oelite-"` shows only the shared stack; no stray `*-test-mongodb` / `apex-*` / `kortex-*` / `core-*` / `hermes-*` containers
 - [ ] **Gate E active**: creating a per-repo compose file with a shared service is blocked (exit 2)
+- [ ] **Gate E regression test**: `bash scripts/hooks/test-gate-e.sh` exits 0 (offline dry-run; no docker commands executed)
 - [ ] Health endpoint responds 200
 - [ ] K8s rollout status succeeds
 - [ ] CI pipeline skips integration tests unless a protected-branch CI integration job consumes runner-provided ephemeral `services:`; remove any unconsumed service declarations. E2E remains governed by the CI efficiency standard's prohibition on all CI/CD E2E.

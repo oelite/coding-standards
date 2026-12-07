@@ -309,15 +309,22 @@ scripts-regression:
 # 330s in that trace and is the single dominant suite; it runs here with its own
 # 12m cap (~2x the 330s measurement + 27s setup). No assertion is skipped or
 # relaxed — the suite keeps every check it had.
+# Also runs the Gate E guard suite (scripts/hooks/test-gate-e.sh, orion#457):
+# the guard's docker-run/compose denials were previously unexercised in CI, so a
+# guard regression (e.g. the absolute-path fail-open caught in !319 review)
+# could reach develop unnoticed. The suite is a pure decision table — it pipes
+# synthetic payloads into oelite-guard.sh and executes no docker command. jq is
+# a hard dependency of the guard and is installed below for that reason.
 gate-regression:
   stage: test
   image: alpine:3.20
   # Serialize get_sources with all other jobs/pipelines of this project (#168).
   resource_group: git-template-build-lock
   before_script:
-    - apk add --no-cache git bash zsh python3
+    - apk add --no-cache git bash zsh python3 jq
   script:
     - zsh scripts/tests/test-verdict-gate.sh
+    - bash scripts/hooks/test-gate-e.sh
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == "develop"'
