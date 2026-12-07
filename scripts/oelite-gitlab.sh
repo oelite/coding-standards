@@ -407,7 +407,7 @@ id_audit_cmd_allowed() {
   case "${1:-}" in
     issue-comment|issue-status|mr-create|mr-comment|mr-note-edit|mr-approve) return 0 ;;
     mr-unapprove|mr-merge|mr-close|mr-auto-approve) return 0 ;;
-    mr-reopen) return 0 ;;
+    mr-reopen|pipeline-job-cancel) return 0 ;;
   esac
   return 1
 }
@@ -6664,6 +6664,99 @@ print("  Name:     {}".format(job.get("name", "")))
 print("  Status:   {}".format(job.get("status", "")))
 print("  Pipeline: {}".format((job.get("pipeline") or {}).get("id", "")))
 print("  Web URL:  {}".format(job.get("web_url", "")))
+'
+}
+
+# cmd_pipeline_job_cancel <project> <job-id> [<agent> [<force-mr>]]
+# Manual backstop for the #2099/#2100 canceling-job wedge: finalises a job stuck
+# in 'canceling' so it releases its resource_group and queued pipelines can run.
+# Narrow scope: only jobs already in 'canceling' are accepted; MR-owned pipelines
+# are refused unless --force-mr is passed with an explicit reason.
+cmd_pipeline_job_cancel() {
+  identity_audit_run "pipeline-job-cancel" "${3:-emma}" "${1:-} job ${2:-}" cmd_pipeline_job_cancel_impl "$@"
+}
+
+cmd_pipeline_job_cancel_impl() {
+  local project_path="${1:-}"
+  local job_id="${2:-}"
+  local agent="${3:-emma}"
+  local force_mr="${4:-}"
+
+  [[ -z "$project_path" ]] && { echo "[ERROR] Project path required" >&2; return 1; }
+  { [[ -z "$job_id" ]] || ! is_uint "$job_id"; } && { echo "[ERROR] Numeric job ID required" >&2; return 1; }
+
+  validate_agent "$agent" || return 1
+
+  local encoded_path pat
+  encoded_path=$(url_encode_path "$project_path")
+  pat=$(get_pat "$agent")
+
+  # Resolve the job so we can inspect its state and owning pipeline before acting.
+  api_get "/projects/$encoded_path/jobs/$job_id" "$pat"
+  if [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Cannot resolve job $job_id in $project_path (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  local job_json="$_API_RESPONSE"
+  local prior_state pipeline_source pipeline_id
+  prior_state=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' <<<"$job_json")
+  pipeline_source=$(python3 -c 'import json,sys; print(str((json.load(sys.stdin).get("pipeline") or {}).get("source","")))' <<<"$job_json")
+  pipeline_id=$(python3 -c 'import json,sys; print((json.load(sys.stdin).get("pipeline") or {}).get("id",""))' <<<"$job_json")
+
+  if [[ "$prior_state" != "canceling" ]]; then
+    echo "[REFUSED] Job $job_id is in state '$prior_state', not 'canceling' — this command only finalises wedged canceling jobs (pipeline $pipeline_id). No request was sent." >&2
+    return 1
+  fi
+
+  # MR-owned pipelines belong to the MR flow; default-refuse unless explicitly overridden.
+  # Fail-closed on an empty/unknown source (mirrors pipeline-cancel's guard): if GitLab's
+  # job response omits pipeline.source we cannot tell whether it is MR-owned, so we refuse.
+  if [[ "$force_mr" != "--force-mr" && -z "$pipeline_source" ]]; then
+    echo "[REFUSED] Job $job_id's pipeline ($pipeline_id) reports no source — MR-ownership cannot be determined; refusing to cancel without --force-mr." >&2
+    return 1
+  fi
+  if [[ "$pipeline_source" == "merge_request_event" && "$force_mr" != "--force-mr" ]]; then
+    echo "[REFUSED] Job $job_id's pipeline ($pipeline_id) is an MR-owned pipeline (merge_request_event). Job-level cancel on MR pipelines is outside this command's scope — pass --force-mr with an explicit reason to proceed anyway." >&2
+    return 1
+  fi
+
+  # force=true finalises a job already in 'canceling' straight to 'canceled'
+  # and releases its resource_group (docs: POST /jobs/:id/cancel?force=true).
+  api_post "/projects/$encoded_path/jobs/$job_id/cancel?force=true" "$pat" ""
+  local rc=$?
+
+  if [[ "$_API_STATUS" != "201" && "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] Failed to cancel job $job_id (HTTP $_API_STATUS)" >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    echo "$_API_RESPONSE" >&2
+    return 1
+  fi
+
+  # Poll the job up to ~30s for it to leave 'canceling' (the watchdog's intent is
+  # force-finalisation; GitLab typically moves it to 'canceled' promptly).
+  local elapsed=0 final_state=""
+  while (( elapsed < 30 )); do
+    api_get "/projects/$encoded_path/jobs/$job_id" "$pat"
+    if [[ "$_API_STATUS" == "200" ]]; then
+      final_state=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' <<<"$_API_RESPONSE")
+      [[ "$final_state" != "canceling" ]] && break
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+
+  printf '%s\n' "$_API_RESPONSE" | python3 -c '
+import json, sys
+job = json.load(sys.stdin)
+print("[OK] Job cancel requested")
+print("  ID:        {}".format(job.get("id", "")))
+print("  Name:      {}".format(job.get("name", "")))
+print("  Prior:     canceling")
+print("  Final:     {}".format(job.get("status", "")))
+print("  Pipeline:  {}".format((job.get("pipeline") or {}).get("id", "")))
+print("  Web URL:   {}".format(job.get("web_url", "")))
 '
 }
 
@@ -14516,6 +14609,7 @@ case "$command" in
   job-artifact) cmd_job_artifact "$@" ;;
   project-merge-method) cmd_project_merge_method "$@" ;;
   pipeline-job-retry) cmd_pipeline_job_retry "$@" ;;
+  pipeline-job-cancel) cmd_pipeline_job_cancel "$@" ;;
   pipeline-job-play) cmd_pipeline_job_play "$@" ;;
   runner-list) cmd_runner_list "$@" ;;
   runner-show) cmd_runner_show "$@" ;;
