@@ -12436,6 +12436,10 @@ cmd_protected_tags_set() {
 protected_tags_collect() {
   local project_path="$1" pat="$2" out_file="$3"
   local encoded_path page=1 pages=0 raw_file
+  # Hoisted above the loop: with typeset_silent unset, a `local` declared inside
+  # the loop re-prints already-set params on each iteration, and that text leaks
+  # into the captured listing/read-back channels (false "already protected").
+  local next_page page_count page_rc=0
   local _API_STATUS="" _API_RESPONSE="" _API_HEADERS=""
   encoded_path=$(url_encode_path "$project_path")
   raw_file=$(mktemp) || return 1
@@ -12457,7 +12461,6 @@ protected_tags_collect() {
     fi
     printf '%s\n' "$_API_RESPONSE" >> "$raw_file"
 
-    local next_page page_count page_rc=0
     next_page=$(api_header "x-next-page")
     if [[ -n "$next_page" ]]; then
       if ! is_uint "$next_page"; then

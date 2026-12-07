@@ -8,6 +8,10 @@
 #   * Emma-only refusal with ZERO requests (in-process AND full-CLI entry)
 #   * read-only listing: value-free table, empty state, fail-closed on
 #     malformed/ambiguous evidence with no partial table
+#   * pagination: X-Next-Page walking and page merging, refusal of a full page
+#     with no forward link, the 10-page bound, malformed X-Next-Page, preflight
+#     detection of a tag that exists only on a later page, and (the #306 HOLD
+#     finding) no zsh `local` output leaking into any captured channel
 #   * idempotent no-op when the rule already matches
 #   * refusal to rewrite an existing rule with a different level (no POST)
 #   * POST shape: /projects/<encoded>/protected_tags with
@@ -125,6 +129,7 @@ pt_run() { # args...
   OUT=$(cmd_protected_tags_set "$@" 2>&1) || RC=$?
   CALLS="$(<"$PT_CALL_LOG")"
   WRITES=$(grep -E '^(POST|PUT):' "$PT_CALL_LOG" || true)
+  PT_WRITE_COUNT=$(grep -cE '^(POST|PUT):' "$PT_CALL_LOG" || true)
   PT_WRITE_EP_VAL=''
   if [[ -f "$PT_POST_ENDPOINT" ]]; then PT_WRITE_EP_VAL=$(<"$PT_POST_ENDPOINT"); fi
   PT_WRITE_PL_VAL=''
@@ -375,6 +380,233 @@ if [[ "$OUT" != *"$PT_TOKEN"* && "$OUT" != *"$PT_MARKER"* ]]; then
 else
   fail "E1 token/raw body leaked: $OUT"
 fi
+
+print "\nPart F — pagination (X-Next-Page walk, fail-closed bounds, no local leaks)"
+
+# The single-page double above answers exactly two calls in sequence, which
+# cannot express a page walk. Part F redefines the transport to be
+# page-addressed:
+#   <pages>/page<N>.body  — the JSON array GitLab returns for page N
+#   <pages>/page<N>.next  — the X-Next-Page value (file absent => no header)
+# A successful POST appends the created entry to <pages>/added.json, which
+# api_get merges into the LAST page, so a read-back observes the write the way
+# GitLab would (a static fixture could never verify a write).
+PT_PAGES_DIR="$TMPROOT/pages"
+
+api_get() {
+  print -r -- "GET:$1" >> "$PT_CALL_LOG"
+  local page
+  page=$(printf '%s' "$1" | python3 -c 'import sys, urllib.parse as u
+print((u.parse_qs(u.urlsplit(sys.stdin.read().strip()).query).get("page") or ["1"])[0])') || page=1
+  _API_HEADERS=""
+  local body_file="$PT_PAGES_DIR/page$page.body"
+  local next_file="$PT_PAGES_DIR/page$page.next"
+  if [[ ! -f "$body_file" ]]; then
+    _API_STATUS=404
+    _API_RESPONSE='{"message":"404 Not Found"}'
+    return 0
+  fi
+  _API_STATUS=200
+  _API_RESPONSE="$(<"$body_file")"
+  if [[ -f "$next_file" ]]; then
+    _API_HEADERS="x-next-page: $(<"$next_file")"
+  fi
+  if [[ ! -f "$next_file" && -f "$PT_PAGES_DIR/added.json" ]]; then
+    _API_RESPONSE=$(python3 - "$_API_RESPONSE" "$(<"$PT_PAGES_DIR/added.json")" <<'PYADD'
+import json, sys
+page = json.loads(sys.argv[1])
+added = json.loads(sys.argv[2])
+if not isinstance(page, list) or not isinstance(added, list):
+    sys.exit(1)
+print(json.dumps(page + added))
+PYADD
+    ) || { _API_STATUS=500; _API_RESPONSE='[]'; }
+  fi
+  return 0
+}
+
+api_post() {
+  print -r -- "POST:$1" >> "$PT_CALL_LOG"
+  print -r -- "$1" > "$PT_POST_ENDPOINT"
+  print -r -- "${3:-}" > "$PT_POST_PAYLOAD"
+  _API_STATUS="$(<"$PT_POST_STATUS")"
+  _API_RESPONSE="$PT_MARKER"
+  _API_HEADERS=""
+  if [[ "$_API_STATUS" == 2* ]]; then
+    python3 - "${3:-}" "$PT_PAGES_DIR/added.json" <<'PYPOST' || true
+import json, sys
+payload = json.loads(sys.argv[1])
+labels = {0: "No one", 30: "Developers", 40: "Maintainers"}
+entry = {
+    "name": payload["name"],
+    "create_access_levels": [{
+        "access_level": payload["create_access_level"],
+        "access_level_description": labels.get(payload["create_access_level"], "Unknown"),
+    }],
+}
+try:
+    with open(sys.argv[2]) as handle:
+        entries = json.load(handle)
+except Exception:
+    entries = []
+entries.append(entry)
+with open(sys.argv[2], "w") as handle:
+    json.dump(entries, handle)
+PYPOST
+  fi
+  return 0
+}
+
+pt_pages_reset() {
+  rm -rf "$PT_PAGES_DIR"; mkdir -p "$PT_PAGES_DIR"
+  : > "$PT_CALL_LOG"; : > "$PT_GETPAT_LOG"
+  rm -f "$PT_POST_ENDPOINT" "$PT_POST_PAYLOAD"
+  set_post 201
+}
+
+pt_page() { # <n> <body> [next-page]
+  print -r -- "$2" > "$PT_PAGES_DIR/page$1.body"
+  if [[ -n "${3:-}" ]]; then
+    print -r -- "$3" > "$PT_PAGES_DIR/page$1.next"
+  else
+    rm -f "$PT_PAGES_DIR/page$1.next"
+  fi
+}
+
+big_tags_json() { # <count> -> JSON array of <count> protected-tag entries
+  python3 - "$1" <<'PYBIG'
+import json, sys
+count = int(sys.argv[1])
+print(json.dumps([
+    {"name": "tag%03d" % index,
+     "create_access_levels": [{"access_level": 0, "access_level_description": "No one"}]}
+    for index in range(count)
+]))
+PYBIG
+}
+
+# The #306 HOLD finding: with typeset_silent unset, a `local` declared INSIDE
+# the page loop re-prints already-set params on every iteration after the
+# first. That text landed in the captured listing/read-back channels and made
+# protected-tags-set read a false "already protected" state (refused write).
+# Every Part F capture is asserted free of it.
+expect_no_local_leak() { # label
+  local leaked=''
+  local token
+  for token in 'next_page=' 'page_count=' 'page_rc='; do
+    [[ "$OUT" == *"$token"* ]] && leaked="$leaked $token"
+  done
+  if [[ -z "$leaked" ]]; then
+    pass "$1"
+  else
+    fail "$1 leaked zsh local output:$leaked (out=$OUT)"
+  fi
+}
+
+# F1 — two-page listing follows X-Next-Page and merges both pages.
+pt_pages_reset
+pt_page 1 "$(tags_json uat 0 main 0)" 2
+pt_page 2 "$(tags_json develop 0)"
+pt_list_run fixture/project emma
+if [[ $RC -eq 0 && "$OUT" == *'Protected tags:       3'* &&
+      "$OUT" == *'uat '* && "$OUT" == *'main '* && "$OUT" == *'develop '* &&
+      "$CALLS" == *'page=1'* && "$CALLS" == *'page=2'* ]]; then
+  pass 'F1 two-page listing follows X-Next-Page and merges both pages'
+else
+  fail "F1 (rc=$RC calls=[$CALLS] out=$OUT)"
+fi
+expect_no_local_leak 'F1 no next_page=/page_count= leak in the merged listing'
+
+# F2 — a full page with NO X-Next-Page is ambiguous, never a last page.
+pt_pages_reset
+pt_page 1 "$(big_tags_json 100)"
+pt_list_run fixture/project emma
+if [[ $RC -ne 0 && "$OUT" == *'GitLab returned no X-Next-Page'* && "$OUT" != *'Protected tags:'* ]]; then
+  pass 'F2 full page without X-Next-Page is refused with no partial table'
+else
+  fail "F2 (rc=$RC out=$OUT)"
+fi
+expect_no_local_leak 'F2 no local leak on the full-page refusal'
+
+# F3 — the 10-page bound refuses an 11th page instead of truncating.
+pt_pages_reset
+for n in {1..10}; do pt_page "$n" "$(big_tags_json 100)" "$(( n + 1 ))"; done
+pt_list_run fixture/project emma
+if [[ $RC -ne 0 && "$OUT" == *'exceeded 10 pages'* && "$OUT" != *'Protected tags:'* ]]; then
+  pass 'F3 11th page refused at the 10-page bound (no truncated table)'
+else
+  fail "F3 (rc=$RC out=$OUT)"
+fi
+expect_no_local_leak 'F3 no local leak on the page-bound refusal'
+
+# F4 — a malformed X-Next-Page is refused, not trusted.
+for bad_next in 'abc' '-1' '2.5' '0x2'; do
+  pt_pages_reset
+  pt_page 1 "$(tags_json uat 0)" "$bad_next"
+  pt_list_run fixture/project emma
+  if [[ $RC -ne 0 && "$OUT" == *'malformed X-Next-Page'* && "$OUT" != *'Protected tags:'* ]]; then
+    pass "F4 malformed X-Next-Page '${(qq)bad_next}' refused"
+  else
+    fail "F4 '${(qq)bad_next}' (rc=$RC out=$OUT)"
+  fi
+done
+pt_pages_reset
+pt_page 1 "$(tags_json uat 0)" 'abc'
+pt_list_run fixture/project emma
+expect_no_local_leak 'F4 no local leak on the malformed-pagination refusal'
+
+# F5 — preflight must SEE a tag that exists only on page 2.
+# Same level => verified no-op, no write (the leaked-local bug produced a false
+# 'already protected with level(s) next_page=…' refusal here instead).
+pt_pages_reset
+pt_page 1 "$(tags_json main 0)" 2
+pt_page 2 "$(tags_json uat 0)"
+pt_run fixture/project emma --tag uat --create-access-level 0
+if [[ $RC -eq 0 && -z "$WRITES" && "$OUT" == *"already protected with create access No one (0)"* &&
+      "$OUT" == *'no write needed'* && "$OUT" != *'level(s)'* ]]; then
+  pass 'F5 page-2 tag detected on preflight => verified no-op, no write'
+else
+  fail "F5 (rc=$RC writes=[$WRITES] out=$OUT)"
+fi
+expect_no_local_leak 'F5 no local leak in the page-2 preflight no-op'
+
+# F5b — page-2 tag with a DIFFERENT level is refused without a write.
+pt_pages_reset
+pt_page 1 "$(tags_json main 0)" 2
+pt_page 2 "$(tags_json uat 40)"
+pt_run fixture/project emma --tag uat --create-access-level 0
+if [[ $RC -ne 0 && -z "$WRITES" && "$OUT" == *'level(s) 40'* && "$OUT" == *'explicitly authorized action'* ]]; then
+  pass 'F5b page-2 tag at another level refused without rewriting the rule'
+else
+  fail "F5b (rc=$RC writes=[$WRITES] out=$OUT)"
+fi
+expect_no_local_leak 'F5b no local leak in the page-2 refusal'
+
+# F6 — a tag on NO page proceeds to POST and is verified by a page walk.
+pt_pages_reset
+pt_page 1 "$(tags_json main 0)" 2
+pt_page 2 "$(tags_json develop 0)"
+pt_run fixture/project emma --tag uat --create-access-level 0
+if [[ $RC -eq 0 && "$PT_WRITE_PL_VAL" == '{"name":"uat","create_access_level":0}' &&
+      "$OUT" == *'[READBACK] tag=uat create_access_level=0 (No one) (verified)'* &&
+      "$OUT" == *'[OK]'* && "${PT_WRITE_COUNT:-0}" -eq 1 ]]; then
+  pass 'F6 absent-on-all-pages tag proceeds to POST and read-back verifies'
+else
+  fail "F6 (rc=$RC payload=$PT_WRITE_PL_VAL writes=[$WRITES] out=$OUT)"
+fi
+expect_no_local_leak 'F6 no local leak in the multi-page read-back confirmation'
+
+# F7 — a multi-page preflight read failure still fails closed before any write.
+pt_pages_reset
+pt_page 1 "$(tags_json main 0)" 2
+pt_page 2 '{"nope":true}'
+pt_run fixture/project emma --tag uat --create-access-level 0
+if [[ $RC -ne 0 && -z "$WRITES" && "$OUT" == *'fail closed'* ]]; then
+  pass 'F7 malformed page 2 refuses the preflight before any write'
+else
+  fail "F7 (rc=$RC writes=[$WRITES] out=$OUT)"
+fi
+expect_no_local_leak 'F7 no local leak on the multi-page preflight refusal'
 
 print ""
 print "Result: $PASS passed, $FAIL failed"
