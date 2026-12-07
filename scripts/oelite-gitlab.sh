@@ -6711,6 +6711,12 @@ cmd_pipeline_job_cancel_impl() {
   fi
 
   # MR-owned pipelines belong to the MR flow; default-refuse unless explicitly overridden.
+  # Fail-closed on an empty/unknown source (mirrors pipeline-cancel's guard): if GitLab's
+  # job response omits pipeline.source we cannot tell whether it is MR-owned, so we refuse.
+  if [[ "$force_mr" != "--force-mr" && -z "$pipeline_source" ]]; then
+    echo "[REFUSED] Job $job_id's pipeline ($pipeline_id) reports no source — MR-ownership cannot be determined; refusing to cancel without --force-mr." >&2
+    return 1
+  fi
   if [[ "$pipeline_source" == "merge_request_event" && "$force_mr" != "--force-mr" ]]; then
     echo "[REFUSED] Job $job_id's pipeline ($pipeline_id) is an MR-owned pipeline (merge_request_event). Job-level cancel on MR pipelines is outside this command's scope — pass --force-mr with an explicit reason to proceed anyway." >&2
     return 1
