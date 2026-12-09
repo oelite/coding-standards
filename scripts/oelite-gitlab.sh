@@ -4262,48 +4262,63 @@ cmd_mr_approve_impl() {
     fi
   fi
 
-  local approve_role_email="${agent}@phanes.ltd"
-  local approve_commits_dir commit_page commit_page_count committer_check committer_probe_rc=0
-  approve_commits_dir=$(mktemp -d "${TMPDIR:-/tmp}/oelite-approve-commits.XXXXXX") || {
-    echo "[ERROR] MR !$mr_iid approval refused for $agent: the push-identity workspace could not be created (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
-    return 1
-  }
-  : > "$approve_commits_dir/pages.txt"
-  commit_page=1
-  while (( commit_page <= COMMITS_PAGE_CAP )); do
-    if ! api_get "/projects/$encoded_path/merge_requests/$mr_iid/commits?per_page=$COMMITS_PAGE_SIZE&page=$commit_page" "$pat" \
-        || [[ "$_API_STATUS" != "200" ]]; then
-      rm -rf "$approve_commits_dir"
-      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commits read for the push-identity rule failed (HTTP ${_API_STATUS:-unknown}) (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+  # #313: on a promotion/* MR the commits endpoint returns the ENTIRE promoted
+  # develop history (every role's already-merged, already-reviewed work), so
+  # approver_is_branch_committer is structurally unsatisfiable there and would
+  # block every promotion in every repo. Scope the push-identity rule out for
+  # promotion sources only, with an explicit line; every other control is
+  # unchanged (author veto above, exact-head note requirement, two-distinct
+  # non-author approval floor in the merge gate). The rule's purpose — an
+  # implementer may not approve their own change — is preserved where it is
+  # meaningful: each included MR enforced it at its own merge on develop.
+  local mr_source_branch=""
+  mr_source_branch="$(printf '%s' "$_API_RESPONSE" | json_get "source_branch" "")" || mr_source_branch=""
+  if [[ "$mr_source_branch" == promotion/* ]]; then
+    echo "[INFO] promotion source (${mr_source_branch}) — approver_is_branch_committer scoped out (#313); remaining controls unchanged (author veto, exact-head review note, two-distinct approval floor)" >&2
+  else
+    local approve_role_email="${agent}@phanes.ltd"
+    local approve_commits_dir commit_page commit_page_count committer_check committer_probe_rc=0
+    approve_commits_dir=$(mktemp -d "${TMPDIR:-/tmp}/oelite-approve-commits.XXXXXX") || {
+      echo "[ERROR] MR !$mr_iid approval refused for $agent: the push-identity workspace could not be created (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+      return 1
+    }
+    : > "$approve_commits_dir/pages.txt"
+    commit_page=1
+    while (( commit_page <= COMMITS_PAGE_CAP )); do
+      if ! api_get "/projects/$encoded_path/merge_requests/$mr_iid/commits?per_page=$COMMITS_PAGE_SIZE&page=$commit_page" "$pat" \
+          || [[ "$_API_STATUS" != "200" ]]; then
+        rm -rf "$approve_commits_dir"
+        echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commits read for the push-identity rule failed (HTTP ${_API_STATUS:-unknown}) (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+        return 1
+      fi
+      printf '%s' "$_API_RESPONSE" > "$approve_commits_dir/page-$commit_page.json"
+      print -r -- "$commit_page" >> "$approve_commits_dir/pages.txt"
+      commit_page_count=$(mr_commits_page_count "$_API_RESPONSE")
+      if [[ ! "$commit_page_count" =~ ^[0-9]+$ ]]; then
+        rm -rf "$approve_commits_dir"
+        echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commits response is malformed (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+        return 1
+      fi
+      if (( commit_page_count < COMMITS_PAGE_SIZE )); then
+        break
+      fi
+      if (( commit_page == COMMITS_PAGE_CAP )); then
+        rm -rf "$approve_commits_dir"
+        echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commit list hit the $COMMITS_PAGE_CAP-page safety cap and may be truncated (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+        return 1
+      fi
+      commit_page=$(( commit_page + 1 ))
+    done
+    committer_check=$(mr_approve_committer_probe "$approve_commits_dir" "$approve_role_email") || committer_probe_rc=$?
+    rm -rf "$approve_commits_dir"
+    if (( committer_probe_rc != 0 )); then
+      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the commit pages for the push-identity rule could not be evaluated (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
       return 1
     fi
-    printf '%s' "$_API_RESPONSE" > "$approve_commits_dir/page-$commit_page.json"
-    print -r -- "$commit_page" >> "$approve_commits_dir/pages.txt"
-    commit_page_count=$(mr_commits_page_count "$_API_RESPONSE")
-    if [[ ! "$commit_page_count" =~ ^[0-9]+$ ]]; then
-      rm -rf "$approve_commits_dir"
-      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commits response is malformed (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
+    if [[ "$committer_check" == "match" ]]; then
+      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the approving identity's role email ($approve_role_email) matches a commit author or committer on the MR branch (approver_is_branch_committer $approver); an implementer may not approve their own change, regardless of the author NAME field. No approval request sent." >&2
       return 1
     fi
-    if (( commit_page_count < COMMITS_PAGE_SIZE )); then
-      break
-    fi
-    if (( commit_page == COMMITS_PAGE_CAP )); then
-      rm -rf "$approve_commits_dir"
-      echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the MR commit list hit the $COMMITS_PAGE_CAP-page safety cap and may be truncated (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
-      return 1
-    fi
-    commit_page=$(( commit_page + 1 ))
-  done
-  committer_check=$(mr_approve_committer_probe "$approve_commits_dir" "$approve_role_email") || committer_probe_rc=$?
-  rm -rf "$approve_commits_dir"
-  if (( committer_probe_rc != 0 )); then
-    echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the commit pages for the push-identity rule could not be evaluated (branch_committer_evidence_unavailable); no approval request sent (fail closed)." >&2
-    return 1
-  fi
-  if [[ "$committer_check" == "match" ]]; then
-    echo "[ERROR] MR !$mr_iid approval refused for $agent ($approver): the approving identity's role email ($approve_role_email) matches a commit author or committer on the MR branch (approver_is_branch_committer $approver); an implementer may not approve their own change, regardless of the author NAME field. No approval request sent." >&2
-    return 1
   fi
 
   local post_rc=0
