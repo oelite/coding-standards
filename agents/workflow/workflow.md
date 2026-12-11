@@ -324,6 +324,7 @@ scripts/oelite-gitlab.sh worktree-create daniel feature/US-001-auth
 | `identity-audit [--last N] [--identity NAME] [--target SUBSTRING]` | Read-only, value-free view of the durable identity audit (#254): every identity-bearing command records who claimed which identity from which session before its API call. Needs no credential. |
 | `mr-show <project> <iid> [--raw]` | Read MR description and authoritative status fields |
 | `project-approvals <project> [agent]` | Read project-level approval settings (approvals required, reset-on-push, named approvers/groups); read-only |
+| `project-variable-set <project> [agent] --key <NAME> (--value <V> \| --value-stdin \| --value-env <VARNAME>) [--protected true\|false] [--masked true\|false] [--environment-scope <env>]` | Emma-only, value-free upsert of a protected project CI/CD variable (#314): POST `/projects/:id/variables`, PUT on the duplicate-key response, then an independent read-back. Refuses a non-emma caller before any request. |
 | `pipeline-jobs <project> <pipeline-id>` | List pipeline jobs and failure reasons |
 | `pipeline-job-trace <project> <job-id>` | Read job trace; fetch only when needed because output may be sensitive |
 | `pipeline-job-retry <project> <job-id> [<agent>]` | Retry a single failed job (same SHA); attributed to the named agent, default `emma` — flaky-CI remediation only, never for real code failures |
