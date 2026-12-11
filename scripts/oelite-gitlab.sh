@@ -285,6 +285,157 @@ if [[ "${1:-}" == protected-tags-set ]]; then
     protected_tags_set_parse_args "${@[2,-1]}" ) || exit 1
 fi
 
+# ── #314: protected project CI/CD variable upsert writer ────────────────────
+# Syntax:
+#   project-variable-set <project> [agent] --key <NAME>
+#     (--value <V> | --value-stdin | --value-env <VARNAME>)
+#     [--protected true|false] [--masked true|false] [--environment-scope <env>]
+#
+# Emma-only, matching the sanctioned posture for server-state writes
+# (mr-merge, project-approvals-set, protected-tags-set). Parsing runs BEFORE the
+# credential loader so a non-emma caller is refused with ZERO requests.
+#
+# Upsert semantics: POST /projects/:id/variables first; when GitLab answers
+# HTTP 400 with its duplicate-key marker ("has already been taken") the command
+# PUTs /projects/:id/variables/:key instead and names which path it took.
+#
+# Output is value-free: neither the variable value nor the raw response body is
+# ever echoed. The value may ride argv ONLY while --masked is false; a secret
+# value must use --value-stdin or --value-env because argv leaks through shell
+# history and process listings (#160), so --masked true combined with --value
+# is refused before any request. Defaults: --protected true, --masked false
+# (epoch counters are not secrets).
+project_variable_set_parse_args() {
+  local project_path="${1:-}"
+  local LC_ALL=C
+  if [[ -z "$project_path" || "$project_path" != */* ||
+        "$project_path" == /* || "$project_path" == */ ||
+        "$project_path" == *//* || "$project_path" == *[^A-Za-z0-9_./-]* ]]; then
+    echo "[ERROR] project-variable-set requires a namespaced project path (e.g. oelite/helios/kortex)." >&2
+    return 1
+  fi
+  shift
+  if [[ -n "${1:-}" && "${1:-}" != --* ]]; then
+    agent="${1:-}"
+    shift
+  fi
+  if [[ -z "$agent" || -z "${AGENT_IDS[$agent]:-}" ]]; then
+    echo "[ERROR] project-variable-set: unknown agent." >&2
+    return 1
+  fi
+  # Identity gate before ANY request, including loader startup requests.
+  if [[ "$agent" != emma ]]; then
+    echo "[ERROR] project-variable-set is Emma-only (issue #314): '$agent' cannot change project CI variables. No request was sent." >&2
+    return 1
+  fi
+  local flag value
+  while (( $# > 0 )); do
+    flag="$1"
+    case "$flag" in
+      --key|--value|--value-env|--protected|--masked|--environment-scope)
+        value="${2:-}"
+        if [[ -z "$value" || "$value" == --* ]]; then
+          echo "[ERROR] project-variable-set: $flag requires a value." >&2
+          return 1
+        fi ;;
+      --value-stdin)
+        value="" ;;
+      *) echo "[ERROR] Unknown project-variable-set option: $flag. See help." >&2; return 1 ;;
+    esac
+    case "$flag" in
+      --key)
+        if [[ "$seen_key" == 1 ]]; then
+          echo "[ERROR] Duplicate project-variable-set option: --key." >&2
+          return 1
+        fi
+        seen_key=1
+        if (( ${#value} > 255 )); then
+          echo "[ERROR] project-variable-set: --key must be 1..255 characters." >&2
+          return 1
+        fi
+        # The allowlist below also guarantees the key needs no JSON escaping in
+        # the request body (no quote, backslash, or control character).
+        if [[ "$value" == *[^A-Za-z0-9_]* ]]; then
+          echo "[ERROR] project-variable-set: --key may contain only A-Z, a-z, 0-9 and '_' (GitLab variable key constraint)." >&2
+          return 1
+        fi
+        var_key="$value" ;;
+      --value|--value-stdin|--value-env)
+        if [[ "$seen_value_source" == 1 && "$value_source" != none ]]; then
+          echo "[ERROR] project-variable-set: pass exactly one value source (--value, --value-stdin or --value-env)." >&2
+          return 1
+        fi
+        seen_value_source=1
+        case "$flag" in
+          --value)       value_source=argv; var_value="$value" ;;
+          --value-stdin) value_source=stdin ;;
+          --value-env)   value_source=env; value_env_name="$value" ;;
+        esac ;;
+      --protected)
+        case "$value" in
+          true|false) ;;
+          *) echo "[ERROR] project-variable-set: --protected accepts 'true' or 'false'." >&2; return 1 ;;
+        esac
+        if [[ "$seen_protected" == 1 ]]; then
+          echo "[ERROR] Duplicate project-variable-set option: --protected." >&2
+          return 1
+        fi
+        seen_protected=1
+        protected="$value" ;;
+      --masked)
+        case "$value" in
+          true|false) ;;
+          *) echo "[ERROR] project-variable-set: --masked accepts 'true' or 'false'." >&2; return 1 ;;
+        esac
+        if [[ "$seen_masked" == 1 ]]; then
+          echo "[ERROR] Duplicate project-variable-set option: --masked." >&2
+          return 1
+        fi
+        seen_masked=1
+        masked="$value" ;;
+      --environment-scope)
+        if [[ "$seen_scope" == 1 ]]; then
+          echo "[ERROR] Duplicate project-variable-set option: --environment-scope." >&2
+          return 1
+        fi
+        seen_scope=1
+        if (( ${#value} > 255 )); then
+          echo "[ERROR] project-variable-set: --environment-scope must be 1..255 characters." >&2
+          return 1
+        fi
+        if [[ "$value" == *[^[:print:]]* ]]; then
+          echo "[ERROR] project-variable-set: --environment-scope may not contain control characters." >&2
+          return 1
+        fi
+        if [[ "${value#[[:space:]]}" != "$value" || "${value%[[:space:]]}" != "$value" ]]; then
+          echo "[ERROR] project-variable-set: --environment-scope may not start or end with whitespace." >&2
+          return 1
+        fi
+        env_scope="$value" ;;
+    esac
+    case "$flag" in
+      --value-stdin) shift ;;
+      *) shift 2 ;;
+    esac
+  done
+  if [[ "$seen_key" != 1 ]]; then
+    echo "[ERROR] project-variable-set: --key <NAME> is mandatory." >&2
+    return 1
+  fi
+  if [[ "$value_source" == none ]]; then
+    echo "[ERROR] project-variable-set: a value source is mandatory (--value <V>, --value-stdin or --value-env <VARNAME>)." >&2
+    return 1
+  fi
+  return 0
+}
+
+if [[ "${1:-}" == project-variable-set ]]; then
+  ( typeset agent="emma" var_key="" var_value="" value_source="none" value_env_name=""
+    protected="true" masked="false" env_scope=""
+    seen_key=0 seen_value_source=0 seen_protected=0 seen_masked=0 seen_scope=0
+    project_variable_set_parse_args "${@[2,-1]}" ) || exit 1
+fi
+
 # ── Durable identity audit (#254) ──────────────────────────────────────────
 # The wrapper selects its credential from an agent-name argument and holds all
 # twelve PATs, so a recorded approval proves only that two NAMES consented, not
@@ -408,6 +559,7 @@ id_audit_cmd_allowed() {
     issue-comment|issue-status|mr-create|mr-comment|mr-note-edit|mr-approve) return 0 ;;
     mr-unapprove|mr-merge|mr-close|mr-auto-approve) return 0 ;;
     mr-reopen|pipeline-job-cancel) return 0 ;;
+    project-variable-set) return 0 ;;
   esac
   return 1
 }
@@ -12544,6 +12696,189 @@ cmd_protected_tags_set() {
   echo "[OK] protected-tags-set: tag '$tag_name' protected with create access $level_label ($create_level) on $project_path."
 }
 
+# Syntax:
+#   project-variable-set <project-path> [agent] --key <NAME>
+#     (--value <V> | --value-stdin | --value-env <VARNAME>)
+#     [--protected true|false] [--masked true|false] [--environment-scope <env>]
+#
+# Creates or updates a project CI/CD variable (POST /projects/:id/variables,
+# falling back to PUT /projects/:id/variables/:key when GitLab answers HTTP 400
+# "has already been taken" — upsert semantics; the taken path is reported).
+# Emma-only (see project_variable_set_parse_args). Fail-closed contract:
+#   * the value is validated against GitLab masking constraints BEFORE the API
+#     call when --masked true;
+#   * a secret value never rides argv: --masked true together with --value is
+#     refused before any request (#160);
+#   * only HTTP 2xx counts as write-attempted, transport failure fails closed,
+#     and acceptance is never verification: success is reported only after an
+#     independent read-back of GET /projects/:id/variables/:key;
+#   * output is value-free — no value, no raw response body, no token.
+# The durable identity audit (#254) records the attempt before the first API
+# call and the outcome after it.
+cmd_project_variable_set() {
+  local agent="emma" var_key="" var_value="" value_source="none" value_env_name=""
+  local protected="true" masked="false" env_scope=""
+  local seen_key=0 seen_value_source=0 seen_protected=0 seen_masked=0 seen_scope=0
+  project_variable_set_parse_args "$@" || return 1
+  # #254: the attempt record is written BEFORE the first API call and the
+  # outcome after it. The audit target carries the project path and variable
+  # key only — never the value, never the environment scope.
+  identity_audit_run "project-variable-set" "$agent" "${1:-} $var_key" cmd_project_variable_set_impl "$@"
+}
+
+cmd_project_variable_set_impl() {
+  emulate -L zsh
+  unsetopt xtrace
+  local agent="emma" var_key="" var_value="" value_source="none" value_env_name=""
+  local protected="true" masked="false" env_scope=""
+  local seen_key=0 seen_value_source=0 seen_protected=0 seen_masked=0 seen_scope=0
+  local project_path="${1:-}"
+  project_variable_set_parse_args "$@" || return 1
+
+  # Value transport: read offline, before any credential or API call.
+  local value=""
+  case "$value_source" in
+    argv)
+      # #160: argv transport is acceptable only for non-secret material; a
+      # masked (secret) value never rides argv (refused below).
+      echo "[WARN] project-variable-set: --value places the value in argv, which is visible in shell history and process listings (#160). Prefer --value-stdin or --value-env <VARNAME> for secret material." >&2
+      value="$var_value" ;;
+    stdin) value=$(cat) ;;
+    env)
+      value="${(P)value_env_name:-}"
+      if [[ -z "$value" ]]; then
+        echo "[ERROR] project-variable-set: environment variable $value_env_name is empty or unset. No request was sent." >&2
+        return 1
+      fi ;;
+  esac
+  if [[ -z "$value" ]]; then
+    echo "[ERROR] project-variable-set: the value source produced an empty value. No request was sent." >&2
+    return 1
+  fi
+
+  # Masking constraints are validated BEFORE any request (detectable offline).
+  if [[ "$masked" == true ]]; then
+    if [[ "$value_source" == argv ]]; then
+      echo "[ERROR] project-variable-set: --masked true rejects --value: secret values must not be passed via argv (#160); use --value-stdin or --value-env <VARNAME>. No request was sent." >&2
+      return 1
+    fi
+    ci_var_masking_check "$value" || return 1
+  fi
+
+  local pat
+  if ! pat=$(get_pat "$agent" 2>/dev/null) || [[ -z "$pat" ]]; then
+    echo "[ERROR] project-variable-set: no GitLab credential available; verify with setup." >&2
+    return 1
+  fi
+
+  local encoded_path encoded_key scope_filter=""
+  encoded_path=$(url_encode_path "$project_path")
+  encoded_key=$(url_encode_path_segment "$var_key")
+  if [[ -n "$env_scope" ]]; then
+    # Percent-encoded brackets keep curl's URL globbing out of the query
+    # string (same pattern as ci-variable-delete).
+    scope_filter="filter%5Benvironment_scope%5D=$(url_encode_query "$env_scope")"
+  fi
+  local var_endpoint="/projects/$encoded_path/variables/$encoded_key"
+  [[ -n "$scope_filter" ]] && var_endpoint+="?$scope_filter"
+
+  local payload
+  if ! payload=$(printf '%s' "$value" | ci_var_build_payload "$var_key" "$protected" "$masked" "$env_scope"); then
+    echo "[ERROR] project-variable-set: unable to build the request payload. No request was sent." >&2
+    return 1
+  fi
+
+  # Upsert: POST first; on GitLab's duplicate-key marker switch to PUT and
+  # name the path taken. Only 2xx counts as write-attempted.
+  local action path_taken
+  _API_STATUS=""; _API_RESPONSE=""; _API_HEADERS=""
+  if ! api_post "/projects/$encoded_path/variables" "$pat" "$payload" >/dev/null 2>&1; then
+    echo "[ERROR] project-variable-set: transport failure creating variable $var_key on $project_path (HTTP ${_API_STATUS:-none}); the request may have reached GitLab, so the outcome is unverified. Inspect authoritative state before retrying." >&2
+    return 1
+  fi
+  action="created"; path_taken="POST"
+  if [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
+    if [[ "$_API_STATUS" == 400 ]] && printf '%s' "$_API_RESPONSE" | grep -qi "has already been taken"; then
+      # Duplicate (key, environment_scope): switch to the update path.
+      _API_STATUS=""; _API_RESPONSE=""; _API_HEADERS=""
+      if ! api_put "$var_endpoint" "$pat" "$payload" >/dev/null 2>&1; then
+        echo "[ERROR] project-variable-set: transport failure updating variable $var_key on $project_path (HTTP ${_API_STATUS:-none}); the request may have reached GitLab, so the outcome is unverified. Inspect authoritative state before retrying." >&2
+        return 1
+      fi
+      if [[ "$_API_STATUS" == 400 ]] && printf '%s' "$_API_RESPONSE" | grep -qi "multiple variables"; then
+        echo "[ERROR] project-variable-set: multiple variables share key '$var_key' on $project_path; GitLab requires filter[environment_scope]. Re-run with --environment-scope to select one. No update performed." >&2
+        return 1
+      fi
+      if [[ "$_API_STATUS" != 200 && "$_API_STATUS" != 201 ]]; then
+        echo "[ERROR] project-variable-set write: HTTP ${_API_STATUS:-none} updating variable $var_key on $project_path; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
+        api_error_hint "$_API_STATUS" "$project_path"
+        return 1
+      fi
+      action="updated"; path_taken="PUT"
+    else
+      echo "[ERROR] project-variable-set write: HTTP ${_API_STATUS:-none} creating variable $var_key on $project_path; the write was attempted but NOT verified. Inspect authoritative GitLab state before retrying." >&2
+      api_error_hint "$_API_STATUS" "$project_path"
+      return 1
+    fi
+  fi
+
+  # Read-back: a write response is never verification; re-read and assert.
+  # Value-free: only the flags and the value LENGTH are ever printed.
+  _API_STATUS=""; _API_RESPONSE=""; _API_HEADERS=""
+  if ! api_get "$var_endpoint" "$pat" >/dev/null 2>&1 || [[ "$_API_STATUS" != 200 ]]; then
+    if [[ "$_API_STATUS" == 400 ]] && printf '%s' "$_API_RESPONSE" | grep -qi "multiple variables"; then
+      echo "[ERROR] project-variable-set read-back: multiple variables share key '$var_key' on $project_path; GitLab requires filter[environment_scope]. The write was attempted but NOT verified." >&2
+      return 1
+    fi
+    echo "[ERROR] project-variable-set read-back: HTTP ${_API_STATUS:-none} reading variable $var_key on $project_path; the write was attempted but NOT verified." >&2
+    api_error_hint "$_API_STATUS" "$project_path"
+    return 1
+  fi
+
+  local observed
+  if ! observed=$(printf '%s' "$_API_RESPONSE" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(2)
+if not isinstance(d, dict):
+    sys.exit(2)
+fields = ("key", "protected", "masked", "environment_scope", "value")
+if any(f not in d for f in fields):
+    sys.exit(3)
+value = d.get("value")
+vlen = len(value) if isinstance(value, str) else -1
+print(str(d.get("key")))
+print("true" if d.get("protected") is True else "false")
+print("true" if d.get("masked") is True else "false")
+print(str(d.get("environment_scope")))
+print(str(vlen))
+') || [[ -z "$observed" ]]; then
+    echo "[ERROR] project-variable-set read-back: malformed or ambiguous variable evidence for '$var_key' on $project_path; the write was attempted but NOT verified." >&2
+    return 1
+  fi
+
+  local obs_key obs_protected obs_masked obs_scope obs_vlen
+  obs_key=$(sed -n '1p' <<< "$observed")
+  obs_protected=$(sed -n '2p' <<< "$observed")
+  obs_masked=$(sed -n '3p' <<< "$observed")
+  obs_scope=$(sed -n '4p' <<< "$observed")
+  obs_vlen=$(sed -n '5p' <<< "$observed")
+
+  if [[ "$obs_key" != "$var_key" || "$obs_protected" != "$protected" ||
+        "$obs_masked" != "$masked" || "$obs_scope" != "${env_scope:-*}" ]] || [[ "$obs_vlen" == "-1" ]]; then
+    echo "[ERROR] project-variable-set read-back mismatch: requested key=$var_key protected=$protected masked=$masked environment_scope=${env_scope:-*}, observed key=$obs_key protected=$obs_protected masked=$obs_masked environment_scope=$obs_scope value=$([ "$obs_vlen" == "-1" ] && echo absent || echo present). The write was NOT verified." >&2
+    return 1
+  fi
+
+  print "[READBACK] project=$project_path"
+  print "[READBACK] key=$obs_key protected=$obs_protected masked=$obs_masked environment_scope=$obs_scope value: present (len $obs_vlen) (verified)"
+  echo "[OK] project-variable-set: variable $var_key $action on $project_path (protected=$protected masked=$masked environment_scope=${env_scope:-*}) (path: $path_taken, action: $action)."
+
+  return 0
+}
+
 # Collect every protected-tag entry into ONE JSON array written to <out_file>.
 # Follows GitLab's X-Next-Page up to a bounded 10 pages (1000 entries) and
 # fails closed rather than print a truncated list: a full page with no forward
@@ -14378,6 +14713,25 @@ COMMANDS:
       never any value material.
       Example: oelite-gitlab.sh ci-variable-delete oelite/helios/kortex ethan MY_KEY
 
+  project-variable-set <project-path> [agent] --key <NAME>
+      (--value <V> | --value-stdin | --value-env <VARNAME>)
+      [--protected true|false] [--masked true|false] [--environment-scope <env>]
+      Create or update a project CI/CD variable with upsert semantics: POST
+      /projects/:id/variables first, and on HTTP 400 "has already been taken"
+      PUT /projects/:id/variables/:key instead; the path taken is reported.
+      EMMA-ONLY: any other agent is refused before any request (zero network
+      calls). Output is value-free — key, protected, masked,
+      environment_scope and the action label (created|updated) are printed,
+      never the value or the raw response. A 2xx write is followed by an
+      independent read-back of GET /projects/:id/variables/:key that prints
+      key, protected, masked, environment_scope and value: present (len N)
+      (never the value); non-2xx or mismatch fails closed. --protected
+      defaults true, --masked defaults false; --masked true rejects --value
+      (argv leaks secrets) and a value shorter than 8 chars or outside
+      GitLab's masking charset is refused before the request (#160).
+      Example: printf '%s' "$COUNTER" | oelite-gitlab.sh project-variable-set oelite/helios/kortex emma --key EPOCH_COUNTER --value-stdin --protected true
+      Example: oelite-gitlab.sh project-variable-set oelite/helios/kortex emma --key FEATURE_FLAG --value 1 --masked false --environment-scope production
+
   runners <project-path> [<agent>]
       List runners visible to a project: id, status, shared flag, tags.
       READ-ONLY diagnosis for runner tag wiring (e.g. the 'kubernetes' tag).
@@ -14613,6 +14967,7 @@ case "$command" in
   protected-branch-code-owner) cmd_protected_branch_code_owner "$@" ;;
   protected-tags) cmd_protected_tags "$@" ;;
   protected-tags-set) cmd_protected_tags_set "$@" ;;
+  project-variable-set) cmd_project_variable_set "$@" ;;
   pipeline-must-succeed) cmd_pipeline_must_succeed "$@" ;;
   approvals-set)  cmd_approvals_set "$@" ;;
   project-permissions) cmd_project_permissions "$@" ;;
