@@ -258,38 +258,50 @@ help_out=$(zsh -c "source '$WRAPPER'; help" 2>/dev/null) || true
 # the env loader prints name-only [OK]/[ERROR] lines by design -- and the
 # test still fails exactly as before; this only makes the failure
 # self-reporting (#301 note 163937 ask 1).
-help_bytes=${#help_out}
-# #301: fire the diagnostic on BOTH observed failing shapes — (a) an empty or
-# short capture (the source dies before `help`), and (b) a LARGE but
-# incomplete capture (the 19.5.3-host signature: full-size help missing the
-# ci-variable sections — a content miss the size threshold cannot see). The
-# help text is a static heredoc with no credential material, so a bounded
-# fingerprint is safe to print.
+# `${#help_out}` counts CHARACTERS (the help text is multibyte), not bytes. The
+# two are reported separately so a future diagnostic is not misread as a short
+# capture: this file is ~47k chars / ~48k bytes.
+help_chars=${#help_out}
+# `wc -c` reads the whole capture to EOF, so it cannot SIGPIPE the writer under
+# `set -o pipefail`.
+help_bytes=$(print -rn -- "$help_out" | wc -c | tr -d '[:space:]')
+# #301: fire the diagnostic on both deceptive shapes — (a) an empty or short
+# capture (the source dies before `help`), and (b) a marker probe that came
+# back negative. The original probe used `printf ... | grep -q`, which under
+# `set -o pipefail` returns 141 (SIGPIPE) as soon as grep closes the pipe after
+# its first match; once the help grew (#315 branch-create section) the marker
+# sat far enough into the stream that printf was mid-write when grep exited, so
+# a PRESENT section was reported absent and the suite aborted. The probe below
+# is a zsh in-process substring match: it consumes the variable without a pipe
+# and cannot SIGPIPE. The assertion is unchanged — the marker must be present.
 help_has_ci=0
-printf '%s' "$help_out" | grep -q "ci-variable-set <project-path>" && help_has_ci=1
-if [ "$help_bytes" -lt 200 ] || [ "$help_has_ci" -eq 0 ]; then
-  echo "  [DIAG] #301: sourced help capture deficient ($help_bytes bytes, ci-variable section present=$help_has_ci) -- fingerprinting:"
+[[ "$help_out" == *"ci-variable-set <project-path>"* ]] && help_has_ci=1
+if [ "$help_chars" -lt 200 ] || [ "$help_has_ci" -eq 0 ]; then
+  echo "  [DIAG] #301: sourced help capture deficient (chars=$help_chars bytes=$help_bytes, ci-variable section present=$help_has_ci) -- fingerprinting:"
   diag_out=$(zsh -c "source '$WRAPPER'; help" 2>&1) || true
-  echo "    [DIAG] stdout bytes=$help_bytes stderr+stdout bytes=${#diag_out} diag-lines=$(printf '%s' "$diag_out" | wc -l | tr -d ' ')"
+  # Spool the capture to a file so no diagnostic reader can SIGPIPE a writer.
+  diag_file="$TMPROOT/diag-help.txt"
+  printf '%s\n' "$diag_out" > "$diag_file"
+  echo "    [DIAG] stderr+stdout chars=${#diag_out} bytes=$(wc -c < "$diag_file" | tr -d '[:space:]') diag-lines=$(wc -l < "$diag_file" | tr -d '[:space:]')"
   echo "    [DIAG] ci-variable-set marker in stderr+stdout capture: $(printf '%s' "$diag_out" | grep -c 'ci-variable-set <project-path>' || true)"
   echo "    [DIAG] first 6 lines of the stderr+stdout capture:"
-  printf '%s\n' "$diag_out" | head -6 | sed 's/^/      | /'
+  sed -n '1,6p' "$diag_file" | sed 's/^/      | /'
   echo "    [DIAG] last 4 lines of the stderr+stdout capture:"
-  printf '%s\n' "$diag_out" | tail -4 | sed 's/^/      | /'
+  tail -n 4 "$diag_file" | sed 's/^/      | /'
   echo "    [DIAG] option state: $(zsh -c 'setopt 2>/dev/null | grep -i functionargzero || echo functionargzero-unset-or-default')"
 fi
 
-if print -r -- "$help_out" | grep -q "ci-variable-set <project-path>"; then
+if [[ "$help_out" == *"ci-variable-set <project-path>"* ]]; then
   pass "help documents ci-variable-set"
 else
   fail "help missing ci-variable-set"
 fi
-if print -r -- "$help_out" | grep -q "ci-variable-delete <project-path>"; then
+if [[ "$help_out" == *"ci-variable-delete <project-path>"* ]]; then
   pass "help documents ci-variable-delete"
 else
   fail "help missing ci-variable-delete"
 fi
-if print -r -- "$help_out" | grep -q -- "--value <v>"; then
+if [[ "$help_out" == *"--value <v>"* ]]; then
   fail "help still advertises argv --value transport"
 else
   pass "help no longer documents argv --value transport"

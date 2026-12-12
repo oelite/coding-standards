@@ -12682,6 +12682,245 @@ print(json.dumps(payload))
   return 1
 }
 
+# ── #315: branch-create — create a repository branch without raw API ───────
+# Syntax:
+#   branch-create <project-path> <agent> <branch> --from <ref>
+#
+# Bootstraps the protected develop/uat/main branches of a project that inherited
+# group/instance protected-branch rules at creation (helios/nexus#169): a direct
+# push is refused ("use a merge request") and an MR cannot target a branch that
+# does not exist yet, so the branch must be created through the API before the
+# existing `protected-branches` verb can protect it.
+#
+# The branch is probed first with GET /projects/:id/repository/branches/:branch:
+# a 200 means it already exists, so the command refuses with an explicit
+# "already exists" diagnostic and sends NO POST. A 404 is the only status that
+# permits the create. The create is POST /projects/:id/repository/branches with
+# a JSON body {branch, ref}. A POST 400/409 whose body reports "already exists"
+# is also classified as already-exists (no success claimed). Permission denial,
+# transport failure and every other non-2xx fail closed and never claim success.
+# Output is value-free: the PAT travels only in the PRIVATE-TOKEN header set by
+# api_call and is never echoed; raw response bodies are never printed.
+
+# Local safety allowlist for a branch/ref name. The server still enforces the
+# full git-refname grammar; this only refuses path traversal (`..`), option
+# injection (leading `-`), shell metacharacters, `@{` and malformed shapes
+# before any request is sent.
+branch_create_valid_refname() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || return 1
+  [[ "$name" == -* ]] && return 1
+  [[ "$name" == /* || "$name" == */ ]] && return 1
+  [[ "$name" == *//* || "$name" == *..* ]] && return 1
+  [[ "$name" == *"@{"* ]] && return 1
+  [[ "$name" == *. || "$name" == *.lock ]] && return 1
+  [[ "$name" == *[^A-Za-z0-9_./-]* ]] && return 1
+  return 0
+}
+
+# Returns 0 = branch exists, 1 = absent (safe to create), 2 = fail closed.
+branch_create_probe() {
+  local project_path="$1" pat="$2" branch="$3" rc=0
+  local encoded_path encoded_branch
+  encoded_path=$(url_encode_path "$project_path")
+  encoded_branch=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$branch") || {
+    echo "[ERROR] branch-create: could not encode branch '$branch'; refusing (fail closed)." >&2
+    return 2
+  }
+  api_get "/projects/$encoded_path/repository/branches/$encoded_branch" "$pat" || rc=$?
+  if (( rc != 0 )); then
+    echo "[ERROR] branch-create: existence probe for branch '$branch' failed (transport error); refusing (fail closed)." >&2
+    return 2
+  fi
+  case "$_API_STATUS" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *)
+      echo "[ERROR] branch-create: existence probe for branch '$branch' failed (HTTP ${_API_STATUS:-unknown}); refusing (fail closed)." >&2
+      api_error_hint "$_API_STATUS" "$project_path"
+      return 2 ;;
+  esac
+}
+
+# Prints "yes" when a POST create-error body reports the branch already exists.
+branch_create_response_is_exists() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+low = raw.lower()
+if "already exists" in low or "already been taken" in low:
+    print("yes"); sys.exit(0)
+try:
+    data = json.loads(raw)
+except Exception:
+    print("no"); sys.exit(0)
+
+def texts(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            for text in texts(item):
+                yield text
+    elif isinstance(value, dict):
+        for item in value.values():
+            for text in texts(item):
+                yield text
+
+msg = data.get("message") if isinstance(data, dict) else None
+for text in texts(msg):
+    low = text.lower()
+    if "already exists" in low or "already been taken" in low:
+        print("yes"); sys.exit(0)
+print("no")
+'
+}
+
+# Prints "<name>\t<short-sha>" from a 200/201 create response.
+branch_create_parse_result() {
+  python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "null")
+except (ValueError, TypeError):
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+name = data.get("name")
+commit = data.get("commit")
+short = ""
+if isinstance(commit, dict):
+    short = commit.get("short_id") or ""
+    if not short:
+        full = commit.get("id")
+        short = full[:8] if isinstance(full, str) else ""
+if not isinstance(name, str) or not name:
+    sys.exit(2)
+print(name + "\t" + short)
+'
+}
+
+cmd_branch_create() {
+  if (( $# < 3 )); then
+    echo "[ERROR] Usage: branch-create <project-path> <agent> <branch> --from <ref>" >&2
+    return 1
+  fi
+  local project_path="$1" agent="$2" branch="$3"
+  shift 3
+
+  local from_ref=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --from)
+        if (( $# < 2 )) || [[ "$2" == --* ]]; then
+          echo "[ERROR] branch-create: --from requires a value." >&2; return 1
+        fi
+        from_ref="$2"; shift 2 ;;
+      *)
+        echo "[ERROR] Unknown branch-create option: $1. See help." >&2; return 1 ;;
+    esac
+  done
+
+  validate_agent "$agent" || return 1
+
+  if [[ -z "$from_ref" ]]; then
+    echo "[ERROR] branch-create: --from <ref> is required (e.g. --from develop)." >&2
+    return 1
+  fi
+
+  # Project path: namespaced, no traversal, safe characters only.
+  if [[ -z "$project_path" || "$project_path" == /* || "$project_path" == */ ||
+        "$project_path" == *//* || "$project_path" == *..* ||
+        "$project_path" == *[^A-Za-z0-9_./-]* ]]; then
+    echo "[ERROR] branch-create: invalid project path '$project_path' (expected e.g. oelite/helios/nexus-dashboard)." >&2
+    return 1
+  fi
+
+  if ! branch_create_valid_refname "$branch"; then
+    echo "[ERROR] branch-create: invalid branch name '$branch' (no traversal, no leading '-', safe characters only)." >&2
+    return 1
+  fi
+  if ! branch_create_valid_refname "$from_ref"; then
+    echo "[ERROR] branch-create: invalid --from ref '$from_ref' (no traversal, no leading '-', safe characters only)." >&2
+    return 1
+  fi
+
+  local pat
+  pat=$(get_pat "$agent")
+  if [[ -z "$pat" ]]; then
+    echo "[ERROR] branch-create: no PAT available for '$agent'; run setup. No request sent." >&2
+    return 1
+  fi
+
+  # 1. Refuse before any write when the branch already exists.
+  local probe=0
+  branch_create_probe "$project_path" "$pat" "$branch" || probe=$?
+  if (( probe == 0 )); then
+    echo "[ERROR] branch-create: branch '$branch' already exists on '$project_path'; refusing to create and making no changes." >&2
+    return 1
+  fi
+  if (( probe == 2 )); then
+    return 1
+  fi
+
+  # 2. Create the branch from <ref>.
+  local encoded_path data
+  encoded_path=$(url_encode_path "$project_path")
+  data=$(python3 -c '
+import json, sys
+branch, ref = sys.argv[1:3]
+print(json.dumps({"branch": branch, "ref": ref}))
+' "$branch" "$from_ref") || {
+    echo "[ERROR] branch-create: failed to build the create payload; no request sent." >&2
+    return 1
+  }
+
+  local create_rc=0
+  api_post "/projects/$encoded_path/repository/branches" "$pat" "$data" || create_rc=$?
+
+  if (( create_rc == 0 )); then
+    case "$_API_STATUS" in
+      200|201)
+        local parsed="" result_name="" short_sha=""
+        parsed=$(printf '%s' "$_API_RESPONSE" | branch_create_parse_result) || parsed=""
+        if [[ -n "$parsed" ]]; then
+          result_name="${parsed%%$'\t'*}"
+          short_sha="${parsed#*$'\t'}"
+        fi
+        [[ -z "$result_name" ]] && result_name="$branch"
+        echo "[OK] Branch created: $result_name"
+        echo "  Project: $project_path"
+        echo "  From:    $from_ref"
+        echo "  Commit:  ${short_sha:-(not returned)}"
+        return 0 ;;
+    esac
+  fi
+
+  # 3. Classify failure without ever echoing the raw body or the credential.
+  local exists_flag="no"
+  exists_flag=$(branch_create_response_is_exists "${_API_RESPONSE:-}") || exists_flag="no"
+  [[ -n "$exists_flag" ]] || exists_flag="no"
+  if [[ "$exists_flag" == "yes" ]]; then
+    echo "[ERROR] branch-create: branch '$branch' already exists on '$project_path' (GitLab rejected the create); refusing and claiming no success." >&2
+    return 1
+  fi
+
+  if (( create_rc != 0 )); then
+    echo "[ERROR] branch-create: failed to create branch '$branch' on '$project_path' (transport failure); no success claimed." >&2
+    return 1
+  fi
+
+  echo "[ERROR] branch-create: failed to create branch '$branch' on '$project_path' (HTTP ${_API_STATUS:-unknown}); no success claimed." >&2
+  api_error_hint "$_API_STATUS" "$project_path"
+  case "$_API_STATUS" in
+    401|403)
+      echo "[ERROR] branch-create: the '$agent' PAT lacks permission to create branches on '$project_path' (fail closed; no branch created)." >&2 ;;
+    404)
+      echo "[ERROR] branch-create: project '$project_path' or ref '$from_ref' was not found (HTTP 404); no branch created." >&2 ;;
+  esac
+  return 1
+}
+
 cmd_protected_branches() {
   local project_path="${1:-}"
   local agent="${2:-}"
@@ -14842,6 +15081,21 @@ COMMANDS:
       Example: oelite-gitlab.sh project-create oelite/helios ethan nexus-dashboard \\
         --name "Nexus Dashboard" --description "Helios app" --visibility private
 
+  branch-create <project-path> <agent> <branch> --from <ref>
+      Create a repository branch from <ref> (POST /projects/:id/repository/branches)
+      without raw API calls. Needed when a new project inherits protected
+      develop/uat/main rules at creation: a direct push is refused and an MR
+      cannot target a branch that does not exist yet.
+      The branch is probed with GET /projects/:id/repository/branches/:branch
+      first: an existing branch is refused with an explicit "already exists"
+      diagnostic and NO write is sent. A POST 400/409 "already exists" is also
+      refused. Permission denial, transport failure or any other non-2xx fails
+      closed and never claims success. Output is value-free (branch, ref and
+      short commit SHA only; the PAT and raw response are never echoed).
+      After creation use protected-branches to protect the new branch.
+      Example: oelite-gitlab.sh branch-create oelite/helios/nexus-dashboard ethan \\
+        develop --from main
+
   protected-branches <project-path> <agent>
       List protected branches (read-only diagnosis).
 
@@ -15216,6 +15470,7 @@ case "$command" in
   pipeline-list)  cmd_pipeline_list "$@" ;;
   job-token-allowlist-add) cmd_job_token_allowlist_add "$@" ;;
   project-create) cmd_project_create "$@" ;;
+  branch-create)  cmd_branch_create "$@" ;;
   protected-branches) cmd_protected_branches "$@" ;;
   protected-branch-show) cmd_protected_branch_show "$@" ;;
   protected-branch-code-owner) cmd_protected_branch_code_owner "$@" ;;

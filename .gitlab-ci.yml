@@ -283,6 +283,7 @@ scripts-regression:
     - zsh scripts/tests/test-mr-upload.sh
     - zsh scripts/tests/test-protected-tags.sh
     - zsh scripts/tests/test-project-create.sh
+    - zsh scripts/tests/test-branch-create.sh
     - zsh scripts/tests/test-project-approvals-set.sh
     - zsh scripts/tests/test-pipeline-jobs-fail-closed.sh
     - zsh scripts/tests/test-worktree-identity-guard.sh
