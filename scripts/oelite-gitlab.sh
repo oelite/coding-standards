@@ -12443,6 +12443,245 @@ print(json.dumps(match) if match is not None else "")
   echo "[OK] code_owner_approval_required=$state set on $project_path protected branch $branch"
 }
 
+# ── #237: project-create — create a GitLab project under a group ───────────
+# Syntax:
+#   project-create <group-path> <agent> <project-slug> \
+#     [--name <display>] [--description <text>] [--visibility private] \
+#     [--allow-outside-oelite]
+#
+# Creates a project under <group-path> via POST /projects. The namespace id is
+# resolved first with GET /groups/:id (URL-encoded group path); the target is
+# then probed with GET /projects/:id so an existing project is refused with an
+# explicit "already exists" diagnostic and NO POST is sent. Non-2xx responses
+# (permission denied, transport failure, malformed evidence) fail closed and
+# never claim success. Output is value-free: the PAT is sent only as a
+# PRIVATE-TOKEN header by api_call and is never echoed; raw response bodies are
+# never printed. After creation, the existing `protected-branches` verb is the
+# sanctioned way to protect develop/uat/main — no new settings surface here.
+#
+# A group path outside the `oelite/` hierarchy is refused unless the caller
+# acknowledges the namespace explicitly with --allow-outside-oelite.
+project_create_group_id() {
+  local group_path="$1" pat="$2" rc=0 ns_id
+  local encoded
+  encoded=$(url_encode_path "$group_path")
+  api_get "/groups/$encoded" "$pat" || rc=$?
+  if (( rc != 0 )) || [[ "$_API_STATUS" != "200" ]]; then
+    echo "[ERROR] project-create: cannot resolve group '$group_path' (HTTP ${_API_STATUS:-unknown}); refusing (fail closed)." >&2
+    api_error_hint "${_API_STATUS:-}" "$group_path"
+    return 1
+  fi
+  ns_id=$(printf '%s' "$_API_RESPONSE" | json_get "id" "")
+  if ! is_uint "$ns_id"; then
+    echo "[ERROR] project-create: group '$group_path' resolved without a usable id (malformed evidence); refusing (fail closed)." >&2
+    return 1
+  fi
+  print -r -- "$ns_id"
+}
+
+# Returns 0 = project exists, 1 = absent (safe to create), 2 = fail closed.
+project_create_probe() {
+  local full_path="$1" pat="$2" rc=0
+  local encoded
+  encoded=$(url_encode_path "$full_path")
+  api_get "/projects/$encoded" "$pat" || rc=$?
+  if (( rc != 0 )); then
+    echo "[ERROR] project-create: existence probe for '$full_path' failed (transport error); refusing (fail closed)." >&2
+    return 2
+  fi
+  case "$_API_STATUS" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *)
+      echo "[ERROR] project-create: existence probe for '$full_path' failed (HTTP ${_API_STATUS:-unknown}); refusing (fail closed)." >&2
+      api_error_hint "$_API_STATUS" "$full_path"
+      return 2 ;;
+  esac
+}
+
+# Prints "yes" when a GitLab create-error body reports the path was already
+# taken; "no" otherwise. Never echoes the body.
+project_create_response_is_exists() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+if "already been taken" in raw.lower():
+    print("yes"); sys.exit(0)
+try:
+    data = json.loads(raw)
+except Exception:
+    print("no"); sys.exit(0)
+
+def texts(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            for text in texts(item):
+                yield text
+    elif isinstance(value, dict):
+        for item in value.values():
+            for text in texts(item):
+                yield text
+
+msg = data.get("message") if isinstance(data, dict) else None
+for text in texts(msg):
+    low = text.lower()
+    if "already" in low and "taken" in low:
+        print("yes"); sys.exit(0)
+print("no")
+'
+}
+
+cmd_project_create() {
+  if (( $# < 3 )); then
+    echo "[ERROR] Usage: project-create <group-path> <agent> <project-slug> [--name <display>] [--description <text>] [--visibility private]" >&2
+    return 1
+  fi
+  local group_path="$1" agent="$2" slug="$3"
+  shift 3
+
+  local display_name="" description="" visibility="private" allow_outside=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --name)
+        if (( $# < 2 )) || [[ "$2" == --* ]]; then
+          echo "[ERROR] project-create: --name requires a value." >&2; return 1
+        fi
+        display_name="$2"; shift 2 ;;
+      --description)
+        if (( $# < 2 )); then
+          echo "[ERROR] project-create: --description requires a value." >&2; return 1
+        fi
+        description="$2"; shift 2 ;;
+      --visibility)
+        if (( $# < 2 )) || [[ "$2" == --* ]]; then
+          echo "[ERROR] project-create: --visibility requires a value." >&2; return 1
+        fi
+        visibility="$2"; shift 2 ;;
+      --allow-outside-oelite)
+        allow_outside=1; shift ;;
+      *)
+        echo "[ERROR] Unknown project-create option: $1. See help." >&2; return 1 ;;
+    esac
+  done
+
+  validate_agent "$agent" || return 1
+
+  [[ -z "$display_name" ]] && display_name="$slug"
+
+  case "$visibility" in
+    private|internal|public) ;;
+    *) echo "[ERROR] project-create: --visibility must be one of private, internal, public." >&2; return 1 ;;
+  esac
+
+  # Group path: namespaced, no traversal, safe characters only.
+  if [[ -z "$group_path" || "$group_path" == /* || "$group_path" == */ ||
+        "$group_path" == *//* || "$group_path" == *..* ||
+        "$group_path" == *[^A-Za-z0-9_./-]* ]]; then
+    echo "[ERROR] project-create: invalid group path '$group_path' (expected e.g. oelite/helios)." >&2
+    return 1
+  fi
+
+  # Project slug: a single safe path segment.
+  if [[ -z "$slug" || "$slug" == */* || "$slug" == *[^A-Za-z0-9._-]* ]]; then
+    echo "[ERROR] project-create: invalid project slug '$slug' (one segment: letters, digits, '.', '_', '-')." >&2
+    return 1
+  fi
+  case "$slug" in
+    -*) echo "[ERROR] project-create: project slug must not start with '-'." >&2; return 1 ;;
+    .|..) echo "[ERROR] project-create: invalid project slug '$slug'." >&2; return 1 ;;
+    .*) echo "[ERROR] project-create: project slug must not start with '.'." >&2; return 1 ;;
+  esac
+
+  # Hierarchy guard: only oelite/* by default.
+  local oelite_ok=0
+  case "$group_path" in
+    oelite|oelite/*) oelite_ok=1 ;;
+  esac
+  if (( oelite_ok == 0 && allow_outside == 0 )); then
+    echo "[ERROR] project-create: '$group_path' is outside the oelite/ group hierarchy; no project created." >&2
+    echo "        Re-run with --allow-outside-oelite to create outside oelite/ (explicit namespace acknowledgement)." >&2
+    return 1
+  fi
+
+  local pat
+  pat=$(get_pat "$agent")
+  if [[ -z "$pat" ]]; then
+    echo "[ERROR] project-create: no PAT available for '$agent'; run setup. No request sent." >&2
+    return 1
+  fi
+
+  local full_path="${group_path}/${slug}"
+
+  # 1. Resolve the namespace (group) id before any write.
+  local ns_id
+  if ! ns_id=$(project_create_group_id "$group_path" "$pat"); then
+    return 1
+  fi
+
+  # 2. Refuse before any write when the project already exists.
+  local probe=0
+  project_create_probe "$full_path" "$pat" || probe=$?
+  if (( probe == 0 )); then
+    echo "[ERROR] project-create: project '$full_path' already exists; refusing to create and making no changes." >&2
+    return 1
+  fi
+  if (( probe == 2 )); then
+    return 1
+  fi
+
+  # 3. Create the project.
+  local data
+  data=$(python3 -c '
+import json, sys
+name, path, ns, vis, desc = sys.argv[1:6]
+payload = {"name": name, "path": path, "namespace_id": int(ns), "visibility": vis}
+if desc:
+    payload["description"] = desc
+print(json.dumps(payload))
+' "$display_name" "$slug" "$ns_id" "$visibility" "$description") || {
+    echo "[ERROR] project-create: failed to build the create payload; no request sent." >&2
+    return 1
+  }
+
+  local create_rc=0
+  api_post "/projects" "$pat" "$data" || create_rc=$?
+
+  if (( create_rc == 0 )); then
+    case "$_API_STATUS" in
+      200|201)
+        local proj_path proj_url
+        proj_path=$(printf '%s' "$_API_RESPONSE" | json_get "path_with_namespace" "")
+        proj_url=$(printf '%s' "$_API_RESPONSE" | json_get "web_url" "")
+        [[ -z "$proj_path" ]] && proj_path="$full_path"
+        echo "[OK] Project created by $agent"
+        echo "  Path:       $proj_path"
+        echo "  URL:        ${proj_url:-(web URL not returned)}"
+        echo "  Visibility: $visibility"
+        echo "  Next:       oelite-gitlab.sh protected-branches $proj_path $agent"
+        return 0 ;;
+    esac
+  fi
+
+  # Classify failure without ever echoing the raw body or the credential.
+  local exists_flag="no"
+  exists_flag=$(project_create_response_is_exists "${_API_RESPONSE:-}") || exists_flag="no"
+  [[ -n "$exists_flag" ]] || exists_flag="no"
+  if [[ "$exists_flag" == "yes" ]]; then
+    echo "[ERROR] project-create: project '$full_path' already exists (GitLab rejected the create); refusing and claiming no success." >&2
+    return 1
+  fi
+
+  echo "[ERROR] project-create: failed to create '$full_path' (HTTP ${_API_STATUS:-unknown}); no success claimed." >&2
+  api_error_hint "$_API_STATUS" "$group_path"
+  case "$_API_STATUS" in
+    401|403)
+      echo "[ERROR] project-create: the '$agent' PAT lacks permission to create projects in '$group_path' (fail closed; no project created)." >&2 ;;
+  esac
+  return 1
+}
+
 cmd_protected_branches() {
   local project_path="${1:-}"
   local agent="${2:-}"
@@ -14589,6 +14828,20 @@ COMMANDS:
   job-token-allowlist-add <project-path> <agent> <target-project>
       Add a target project to the source project's inbound CI_JOB_TOKEN allowlist.
 
+  project-create <group-path> <agent> <project-slug> [--name <display>] [--description <text>] [--visibility private]
+      Create a new GitLab project under <group-path> (POST /projects) without
+      raw API calls. The namespace is resolved via GET /groups/:id first, then
+      GET /projects/:id is probed so an existing project is refused with an
+      explicit "already exists" diagnostic and NO write is sent. Permission
+      denial, transport failure or malformed evidence fails closed and never
+      claims success. Output is value-free (path + web URL only; the PAT and
+      raw response are never echoed). Outside the oelite/ hierarchy requires
+      --allow-outside-oelite. After creation use protected-branches to protect
+      develop/uat/main (no new settings surface here).
+      Example: oelite-gitlab.sh project-create oelite/helios ethan nexus-dashboard
+      Example: oelite-gitlab.sh project-create oelite/helios ethan nexus-dashboard \\
+        --name "Nexus Dashboard" --description "Helios app" --visibility private
+
   protected-branches <project-path> <agent>
       List protected branches (read-only diagnosis).
 
@@ -14962,6 +15215,7 @@ case "$command" in
   mr-notes)       cmd_mr_notes "$@" ;;
   pipeline-list)  cmd_pipeline_list "$@" ;;
   job-token-allowlist-add) cmd_job_token_allowlist_add "$@" ;;
+  project-create) cmd_project_create "$@" ;;
   protected-branches) cmd_protected_branches "$@" ;;
   protected-branch-show) cmd_protected_branch_show "$@" ;;
   protected-branch-code-owner) cmd_protected_branch_code_owner "$@" ;;
