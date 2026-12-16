@@ -41,6 +41,8 @@ Full normative text is in doc 20. Non-negotiables to apply during design/impleme
 - [ ] Failed activation leaves account fully sandbox (test exists); transition is additive (meters/history preserved)
 - [ ] Ceremony requires both factors; activation tokens single-use ≤ 10 min; no secret material in URLs
 - [ ] Checklist is config with fail-closed startup validation; `m2m.account.mode_changed` webhook signed and fired on flip
-- [ ] Velocity metrics + farm-detection scan job + quarantine + appeal path live with dashboard wiring
+- [ ] Velocity metrics + farm-detection scan job + quarantine + appeal path live with dashboard wiring (incl. per-ASN default)
+- [ ] Fleet admission budgets configured fail-closed; shaped saturation never degrades Live; sandbox capacity isolation configured (doc 20 §7.4)
+- [ ] Zero-activity TTL configured (shortens only, never lengthens the 14d/30d clamp)
 - [ ] OpenAPI documents mode enum, checklist types, statusUrl states, error registry; conformance suites pass
 - [ ] Marcus (architecture) + Maya (security) sign-off recorded on the platform's adoption issue/MR
