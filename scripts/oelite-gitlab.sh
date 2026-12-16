@@ -3360,17 +3360,38 @@ except (ValueError, RecursionError):
   return 1
 }
 
+# _strip_origin_userinfo — remove credential userinfo from an HTTPS remote URL's
+# AUTHORITY only (https://userinfo@host/rest), never from an @ in the path.
+# Clean URLs and non-HTTPS URLs are returned unchanged. Never echoes the URL.
+_strip_origin_userinfo() {
+  local url="$1" rest authority host tail
+  case "$url" in
+    https://*@*) ;;
+    *) print -r -- "$url"; return 0 ;;
+  esac
+  rest="${url#https://}"        # userinfo@host/path...
+  authority="${rest%%/*}"       # userinfo@host
+  case "$authority" in
+    *@*) ;;
+    *) print -r -- "$url"; return 0 ;;   # @ only appears in the path — unchanged
+  esac
+  host="${authority##*@}"
+  [[ -n "$host" ]] || { print -r -- "$url"; return 0; }
+  tail="${rest#"$authority"}"   # starts with "/" or is empty
+  print -r -- "https://${host}${tail}"
+}
+
 cleanup_reviewed_local_branch() {
   local root="$1" wt_id="$2" iid="$3" sha="$4"
   local wt_path="$root/.worktrees/$wt_id" origin project branch ref pat endpoint project_id confirmed_sha worktrees
   origin=$(git -C "$root" remote get-url origin) || return 1
-  # #310: an authenticated HTTPS remote embeds credential userinfo
+  # #310/#311: an authenticated HTTPS remote embeds credential userinfo
   # (https://user:token@host/group/project.git). Strip it defensively so the
   # host-prefix match below binds exactly like a clean remote. The URL is
   # never echoed, and a URL that still does not bind stays fail-closed.
-  case "$origin" in
-    https://*@*) origin="https://${origin##*@}" ;;
-  esac
+  # #311: strip userinfo from the AUTHORITY ONLY (scheme://userinfo@host) —
+  # an @ that appears later in the path is part of the path, never userinfo.
+  origin=$(_strip_origin_userinfo "$origin")
   case "$origin" in
     "$OELITE_GITLAB_HOST/"*) project=${origin#"$OELITE_GITLAB_HOST/"} ;;
     git@${OELITE_GITLAB_HOST#https://}:*) project=${origin#*:} ;;
