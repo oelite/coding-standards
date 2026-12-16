@@ -7011,8 +7011,7 @@ cmd_pipelines() {
   encoded_path=$(url_encode_path "$project_path")
   pat=$(get_pat "emma")
   url="/projects/$encoded_path/pipelines?per_page=$per_page&order_by=id&sort=desc"
-  if [[ -n "$ref" ]]; then url="$url&ref=$(printf '%s' "$ref" | sed -e 's/[^a-zA-Z0-9._~-]/\x0/g' | while IFS= read -rd '' seg; do printf '%s' "$seg"; done || true)";
-  fi
+  if [[ -n "$ref" ]]; then url="$url&ref=$(url_encode_query "$ref")"; fi
 
   api_get "$url" "$pat"
   if [[ "$_API_STATUS" != "200" ]]; then
