@@ -2,7 +2,7 @@
 
 **Document ID**: OELITE-ENG-SLM-001
 **Status**: Active (since 2026-11-11)
-**Version**: 1.0
+**Version**: 1.1
 **Owner**: Marcus (architecture), Maya (security), Ethan (infrastructure), Isabella (requirements authority)
 **Source issue**: coding-standards #139 · Definitive product spec: `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (general, v2.0.0-draft — ALL public-API applications); M2M instance: `docs/specs/M2M-SANDBOX-LIVE-MODEL.md` (v1.0.0-draft, MR !151) · Parent epic: origin-auth #1832 (rulings 95677 Marcus / 95710 Maya)
 **Related**: `19-M2M-INTEGRATION-STANDARD.md` (doc 19 — identity, isolation, provisioning, audit), `agents/skills/m2m-product-standard/SKILL.md`, `agents/skills/sandbox-live-mode-standard/SKILL.md`, `agents/skills/cross-service-integration-pattern/SKILL.md` (XIP-1), `18-DYNAMIC-PEER-CREDENTIALS.md` (TTL clamp pattern), `16-SHARED-LOCAL-INFRASTRUCTURE.md`
@@ -113,6 +113,8 @@ On **every request** (not frontend visibility, client flags, agent instructions,
 2. Check: scope ∈ mode allowlist · quota remaining > 0 (atomic reserve) · rate budget not breached.
 3. Breach → fail-closed rejection with the canonical error codes (§6.4). Never silently degrade, never serve partial results outside the ceiling.
 
+**Burst-shape requirement (agent-traffic profile).** Sandbox quotas and rate budgets MUST be **token-bucket shaped**: a small config-declared burst allowance over a sustained floor — never a single flat counter that an exploratory AI agent can exhaust in one burst. Rationale: agent traffic is bursty and probing-heavy; a flat quota incentivizes quota-exhaust-then-re-enroll churn (re-enrollment churn is itself an abuse vector — farm detection §7.2 and the velocity caps §7.1 still apply to it). The bucket shape is per-provider config evaluated by the same shared services (invariant 5); it MUST NOT lengthen the daily quota total, only distribute it.
+
 ### 3.3 The five mandatory bypass tests (standard DoD)
 
 Maya's adjudication (95710 §1(d)) is **generalized as the Definition of Done for any platform adopting the two-mode model**. All five are required, named, and integration-tested:
@@ -155,6 +157,7 @@ The abuse-hygiene timer for unverified sandbox accounts follows the doc-18 dynam
 - **Startup guard**: a configured value above the hard max, or ≤ 0, or **absent**, refuses to start (fail-closed) — naming the config key, the value, and the clamp bound. The clamp is applied to the effective value used by the revoke-timer job, so a misconfiguration can never silently extend account lifetimes.
 - The timer is **mandatory**: it is not config-flippable-off without Marcus + Maya sign-off (condition (i), ruling 95681 — structural, per this clamp).
 - Expiry → auto-REVOKE (never delete): credentials revoked with token-propagation (§3.3 test 4), tombstone retained, full `m2m.enrollment.*` audit naming the enrollment actor, IP, and fingerprint.
+- **Zero-activity fast expiry (additive, never lengthens)**: an enrollment that has made **zero successful authenticated API calls** MAY expire on a shortened effective TTL — config `M2m:Enrollment:ZeroActivityTtl`, default **72h**. Constraints: the effective TTL MUST be ≤ the account's `UnverifiedTtl` (it may only SHORTEN a lifetime, never extend one — the ratified 14d/30d clamp, mandatory timer and disposable-domain 48h path are unchanged); the first successful authenticated sandbox call reverts the account to the standard `UnverifiedTtl` timer; a configured value MUST be > 0 and ≤ the account's `UnverifiedTtl` (an out-of-bounds value refuses to start, same clamp guard; absent/unset means the optional control is off and the standard timer applies). Expiry path is identical: revoke with token-propagation, tombstone, audit. Junk registrations therefore cost bounded hours, not bounded weeks.
 - Challenge (PoW/CAPTCHA) difficulty has a documented config minimum calibrated to ~≥1 s attacker CPU per solution; **it cannot be disabled by config** — it may only be strengthened without Marcus+Maya sign-off.
 
 ---
@@ -251,7 +254,7 @@ Every adopting platform emits the registration/enrollment velocity metrics to it
 | Per email address (alias-normalized: plus-addressing, dot-tricks, known alias domains normalized BEFORE counting) | ≤ 3 |
 | Per TLS/HTTP fingerprint | ≤ 10/day |
 | Per /24 | ≤ 40/day |
-| Per ASN · per email-domain | provider-set, config-enforced |
+| Per ASN | ≤ 200/day (default) · per email-domain: provider-set, config-enforced |
 
 Breach → fail-closed `429` + `Retry-After` + `m2m.security.risk_detected` audit. Detection applied at enrollment AND re-evaluated at escalation (an account whose email domain is later classified disposable is re-flagged before any tier upgrade processes).
 
@@ -268,6 +271,16 @@ Breach → fail-closed `429` + `Retry-After` + `m2m.security.risk_detected` audi
 - Dashboards/alerts per doc 19 §10.3 extended with: enrollment rate, sandbox-activation conversion, checklist completion/failure rates, unverified-TTL expiry rate, quarantine rate, farm-signal detections, per-mode quota saturation, mode-flip latency.
 - Alert wiring is release DoD (condition (ii), ruling 95681) — defined metrics with no dashboard/alert are an incomplete adoption.
 
+### 7.4 Aggregate fleet admission control and capacity isolation (additive, success-driven saturation)
+
+Per-account ceilings (§2.1) bound one tenant; they do not bound the **aggregate sandbox fleet** created by an open agent funnel. A *successful* funnel can saturate the platform with legitimate enrollments (success-driven DDoS), not only a malicious one. This section adds the fleet-level bulkhead — additive to, and never weakening, the per-account ceilings, velocity caps, TTL clamp or challenge posture.
+
+- **Fleet budgets (mandatory config, fail-closed on absent).** Every adopting platform MUST configure aggregate sandbox-tier budgets: (a) a maximum count of live sandbox accounts/enrollments (`M2m:Capacity:MaxSandboxAccounts`); (b) a global sandbox-tier request budget per minute across all sandbox principals (`M2m:Capacity:SandboxRequestsPerMinute`). Both are provider config evaluated by shared services (invariant 5); absent/zero config refuses to start under the existing fail-closed config guard.
+- **Shaped saturation, never silent, never cross-tier.** On fleet-budget breach the platform sheds sandbox load in priority order: (1) reject **new** enrollment/enrollment-client creation first with a constant-response `429` + `Retry-After` and the canonical code (`SANDBOX_MODE_LIMIT` or `RATE_LIMIT_EXCEEDED`, §6.4 — never a distinguishing oracle); (2) only if still saturated, throttle existing sandbox principals with `429` + `Retry-After`. Existing **Live** principals MUST NOT be degraded by sandbox-fleet saturation. Saturation emits `m2m.security.risk_detected` with reason code `sandbox_fleet_capacity` (constant external message).
+- **Capacity isolation (SHOULD).** Sandbox workloads SHOULD be placed on a lower resource class or dedicated pool (per-provider config, real resources — zero-mock unchanged) so sandbox fleet traffic cannot contend with Live production capacity. This is the "separate room" complement to the per-account "small ceiling" controls.
+- **Economic relief valve (design intent, not a normative billing rule).** The primary long-run capacity relief is graduation: serious usage crosses the Live activation ceremony and paid entitlement (commercial terms are provider policy — assessment OELITE-ARCH-ASSESS-121 D-4, not re-litigated here). Platform dashboards MUST expose sandbox-fleet saturation alongside Live conversion so the funnel can be tuned.
+- **Metrics:** `enrollment_fleet_saturation` (current/warn/max), `sandbox_tier_requests_per_minute`, `fleet_rejections_total` (by reason), `cold_account_expiries_total`.
+
 ---
 
 ## 8. Testing and Conformance (extends doc 19 §14 + doc 14)
@@ -276,9 +289,10 @@ Minimum automated suites for any adopting platform (integration tests against th
 
 | Suite | Minimum verification |
 |---|---|
-| Enrollment | open call → immediate sandbox credentials; challenge enforced and non-disableable; velocity caps fire; idempotent replay strips secrets and mints nothing new |
-| Sandbox ceilings | all five bypass tests (§3.3); quota atomicity under concurrency; scope allowlist enforcement at data layer |
-| TTL timer | clamp guard (refuses > 30d / ≤ 0 / absent); expiry revokes with token-propagation (§3.3 test 4); tombstone + audit; disposable-domain shortened TTL |
+| Enrollment | open call → immediate sandbox credentials; challenge enforced and non-disableable; velocity caps fire (incl. per-ASN default); idempotent replay strips secrets and mints nothing new |
+| Sandbox ceilings | all five bypass tests (§3.3); quota atomicity under concurrency; scope allowlist enforcement at data layer; burst-token-bucket shape honored (burst floor + sustained refill) |
+| Fleet admission (§7.4) | fleet-budget saturation rejects new enrollments with shaped constant-response `429` + `Retry-After` and emits `sandbox_fleet_capacity`; existing Live principals unaffected; fail-closed startup on absent fleet-budget config |
+| TTL timer | clamp guard (refuses > 30d / ≤ 0 / absent); expiry revokes with token-propagation (§3.3 test 4); tombstone + audit; disposable-domain shortened TTL; zero-activity shortened TTL (default 72h, never lengthens; first successful call reverts to standard timer) |
 | Activation ceremony | two-factor sequence required; activation-token single-use + ≤ 10 min; no secret material in URLs; secret-replacement revokes outstanding secrets; failed/abandoned activation leaves account fully sandbox (invariant 4) |
 | Checklist | config-driven evaluation; fail-closed startup on malformed checklist; item immutability; re-verification items honored; mode flip emits `m2m.account.mode_changed` webhook (signed, constant-time verify) |
 | Transition | additive transition preserves state/history/credentials/meters; never-delete reconciliation on failed transition job; downgrade restricts capabilities not whole account |
@@ -303,7 +317,8 @@ Mirror of the m2m-product-standard skill checklist. A platform is two-mode compl
 - [ ] **Checklist as CONFIG**: per-provider content; fail-closed startup validation; evaluation service; item immutability (§5.2)
 - [ ] **Events**: `m2m.account.mode_changed` + companion events; signed webhooks per doc 19 §10.2; statusUrl states per §5.3
 - [ ] **API surface**: enrollment endpoints per §6.1; mode status visibility; OpenAPI publication incl. mode semantics; error registry extensions (§6.4)
-- [ ] **Velocity metrics + farm detection**: §7.1 thresholds config-enforced; alias normalization before counting; daily scan job; batch quarantine + appeal path; dashboard/alert wiring live (§7)
+- [ ] **Velocity metrics + farm detection**: §7.1 thresholds config-enforced (incl. per-ASN default); alias normalization before counting; daily scan job; batch quarantine + appeal path; dashboard/alert wiring live (§7)
+- [ ] **Fleet admission + capacity isolation (§7.4)**: aggregate sandbox account/request budgets configured fail-closed; shaped constant-response saturation that never degrades Live; sandbox capacity isolation configured where applicable; fleet metrics live
 - [ ] **Metering**: per-mode rates; meters never reset on transition (§7.3)
 - [ ] **Test suites**: all §8 suites passing, integration against the shared stack
 - [ ] **Sign-off**: Marcus (architecture) + Maya (security) recorded on the platform's adoption issue/MR
@@ -350,3 +365,4 @@ The ratified XIP-1 pair lanes and the #1831 grant-based trusted lane are **uncha
 |---|---|---|
 | 2026-11-11 | Marcus | Initial standard from coding-standards #139 / epic #1832: Sandbox/Live two-mode model as ecosystem infrastructure standard for all public-API platforms — mode semantics + five invariants (§1–2), data-layer mode-dimension enforcement + five generalized bypass tests (§3), state machine + TTL clamp (§4), activation ceremony with two-factor recommendation and config-driven checklists (§5), API surface + error registry (§6), velocity/farm-detection observability (§7), conformance suites (§8), adoption checklist (§9), rollout ordering Origin Auth → Apex → Orion → Kortex → Venus (§10). |
 | 2026-11-13 | Isabella | Coding-standards #143: added cross-references to the generalized product spec `docs/specs/OPEN-API-SANDBOX-LIVE-MODEL.md` (v2.0.0-draft) — the two-mode model now covers ALL Open/public API applications; M2M-SANDBOX-LIVE-MODEL.md remains the M2M instance. No ratified content changed. |
+| 2026-12-16 | Marcus | Coding-standards #318: additive aggregate/anti-abuse controls for the open agent funnel — per-ASN velocity baseline default (≤200/day, §7.1); burst-shape token-bucket requirement for sandbox quotas/rate budgets (§3.2); zero-activity fast expiry `M2m:Enrollment:ZeroActivityTtl` default 72h (shortens only — 14d/30d clamp unchanged, §4.2); new §7.4 aggregate fleet admission control (mandatory fleet budgets, shaped constant-response saturation that never degrades Live, sandbox capacity isolation SHOULD, economic relief-valve note), suite and checklist entries (§8/§9). Additive only; no ratified Golden Rule, ceiling, TTL maximum or challenge posture weakened. |
