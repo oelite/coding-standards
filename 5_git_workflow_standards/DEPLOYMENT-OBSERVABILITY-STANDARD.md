@@ -76,6 +76,13 @@ After each deployment completes (rollout status = complete), the deploying agent
 1. **Rollout completion**: `kubectl rollout status deployment/<name> -n oelite-{uat,prod}` — must reach "successfully rolled out".
 2. **Service health endpoint**: `./oelite-stack.sh cluster UAT health` (UAT) or the service's own health endpoint (prod) — must return healthy/200.
 3. **Peer consistency (UAT)**: `peers-health --profile uat-peers` — confirms no peer was degraded by this deploy (BR-DEV-006: no silent degradation; peer-down handling stays fail-fast per the runbook — this check observes, it does not gate differently).
+4. **Mandatory IAM integration config gate** (pre-apply precondition, verified in the same job *before* any workload mutation and re-confirmed post-deploy by observing the integration is active): verify that the Origin Auth IAM integration configuration is present and complete for the target environment, naming keys only (no values); fail closed if absent or incomplete per `19-M2M-INTEGRATION-STANDARD.md` §8.5.
+
+### 3.1a Mandatory IAM integration config gate
+
+The deploy job must **fail closed before apply** when the Origin Auth IAM integration configuration is absent or incomplete for the target environment. The check verifies presence and shape of declared keys only; it never echoes a value (no secret, endpoint credential or token is exposed). The gating matrix row (see §3.3) captures this check.
+
+The runtime counterpart is the startup guard in `19-M2M-INTEGRATION-STANDARD.md` §8.5 item 2: the deploy gate catches the absence before the rollout; startup catches it on process start. The gate is a pre-apply precondition inside the deploy job (before any `kubectl apply`/rollout in the same job chain as the §2.1.2 rule 4 artifact-continuity check); it must not be a post-deploy-only observation.
 
 ### 3.2 Soak-gate definition (explicit)
 
@@ -99,6 +106,7 @@ The **UAT soak gate** (GIT-WORKFLOW-STANDARDS §2.1.2 rule 3) is satisfied only 
 | Rollout completion (§3.1.1) | Blocking | Blocking (on promoted SHA) | Blocking |
 | Health endpoint (§3.1.2) | Blocking | Blocking | Blocking |
 | `peers-health` (§3.1.3) | Non-blocking warning in CI; blocking in manual pre-promotion check | Blocking (manual run) | n/a |
+| Mandatory IAM integration config (§3.1.4/§3.1a) | Blocking (fail closed before apply) | Blocking (config present, naming keys only) | Blocking (fail closed before apply) |
 | Olivia/Isabella sign-off | n/a | Blocking (on release issue) | n/a |
 
 ---
@@ -192,3 +200,4 @@ A release issue MUST NOT be closed (`issue-status closed`) without this comment 
 | Nov 02 2026 | Initial standard (TASK-95, issue #95): environments/deploy boards, rollout failure detection (no auto-rollback), post-deploy health checks + explicit soak-gate definition, alerting paths, Orion boundary, release-issue integration, proposed SLOs. |
 | Nov 02 2026 | Marked § 7 SLOs as ratified post-MR !120 (retrospective audit correction). |
 | Nov 02 2026 | § 7 annotated — platform SLOs ratified per BUSINESS-RULEBOOK § 5 (MR !113), detection/ack items explicitly scoped as engineering targets (Marcus arbitration on #67). |
+| Dec 17 2026 | § 3.1 item 4 + § 3.1a + § 3.3 row added (coding-standards #320): mandatory IAM integration config gate fails closed before apply, verifies presence/shape of declared keys only and never echoes a value; cross-references `19-M2M-INTEGRATION-STANDARD.md` §8.5 and `GIT-WORKFLOW-STANDARDS.md` §2.1.2 rule 7. |

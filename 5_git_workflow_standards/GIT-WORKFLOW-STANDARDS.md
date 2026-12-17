@@ -552,6 +552,7 @@ feature/* ──MR──▶ develop ──promotion MR──▶ uat ──releas
 
 5. **Traceability.** Promotion MRs MUST reference a release issue (e.g., `[REL-00X] Promote to UAT — sprint N release`) created via `issue-create`. Use the Release Promotion MR template (`ISSUE-MR-TEMPLATES.md` §5.1).
 6. **Ownership.** Promotion MRs are created by **Ethan** (or Emma) via `scripts/oelite-gitlab.sh mr-create <project> ethan develop uat "..."`. Implementing agents never create promotion MRs.
+7. **Mandatory-integration config gate (fail closed before apply).** A deploy job for a product with a mandatory IAM integration (Origin Auth authority/provisioning; normative engineering rule: `1_dotNet_coding_standards/19-M2M-INTEGRATION-STANDARD.md` §8.5) MUST verify, **before** any `kubectl apply`/rollout or workload mutation, that the IAM integration configuration is present and complete for the target environment, and MUST fail the job when it is absent or incomplete. The check verifies presence and shape of the declared keys only: it prints key names and a pass/fail per key, and never a value (no secret, endpoint credential or token is echoed). A deploy job that would apply a release with the integration configuration missing, or with an enable/cutover boolean set to disable it, is prohibited. The runtime counterpart is the startup guard (§8.5 item 2): the deploy gate catches the absence before the rollout, startup catches it before serving. Observability evidence and the gating matrix: `DEPLOYMENT-OBSERVABILITY-STANDARD.md` §3.1a. This gate is an additional precondition in the same `deploy_uat`/`deploy_prod` job chain as rule 4 (`verify-uat-deployed.sh`) and does not replace it.
 
 #### Hotfix path (rule 6a)
 
@@ -634,6 +635,7 @@ scripts/oelite-gitlab.sh mr-create oelite/<family>/<repo> ethan uat main \
 | `deploy_uat` job without branch `rules:` | Prohibited — `.gitlab-ci.yml` is a gated file (§4.2); reviewer MUST reject |
 | `uat → main` MR merged without UAT validation recorded | Release issue NOT closed; escalation to Emma |
 | Production deploy of an SHA never deployed to UAT | `verify-uat-deployed.sh` fails the pipeline; deploy blocked |
+| Deploy to UAT/Production with IAM integration configuration absent/incomplete, or with an enable/cutover boolean off (rule 7) | Deploy gate job fails closed before any apply; reviewer MUST reject; product non-conformant under `19-M2M-INTEGRATION-STANDARD.md` §8.5 |
 | Direct push to `uat` or `main` | Blocked by GitLab protected branches (§2.1.1) |
 
 ### 2.2 Feature Branches
@@ -1994,6 +1996,20 @@ For `develop → uat` and `uat → main` promotion MRs, Ethan or Emma MUST verif
 - [ ] Production deploy triggered manually and succeeded (for uat→main)
 - [ ] Release issue closed via `issue-status closed` (per §8.7)
 - [ ] Post-deploy health check passed on the target environment
+- [ ] Mandatory IAM integration config gate passed on the promoted SHA (§2.1.2 rule 7) — evidence pasted, keys only, no values
+
+## 14.2 Reviewer Checklist — Mandatory IAM Integration Wiring (coding-standards #320)
+
+**Applies to:** any MR that touches a product's Origin Auth integration wiring — provisioning clients/options, token-validation/authority configuration, startup/bootstrap of the IAM client, or deploy configuration for the IAM keys. Normative rule: `1_dotNet_coding_standards/19-M2M-INTEGRATION-STANDARD.md` §8.5. Worked examples: `oelite/uranus/origin-auth#2241`, `oelite/jupiter/apex#1210`, `oelite/uranus/orion#536`.
+
+Every such MR MUST carry the following four items; a reviewer MUST reject an MR missing any one of them:
+
+- [ ] **No switch.** No boolean (enable/cutover toggle, `…Enabled` option, `*_ENABLED` env var, or equivalent) governs the IAM integration path. Any such boolean in the diff is a blocking defect, including a default of `false`.
+- [ ] **Startup-guard coverage.** Missing or incomplete IAM integration configuration aborts startup naming **keys only** (no values, no secrets) in every environment except a host-environment-guarded `Development` (the `Development` exemption is enforced in code by the host environment, never by config). The reviewer confirms the guard covers both the provisioning and token-validation halves, not one of them.
+- [ ] **Mutation test.** A test proves the absence of the switch is load-bearing: removing the boolean or skip branch (or mutating it to its permissive value) leaves no control flow that can disable the integration path, and absent configuration makes the process abort naming keys. A test that merely asserts a default of `true` does **not** satisfy this.
+- [ ] **Value-free evidence.** The MR description pastes the test/deploy-gate output showing **key names and pass/fail only** — never a token, endpoint credential, connection string or any secret value. Evidence containing a value is a blocking defect (`GIT-WORKFLOW-STANDARDS.md` §8.2.4 reviewer secret-material discipline).
+
+A reviewer who cannot verify any item says so explicitly and withholds; an unverified checklist item is not a pass.
 
 ---
 
@@ -2128,6 +2144,7 @@ GitLab will re-evaluate mergeability automatically.
 | Nov 02 2026 | **Promotion-gate propagation (TASK-92)**: Propagated §2.1.2 across the corpus per Isabella's documentation audit — §2.1.1 protected-branch setup runbook (per-branch merge roles, pipelines-must-succeed, approvals, verification); §2.1.2 hotfix path (rule 6a: `hotfix/*` from develop, same-chain promotion, soak compression only with recorded human authorization); new §2.1.3 Rollback Standard (immutable SHA tags, `kubectl rollout undo`, migration compensation, rollback authority, incident comms); new §8.7 Release Issue Lifecycle (REL-XXX transitions, canonical sign-off location, Emma closure rule); new §14.1 Pre-Promotion-MR checklist. Companion updates: `agents/core/principles.md` branch strategy, root `AGENTS.md` hard gates, `agents/packs/infrastructure.md` CI/CD requirements, `ISSUE-MR-TEMPLATES.md` §4.5 Release issue template + §6 `Release` label, role files (ethan/olivia/emma), oelite-stack README dedup. |
 | Nov 02 2026 | **Citation placement — head-commit superset (TASK-78)**: Added §7.2.1 — because GitLab truncates `CI_MERGE_REQUEST_DESCRIPTION` at ~2048 chars, the MR head commit message MUST carry the complete superset of cited rule IDs (e.g. `Cited-Rules: BR-24-003, BR-24-049`) for MRs running citation gates such as origin-auth's `validate-cited-rules`; MR descriptions SHOULD repeat citations within the first ~2000 chars for readability. Root-cause evidence (2026-10-26) recorded. Companion update: comment in `uranus/origin-auth/.gitlab-ci.yml` `validate-cited-rules` job referencing this section. |
 | Nov 27 2026 | **Evidence integrity rule (#225)**: Added §8.2.4 — every factual claim in a completion report, MR/issue evidence note, or review verdict (head SHAs, MR/issue/note ids, test/datastore counts, API signatures, pipeline states) MUST be backed by pasted command output, or a note id that contains it, in the same report; counts are re-derived at write time with the command shown; destructive/write operations on shared infrastructure require prior authorization plus the exact command, target, time window and audit reference; reviewers verify ids and counts against live state before accepting evidence (an unmatched claim is a review defect), and a reviewer's "reproduced" carries the same obligation as an author's "delivered". Includes an orchestration clause: dispatch text is an input, not evidence — receiving lanes re-derive object identity from live GitLab state and correct rather than mirror an incorrect brief. Motivated by the orion #371 fabricated-report incidents, the reviewer near-miss (#225 note 134680), and the dispatch-premise instances (apex #1079 note 134539, #225 note 134735). Companion update: root `AGENTS.md` § HARD GATES "No fabricated evidence" bullet. |
+| Dec 17 2026 | **Mandatory IAM integration is never a switch (coding-standards #320)**: Added §2.1.2 rule 7 — deploy jobs for a product with a mandatory Origin Auth IAM integration must fail closed before `kubectl apply` when the integration configuration is absent/incomplete, verifying presence/shape of declared keys only and never echoing a value; added the §2.1.2 Enforcement-table row; new §14.2 reviewer checklist (no switch; startup-guard coverage; mutation test; value-free evidence); §14.1 pre-promotion checklist gains the deploy-gate evidence item. Normative engineering rule in `1_dotNet_coding_standards/19-M2M-INTEGRATION-STANDARD.md` §8.5; observability companion `DEPLOYMENT-OBSERVABILITY-STANDARD.md` §3.1a. Worked examples: origin-auth #2241, apex #1210, orion #536. |
 
 ---
 

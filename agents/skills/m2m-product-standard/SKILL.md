@@ -35,6 +35,7 @@ Full normative text is in doc 19. Non-negotiables to apply during design/impleme
 - Entities: `BaseEntity` + `[DbCollection("m2m_*")]` + external prefixed-ID fields; `[DenormalizedField]` for display data only, never evidence/credentials; TTL indexes for idempotency records and quotes.
 - Config: `BaseAppConfig` configs-only; startup `OeApp.RunWebAppAsync<TAppConfig>`; data/queues via `IRestme`; background provisioning via durable jobs (mercury Backplane).
 - Edge (Kortex WAF/rate limiting) is optional hardening — never a substitute for product-level authz.
+- **Mandatory IAM integration is never a switch (doc 19 §8.5):** a product's Origin Auth integration is a structural dependency — no enable/cutover boolean in UAT or Production, fail-closed startup naming keys only, the `Development` exemption host-environment-enforced in code, and sustainment mode the only fallback. See doc 19 §8.5 and `GIT-WORKFLOW-STANDARDS.md` §14.2 for the reviewer checklist.
 
 ## Verification
 
@@ -50,4 +51,5 @@ Full normative text is in doc 19. Non-negotiables to apply during design/impleme
 - [ ] Provisioning async lifecycle with statusUrl, recoverable partial failure, reconciliation (never-delete)
 - [ ] Entitlements/quotas enforced server-side (proof: request exceeding quota rejected at API with stable error code)
 - [ ] OpenAPI document version-controlled and matches implementation; conformance tests pass
+- [ ] Mandatory IAM integration (doc 19 §8.5): no enable/cutover boolean; config-absent startup abort names keys only; `Development` exemption host-environment-enforced; sustainment mode is the only fallback; mutation test proves absence of the switch is load-bearing
 - [ ] Marcus (architecture) + Maya (security) sign-off recorded on the product's M2M issue/MR
