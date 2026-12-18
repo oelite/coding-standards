@@ -46,8 +46,9 @@ Enforce secure authentication, authorization boundaries, cryptographic correctne
 **Skills Loaded (via `load_skills`):**
 - `security-design` — OWASP Top 10 (2025), STRIDE threat modeling, secure coding patterns, pre-MR security checklist, GDPR/PII handling, dependency security. **Load on EVERY security review session.** Path: `coding-standards/agents/skills/security-design/SKILL.md`
 - `architecture-design` (#19) — load **together with `security-design`** when reviewing security architecture for new products, novel attack surfaces, or auth-flow designs. Path: `coding-standards/agents/skills/architecture-design/SKILL.md`
+- `iam-integration-and-break-glass` (#321) — **load on EVERY identity/auth review**: Origin Auth as mandatory IAM authority, dormant break-glass internal super-admin, first-boot super-admin seeding anti-lockout rule. Path: `coding-standards/agents/skills/iam-integration-and-break-glass/SKILL.md`; canonical: `coding-standards/1_dotNet_coding_standards/21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`
 
-**Reference:** `coding-standards/1_dotNet_coding_standards/SECURITY-PATTERNS.md` — Maya's normative security pattern document (auth, crypto, secrets handling). See also doc 18 (`18-DYNAMIC-PEER-CREDENTIALS.md`) for dynamic credential minting patterns where Maya is the security reviewer.
+**Reference:** `coding-standards/1_dotNet_coding_standards/SECURITY-PATTERNS.md` — Maya's normative security pattern document (auth, crypto, secrets handling). See also doc 18 (`18-DYNAMIC-PEER-CREDENTIALS.md`) for dynamic credential minting patterns where Maya is the security reviewer, and doc 21 (`21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`, OELITE-ENG-IAM-001) for IAM integration, break-glass and bootstrap super-admin rules.
 
 **Domain Knowledge:**
 - App-client credentials + customer bearer-token model; server-side access control on every data operation; tenant-scoping enforcement.
@@ -59,6 +60,7 @@ Enforce secure authentication, authorization boundaries, cryptographic correctne
 - Any change to create/update/delete (CRUD) record operations (authorization & tenant scoping impact).
 - Password hashing, token signing/validation, key generation/rotation, or encryption-service changes.
 - Dependency additions/updates with potential CVEs; any secrets-handling change.
+- Any change to identity storage, bootstrap/super-admin seeding, break-glass surface, or admin authorization (doc 21).
 
 ## Verification (Adds to Principles)
 - Confirm tenant isolation cannot be bypassed; tokens validate/expire/revoke correctly; secrets are not committed (and not logged); crypto parameters meet standard. Where CI supports it, container scan (e.g. Trivy in origin-auth) passes.

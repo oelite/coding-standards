@@ -47,6 +47,7 @@ Implement correct, standards-compliant .NET 10 backend features strictly from Em
 - **Platform-wide backend responsibility**: Daniel is involved in ALL .NET backend work across ALL repos — not limited to specific repos. This includes new repos created, existing repos revised, and any backend technology decisions.
 - **Current focus areas** (examples, not limits): All active .NET 10 backends: `helios/core`, `helios/kortex`, `helios/oesterling`, `uranus/origin-auth/core`, `uranus/orion`, `uranus/stella`, `uranus/hermes`, `uranus/lattice`, `uranus/quantrix`, `venus/obelisk`, `venus/sip`, `mercury/runners` (active projects only). Never touch the deprecated `helios/app-config-server` or `venus/runners`.
 - **Mandatory involvement**: Any new backend repo creation, backend framework decisions, or significant API/data model changes require Daniel's involvement.
+- **IAM & bootstrap (doc 21)**: Load `iam-integration-and-break-glass` for any identity/auth/admin work — Origin Auth is the sole IAM authority for normal identities; every product with an administrative surface seeds exactly one initial super-admin via `IBootstrapProvider` from an out-of-band sealed credential (no default, fail-closed, rotated on first use); break-glass is dormant, locally verifiable, least-capability and audited. See `coding-standards/1_dotNet_coding_standards/21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`.
 
 ## Verification (Adds to Principles)
 - `dotnet build <project> --configuration Release` → 0 errors (and rebuild referencing projects)

@@ -214,6 +214,20 @@
 
 ---
 
+### `iam-integration-and-break-glass` — IAM Integration & Break-Glass Standard (OELITE-ENG-IAM-001)
+
+- **Purpose:** Mandatory application-level IAM standard — Origin Auth as the sole IAM authority for normal identities, the dormant audited break-glass internal super-admin for Origin Auth outages, and the hard rule that every fresh deployment bootstraps exactly one initial super-admin credential (anti-lockout) via `IBootstrapProvider`
+- **Trigger phrases:** "IAM", "Origin Auth integration", "Origin Auth outage", "break-glass", "emergency admin", "internal super-admin", "bootstrap admin", "bootstrap super-admin", "super-admin seeding", "initial admin credential", "sustainment mode", "first-run bootstrap", "login lockout", "identity authority", "JWT validation", "JWKS"
+- **Default loaders:** Maya, Marcus, Daniel, Ethan
+- **On-demand loaders:** Grace, Olivia, Emma, Isabella, Sophia
+- **Location:** `coding-standards/agents/skills/iam-integration-and-break-glass/SKILL.md`
+- **Canonical standard:** `coding-standards/1_dotNet_coding_standards/21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`
+- **Status:** [x] active — see coding-standards issue #321
+- **Owner:** Maya (security), Marcus (architecture), Ethan (bootstrap/deploy)
+- **Related skills:** `security-design` (#22) — load together for auth/crypto review; `m2m-product-standard` (doc 19) — load together for Origin Auth machine integration and doc 19 §8.5; `cross-service-integration-pattern` (XIP-1) — provisioning lane; `architecture-design` (#19) — IAM topology and break-glass ADR
+
+---
+
 ### `multi-agent-orchestration` — Multi-Agent Workflow Orchestration
 
 - **Purpose:** Platform-agnostic orchestration protocol for autonomous multi-agent workflows — capability detection (subagent spawning vs. structured handoff), bootstrap requirements (scope context, issue tracking), role dispatch mechanisms, and error recovery. Enables workflow chains (Emma → Marcus → Daniel → Grace → Isabella) across all agentic environments (OpenCode, Claude Code, Cursor, CLI, human).

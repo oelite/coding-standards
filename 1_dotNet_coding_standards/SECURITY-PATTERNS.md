@@ -2,7 +2,7 @@
 
 **Status**: Active (since 2026-11-02)
 **Owner**: Maya (security review), Daniel (backend implementation patterns)
-**Related**: `17-LOCAL-DEV-PEER-INTEGRATION.md`, `18-DYNAMIC-PEER-CREDENTIALS.md` (V2 dynamic peer credentials — doc 18), `CONFIGURATION-VALIDATION.md`, `16-SHARED-LOCAL-INFRASTRUCTURE.md`, Issue #97
+**Related**: `17-LOCAL-DEV-PEER-INTEGRATION.md`, `18-DYNAMIC-PEER-CREDENTIALS.md` (V2 dynamic peer credentials — doc 18), `CONFIGURATION-VALIDATION.md`, `16-SHARED-LOCAL-INFRASTRUCTURE.md`, `21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md` (doc 21 — IAM integration, break-glass, bootstrap super-admin), Issue #97
 
 ## Overview
 
@@ -61,9 +61,19 @@ When a peer's `peer-registry.yml` entry sets `credentials.mode: dynamic`, UAT pe
 - **CI boundary**: hermetic CI (`mock-peers`) never mints. Integration jobs hitting UAT peers use pipeline-scoped per-project IAM clients, minted per run, never cached.
 - **Staged rollout**: `credentials.mode: static` is the platform default; dynamic mode is enabled per-peer via the registry. Static Keychain entries (v1) remain valid. `peers-health --auth` validates the mint path and reports TTL remaining.
 
+## 5. Bootstrap and Break-Glass Credentials (doc 21)
+
+Initial super-admin/bootstrap credentials and break-glass credentials are governed by **doc 21** (`21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`, OELITE-ENG-IAM-001):
+
+- An application with an administrative surface MUST seed exactly one initial super-admin on first bootstrap via an `IBootstrapProvider`; a fresh deployment without one is locked out by construction (doc 21 §4).
+- The initial credential comes from an out-of-band sealed source; **no default/documented credential is ever shipped** (zero tolerance); absent credential source aborts startup naming keys only (same fail-fast posture as §1).
+- The credential is never logged/echoed; reviews verify metadata only (§1, `security-design` §A02.1); it is rotated/retired on first sign-in.
+- Break-glass is a dormant, locally verifiable, network-restricted, audited, time-bounded identity that survives an Origin Auth outage — never a second IAM and never a backdoor (doc 21 §3, §6). The runbook template is `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`.
+
 ## Change History
 
 | Date | Author | Change |
 |---|---|---|
 | 2026-11-02 | Daniel | Initial creation — OS credential-store loading pattern, rotation SLA, no-commit rules, V2 short-lived-credential placeholder. Issue #97. |
 | 2026-11-02 | Isabella | § 4 placeholder replaced with normative V2 dynamic-credential pattern (minting, TTL, caching, fail-closed, staged rollout) per joint Emma+Ethan sign-off on #99. |
+| 2026-12-18 | Emma | § 5 added — bootstrap/super-admin and break-glass credential handling cross-referenced to doc 21 (OELITE-ENG-IAM-001). Issue #321. |

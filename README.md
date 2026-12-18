@@ -38,6 +38,8 @@ coding-standards/
 │   ├── 12-ENTITY-COLLECTION-PATTERNS.md   # BaseEntityCollection<T>, DataCollection<T>
 │   ├── 13-OELITE-RESTME-UNIFIED-GUIDE.md  # Unified data operations
 │   └── 19-M2M-INTEGRATION-STANDARD.md     # Unified M2M: machine identity, delegation, provisioning, entitlements
+│   ├── 20-SANDBOX-LIVE-MODE-STANDARD.md   # Sandbox/Live two-mode model for public APIs
+│   └── 21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md  # Origin Auth mandatory IAM, break-glass, bootstrap super-admin (OELITE-ENG-IAM-001)
 │
 ├── 2_general_web_coding_standards/        # General web development standards
 │   └── README.md
@@ -130,6 +132,8 @@ The OElite standards are automatically applied via `AGENTS.md` at the project ro
 | Collections | 12-ENTITY-COLLECTION-PATTERNS.md | BaseEntityCollection<T>, DataCollection<T> |
 | Restme | 13-OELITE-RESTME-UNIFIED-GUIDE.md | Unified HTTP, caching, storage, messaging, database |
 | M2M | 19-M2M-INTEGRATION-STANDARD.md | Machine identity, delegation, provisioning, entitlements, credentials, audit (OELITE-ENG-M2M-001) |
+| Sandbox/Live | 20-SANDBOX-LIVE-MODE-STANDARD.md | Sandbox/Live two-mode model for public APIs (OELITE-ENG-SLM-001) |
+| IAM & Break-glass | 21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md | Origin Auth mandatory IAM authority, break-glass internal super-admin, bootstrap super-admin hard rule (OELITE-ENG-IAM-001) |
 
 ### Frontend
 

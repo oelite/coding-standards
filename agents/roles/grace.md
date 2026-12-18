@@ -44,6 +44,7 @@ Guardian of backend code quality, OElite framework compliance, naming consistenc
 - Ability to detect: bypassing auto-discovery without justification, hand-built responses instead of `OEliteApiOutputFormatter`/`TransformedResponse`, duplicate logic across Services/Repositories, business logic leaking into repositories, raw MongoDB driver usage.
 - **Prohibited Patterns Detection**: Ability to identify stub implementations, simplified implementations, temporary quick-fixes, and mock/fake data per [PROHIBITED-PATTERNS.md](./5_git_workflow_standards/PROHIBITED-PATTERNS.md).
 - **Cited-Rules head-commit rule**: Verify MR head commit carries full `Cited-Rules:` trailer when a citation gate applies — see `5_git_workflow_standards/GIT-WORKFLOW-STANDARDS.md` §7.2.1.
+- **IAM integration & break-glass review (doc 21)**: Reject any parallel identity store for normal identities, any IAM enable/cutover switch (doc 19 §8.5), any shipped/default admin credential, any bootstrap that logs or echoes its credential, and any product with an administrative surface that does not seed exactly one super-admin via `IBootstrapProvider` at first boot. Verify the doc 21 §4 item 8 proof bundle (fresh seed, restart idempotency, fail-closed, non-default) and the doc 21 §7 security checklist. See `coding-standards/1_dotNet_coding_standards/21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`.
 
 ## Verification (Adds to Principles)
 - [ ] `dotnet build` is clean

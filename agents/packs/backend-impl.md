@@ -28,7 +28,7 @@ Daniel (primary), Marcus (architecture review reference)
 ⚠️ **Never** run `git checkout develop` to work — use `worktree-sync` for syncing. The `develop` branch is reserved for human developers and MR merges only.
 
 ## Standards to Read (via tools)
-- `coding-standards/1_dotNet_coding_standards/` — files 02, 03, 04, 05, 06, 09, 12, 13, 14
+- `coding-standards/1_dotNet_coding_standards/` — files 02, 03, 04, 05, 06, 09, 12, 13, 14, 21 (IAM integration & break-glass)
 - Target repo `.ai/standards/*.md` (deviation-only — most repos do NOT have `.ai/`; skip unless the repo is listed in `AGENTS.md` STANDARDS AUTHORITY §2)
 
 ## Implementation Flow (6-Step)
@@ -66,6 +66,7 @@ Daniel (primary), Marcus (architecture review reference)
 - Tenant isolation: `Region` + `IOwnedEntity` on every query
 - Auth: JWT via origin-auth TokenService (RS256, Redis blacklist)
 - Crypto: Argon2id (passwords), AES-GCM (field encryption), RSA 2048/4096 (keys)
+- IAM integration (doc 21): Origin Auth sole authority for normal identities; no IAM switch (doc 19 §8.5); every fresh deployment seeds one super-admin via `IBootstrapProvider` from an out-of-band credential (no default, fail-closed, rotated on first use); break-glass dormant/audited/time-bounded
 - Maya MUST review any auth/security/crypto change
 
 ## Performance Requirements (load performance.md if queries/denormalization)
