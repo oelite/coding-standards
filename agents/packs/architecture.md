@@ -31,6 +31,7 @@ Marcus (primary), Emma (planning reference)
 - `coding-standards/1_dotNet_coding_standards/01,02,03,06,07,11,12,13`
 - Target repo `.ai/standards/architecture-standards.md` (deviation-only — skip unless repo is in AGENTS.md STANDARDS AUTHORITY §2)
 - Target repo `ARCHITECTURE.md` (if exists)
+- `coding-standards/1_dotNet_coding_standards/21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md` — IAM topology, bootstrap super-admin and break-glass architecture (OELITE-ENG-IAM-001)
 
 ## Architecture Responsibilities
 - Enforce OElite framework patterns and N-tier layer boundaries
@@ -64,7 +65,8 @@ Marcus (primary), Emma (planning reference)
 - Helios/Jupiter/Mercury/Uranus/Venus interdependencies
 - Shared NuGet packages from `helios/core`
 - `IRestme` providers from `uranus/restme`
-- Central IAM from `uranus/origin-auth`
+- Central IAM from `uranus/origin-auth` (mandatory — doc 21 §1; no competing identity authority)
+- Every fresh deployment has a first-boot super-admin seeding path via `IBootstrapProvider` (doc 21 §4); break-glass design is architecture, not an exception (doc 21 §3)
 
 ## Verification Checklist
 - [ ] `dotnet build <solution> --configuration Release` → 0 errors
@@ -74,6 +76,8 @@ Marcus (primary), Emma (planning reference)
 - [ ] No hand-built API envelopes
 - [ ] Tenant scoping designed correctly
 - [ ] API versioning strategy defined
+- [ ] IAM conforms to doc 21: Origin Auth sole IAM authority, no IAM switch (doc 19 §8.5), bootstrap super-admin seeded at first boot, break-glass surface designed with runbook
+- [ ] Bootstrap/break-glass ADR recorded for new products or identity-surface changes
 
 ## Handoff Target
 - Daniel (backend-impl) / Sophia (frontend-impl) / Ethan (infrastructure) / Isabella (docs, if needed)

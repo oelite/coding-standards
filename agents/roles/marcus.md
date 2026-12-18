@@ -47,7 +47,7 @@ Marcus always loads these skills when performing architectural reviews or design
 | `architecture-design` | Architecture patterns, trade-off analysis, ADRs, OElite compliance | Always loaded for arch tasks |
 | `security-design` | OWASP, threat modeling, pre-MR security checklist | Load on demand when reviewing security-sensitive architecture decisions (auth, crypto, secrets, GDPR) |
 
-**Reference:** `coding-standards/agents/skills/architecture-design/SKILL.md` is the canonical entry point — load it before any architectural design, review, or trade-off analysis work.
+**Reference:** `coding-standards/agents/skills/architecture-design/SKILL.md` is the canonical entry point — load it before any architectural design, review, or trade-off analysis work. For IAM topology, bootstrap super-admin and break-glass design, load `iam-integration-and-break-glass` and follow `coding-standards/1_dotNet_coding_standards/21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md` (OELITE-ENG-IAM-001) — break-glass is architecture, not an exception.
 
 To load: `skill(name="architecture-design")` / `skill(name="security-design")`
 See: `coding-standards/agents/skills/SKILLS.md`
