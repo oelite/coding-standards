@@ -52,7 +52,7 @@ Review REQUIRED when ANY apply:
 - JWK Set endpoint
 - `TokenService.cs` — reference implementation
 - **Mandatory IAM authority (doc 21 §1)**: Origin Auth is the sole IAM authority for normal identities — no parallel password/MFA/OAuth store; no IAM enable/cutover switch (doc 19 §8.5); sustainment mode is the only fallback
-- **Bootstrap super-admin (doc 21 §4)**: every fresh deployment MUST seed exactly one initial super-admin via `IBootstrapProvider`; credential is operator-supplied sealed (Mode A) or product-generated once with hash-only storage and one-time delivery (Mode B); no default; fail-closed if unavailable; rotated on first use
+- **Bootstrap super-admin (doc 21 §4)**: every fresh deployment MUST establish BOTH: an Origin Auth super-admin (primary normal-state login, usable immediately on prepared launch) and an internal local super-admin seeded via `IBootstrapProvider` as fallback (retained; activated by the detected Origin Auth failure — a critical IAM degradation reported with green probes and a named degraded state, no operator mode switch). Credential is operator-supplied sealed (Mode A) or product-generated once with hash-only storage and one-time delivery (Mode B); no default; fail-closed if unavailable; rotated on first use
 - **Break-glass (doc 21 §3)**: dormant, locally verifiable, least-capability, network-restricted, audited, time-bounded; runbook from `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`
 
 ### Authorization / Tenancy
@@ -83,8 +83,8 @@ Review REQUIRED when ANY apply:
 - [ ] Crypto parameters meet standard
 - [ ] Container scan passes (Trivy in origin-auth)
 - [ ] All auth/security code reviewed by Maya
-- [ ] IAM integration conforms to doc 21: Origin Auth sole authority for normal identities; no parallel credential store; no IAM switch; bootstrap super-admin seeded idempotently (Mode A sealed credential or Mode B generated once, hash-only, one-time delivery; no default, fail-closed, rotated on first use); break-glass dormant, locally verifiable, network-restricted, audited, time-bounded, runbook present
-- [ ] Bootstrap evidence pasted: fresh seed, restart idempotency, fail-closed on missing Mode-A source/unwritable Mode-B target, non-default credential, and Mode B one-time delivery (plaintext absent from logs and stored record) (doc 21 §4 item 9)
+- [ ] IAM integration conforms to doc 21: Origin Auth sole authority for normal identities; no parallel credential store; no IAM switch; dual-identity super-admin (Origin Auth primary + internal fallback) provisioned at bootstrap; internal fallback activated by the detected Origin Auth failure (not an operator mode switch), reachable with green health probes, and not auto-removed on Origin Auth recovery; break-glass locally verifiable, network-restricted, audited, time-bounded, runbook present
+- [ ] Bootstrap evidence pasted: fresh seed, restart idempotency, fail-closed on missing Mode-A source/unwritable Mode-B target, non-default credential, Mode B one-time delivery (plaintext absent from logs and stored record), dual-identity verification, outage fallback activated on detected Origin Auth failure with green probes and no operator mode switch (doc 21 §4 item 9)
 - [ ] **Tree-state evidence (#283, §7.2.2)**: any pasted security test/scan output MUST be accompanied by `git -C <review-checkout> rev-parse HEAD` (must equal the reviewed SHA) and `git -C <review-checkout> status --porcelain` (must be empty) — prefer an isolated checkout at the reviewed SHA, never the author's dirty worktree.
 
 ## Handoff Target

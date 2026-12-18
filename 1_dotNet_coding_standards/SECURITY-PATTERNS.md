@@ -65,7 +65,7 @@ When a peer's `peer-registry.yml` entry sets `credentials.mode: dynamic`, UAT pe
 
 Initial super-admin/bootstrap credentials and break-glass credentials are governed by **doc 21** (`21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`, OELITE-ENG-IAM-001):
 
-- An application with an administrative surface MUST seed exactly one initial super-admin on first bootstrap via an `IBootstrapProvider`; a fresh deployment without one is locked out by construction (doc 21 §4).
+- An application with an administrative surface MUST provision a **dual-identity initial super-admin** on first bootstrap: an **Origin Auth super-admin** (primary normal-state login, usable immediately) AND an **internal local super-admin** seeded via `IBootstrapProvider` (fallback, retained; activated by the detected Origin Auth failure — critical IAM degradation reported with green probes, no operator mode switch). A fresh deployment missing either is non-conformant (doc 21 §4).
 - The initial credential comes from an out-of-band sealed source **or** is product-generated once (crypto RNG, hash-only storage, one-time `0600` file / Vault / K8s Secret delivery); **no default/documented credential is ever shipped** (zero tolerance); a missing Mode-A credential source or unwritable Mode-B delivery channel aborts startup naming keys only (same fail-fast posture as §1).
 - The credential is never logged/echoed; reviews verify metadata only (§1, `security-design` §A02.1); it is rotated/retired on first sign-in.
 - Break-glass is a dormant, locally verifiable, network-restricted, audited, time-bounded identity that survives an Origin Auth outage — never a second IAM and never a backdoor (doc 21 §3, §6). The runbook template is `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`.
@@ -77,3 +77,4 @@ Initial super-admin/bootstrap credentials and break-glass credentials are govern
 | 2026-11-02 | Daniel | Initial creation — OS credential-store loading pattern, rotation SLA, no-commit rules, V2 short-lived-credential placeholder. Issue #97. |
 | 2026-11-02 | Isabella | § 4 placeholder replaced with normative V2 dynamic-credential pattern (minting, TTL, caching, fail-closed, staged rollout) per joint Emma+Ethan sign-off on #99. |
 | 2026-12-18 | Emma | § 5 added — bootstrap/super-admin and break-glass credential handling cross-referenced to doc 21 (OELITE-ENG-IAM-001). Issue #321. |
+| 2026-12-18 | Emma | #323 — § 5 updated to the dual-identity initial super-admin (Origin Auth primary + internal fallback, both provisioned at first bootstrap). |

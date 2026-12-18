@@ -14,6 +14,8 @@
 | Mode A secret source / Mode B delivery target | `<K8s Secret name / Vault path / one-time 0600 file path>` |
 | One-time plaintext disposition | `<deleted on first successful read / removed from secret store on first read or rotation>` (Mode B) |
 | Credential rotation policy | `rotated/retired on first sign-in; rotated on suspected exposure; reviewed on incident` |
+| Bootstrap lifecycle state | `<dual-provisioned / Origin Auth login verified / internal fallback activated on detected Origin Auth failure>` — required by doc 21 §4 item 8 |
+| Origin Auth super-admin (primary) | `<Origin Auth identity/tenant ref + verified admin login timestamp; audit event iam.bootstrap.verified>` |
 | Break-glass surface | `<route / hostname / port>` |
 | Identity store | `<collection/table for break-glass principal>` |
 | Bootstrap provider | `<class name + file path of IBootstrapProvider>` |
@@ -23,8 +25,8 @@
 
 ## 1. Preconditions (what must be in place BEFORE an incident)
 
-- [ ] Break-glass principal provisioned by `<BootstrapProvider class>` on first boot; local credential hash present.
-- [ ] First-boot super-admin disposition recorded: `<linked to Origin Auth identity at first use / classified as dormant break-glass account>` (doc 21 §4 item 8).
+- [ ] Internal fallback principal provisioned by `<BootstrapProvider class>` on first boot; local credential hash present; Origin Auth super-admin provisioned/linked and usable for normal login.
+- [ ] Dual-identity state recorded: Origin Auth super-admin = primary normal-state login; internal super-admin = fallback activated by the detected Origin Auth failure (named degraded IAM state; health probes stay green; no operator mode switch; retained on Origin Auth recovery) (doc 21 §4 item 8).
 - [ ] Credential configured per the declared §0 mode — **Mode A**: issued out-of-band from `<secret source: K8s Secret name / Vault path / sealed envelope>`; **Mode B**: product-generated once with crypto RNG and delivered to `<one-time 0600 file / Vault path>` — **no default value exists**
 - [ ] Mode B one-time plaintext disposition: deleted on first successful read / removed from secret store on first read or rotation (per §0).
 - [ ] Second factor / dual-control material stored separately from the credential.
