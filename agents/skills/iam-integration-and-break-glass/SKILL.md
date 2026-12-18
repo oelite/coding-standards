@@ -1,7 +1,7 @@
 # IAM Integration & Break-Glass Standard (OELITE-ENG-IAM-001)
 
 ## Purpose
-Normative application-level IAM standard: Origin Auth is the mandatory IAM authority for every OElite application; break-glass is the dormant, audited internal super-admin that survives an Origin Auth outage; and every fresh deployment MUST seed an initial super-admin credential before reporting ready so no platform can launch locked out.
+Normative application-level IAM standard: Origin Auth is the mandatory IAM authority for every OElite application (normal healthy state); the initial super-admin is provisioned in BOTH planes — an Origin Auth super-admin (primary login) and an internal local super-admin seeded via `IBootstrapProvider` as the fallback for Origin Auth outages; every fresh deployment MUST establish both before reporting ready so no platform can launch locked out and no outage locks out operators.
 
 ## When to Load
 - Default loaders: Maya, Marcus, Daniel, Ethan
@@ -22,14 +22,14 @@ Normative application-level IAM standard: Origin Auth is the mandatory IAM autho
 
 ### 2. Break-glass internal super-admin
 - Verifiable **locally** (Argon2id via `PasswordHashingService`) — never through the authority it survives.
-- **Dormant** in normal operation; never minted by normal token flows.
-- **Explicit activation** with recorded reason, bounded expiry, audit events on activation and shutdown; deactivation never auto-restores IAM servicing.
+- **Fallback-only in normal operation** (not used for everyday login; never minted by normal token flows); reachable on the detected Origin Auth failure (critical IAM degradation reported with green probes and a named degraded state; no operator mode switch).
+- **Explicit, audited, time-bounded break-glass session** with recorded reason, bounded expiry, audit events on activation and shutdown; deactivation never auto-restores IAM servicing.
 - **Least capability** — inspect state, repair configuration, re-run bootstrap; not full product operation.
 - **Network-restricted** management-plane endpoint; every session/action audited with actor, time, IP, correlation.
 - **Runbook mandatory** — derive from `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`.
 
 ### 3. Bootstrap super-admin hard rule (anti-lockout)
-An application with an administrative surface MUST seed exactly one initial super-admin credential on first bootstrap of **every** fresh environment before reporting ready. A fresh deployment with no possible human administrator is locked out by construction — a blocker defect, not a configuration choice. This is the Kortex finding (`system_users` exists, no production seeding — only E2E scripts).
+An application with an administrative surface MUST, on first bootstrap of **every** fresh environment before reporting ready, establish the **dual-identity initial super-admin**: an Origin Auth super-admin (primary normal-state login, provisioned/linked idempotently and usable immediately) AND an internal local super-admin seeded via `IBootstrapProvider` (fallback; exactly one internal identity per product instance). A fresh deployment missing either is locked out by construction — a blocker defect, not a configuration choice. This is the Kortex finding (`system_users` exists, no production seeding — only E2E scripts).
 
 Required properties:
 1. Runs as an `IBootstrapProvider` (framework boot seam — auto-discovered by `OeWebApp`/`OeHybridApp`/`OeConsoleApp`).
@@ -38,8 +38,8 @@ Required properties:
 4. **Fail-closed** when the bootstrap cannot complete — Mode A missing/empty/malformed credential source, Mode B unwritable delivery channel (file or secret store), or neither mode configured — abort naming keys only.
 5. **Never logged**; metadata-only verification in review (mode 0600, size, encoding) — never the value.
 6. **Single-use** — rotated/retired on first sign-in.
-7. **Not a second authority** — promote/link the super-admin into Origin Auth at first operational use or classify it as the dormant break-glass account; never issue end-user tokens from local authority (doc 19 §8.5 item 4(e)).
-8. **Proof at review**: integration tests for fresh seed, restart idempotency, fail-closed, non-default credential, and Mode B one-time delivery (plaintext absent from logs and stored record; hash only); pasted test evidence.
+7. **Dual-identity super-admin — Origin Auth primary + internal fallback, both provisioned at first bootstrap.** First launch is a prepared launch: the Origin Auth super-admin MUST be created/linked and usable immediately for normal login; the internal super-admin MUST be seeded via `IBootstrapProvider` (Argon2id, Mode A/B) and retained as the independent fallback. An Origin Auth outage is a critical IAM failure the platform reports as such (named degraded state, health probes green per doc 19 §8.5 item 4(b)); the fallback is activated by that real detected failure, not by an operator mode switch or a manual mode declaration. Origin Auth health/recovery must not auto-remove/disable the internal super-admin. Never issue end-user tokens from local authority (doc 19 §8.5 item 4(e)).
+8. **Proof at review**: integration tests for fresh seed, restart idempotency, fail-closed, non-default credential, Mode B one-time delivery (plaintext absent from logs and stored record; hash only), dual-identity bootstrap (Origin Auth super-admin provisioned/linked and immediately usable for normal login + internal super-admin seeded as fallback), origin-auth admin login verified/audited (`iam.bootstrap.verified`), outage fallback activated by the detected Origin Auth failure (a named degraded IAM state; no operator mode switch; health probes stay green per doc 19 §8.5 item 4(b)), and no auto-removal/disable on Origin Auth recovery; evidence pasted.
 9. **Deploy gate**: pipeline fails closed before apply when the selected mode's configuration is absent — Mode A secret reference, or Mode B delivery target (file path / secret-store path). Composes with GIT-WORKFLOW-STANDARDS §2.1.2 rule 7.
 10. **Rate limiting & lockout**: enforced on the bootstrap/break-glass authentication surface with alert on threshold breach.
 
@@ -50,11 +50,12 @@ Required properties:
 - [ ] Normal identities authenticate via Origin Auth only (RS256, `jti` revocation, introspection) — no parallel credential store
 - [ ] No IAM enable/cutover switch in any form (doc 19 §8.5)
 - [ ] Startup fails closed with keys only on missing IAM config
-- [ ] Fresh boot seeds exactly one super-admin via `IBootstrapProvider`; restart leaves exactly one
+- [ ] Fresh boot seeds exactly one internal super-admin via `IBootstrapProvider`; restart leaves exactly one
+- [ ] Dual-identity super-admin: Origin Auth super-admin provisioned/linked and usable immediately for normal login; internal super-admin seeded and retained as fallback, activated by the detected Origin Auth failure (critical IAM degradation reported with green probes and a named degraded state; no operator mode switch); not auto-removed on Origin Auth recovery
 - [ ] Bootstrap credential out-of-band or generated once (crypto RNG, hash-only storage, one-time delivery), no default, fails closed if unavailable, rotated on first use, metadata-only verified
-- [ ] Break-glass: locally verified, dormant, network-restricted, audited, time-bounded, runbook present
+- [ ] Break-glass: locally verified, fallback-only (not used for normal login), network-restricted, audited, time-bounded, runbook present
 - [ ] Deploy gate refuses to apply without the selected mode's configuration (Mode A secret reference / Mode B delivery target)
-- [ ] Bootstrap integration tests (fresh / restart / fail-closed / non-default / Mode B one-time delivery, no plaintext in logs or store) present and passing — evidence pasted
+- [ ] Bootstrap integration tests (fresh / restart / fail-closed / non-default / Mode B one-time delivery, no plaintext in logs or store / dual identity Origin Auth + internal / outage fallback activated by detected Origin Auth failure with green probes and no operator mode switch) present and passing — evidence pasted
 - [ ] Maya security review + Grace code review recorded on the MR
 
 ## References
