@@ -22,14 +22,14 @@ Normative application-level IAM standard: Origin Auth is the mandatory IAM autho
 
 ### 2. Break-glass internal super-admin
 - Verifiable **locally** (Argon2id via `PasswordHashingService`) — never through the authority it survives.
-- **Dormant** in normal operation; never minted by normal token flows.
-- **Explicit activation** with recorded reason, bounded expiry, audit events on activation and shutdown; deactivation never auto-restores IAM servicing.
+- **Fallback-only in normal operation** (not used for everyday login; never minted by normal token flows); reachable on the detected Origin Auth failure (critical IAM degradation reported with green probes and a named degraded state; no operator mode switch).
+- **Explicit, audited, time-bounded break-glass session** with recorded reason, bounded expiry, audit events on activation and shutdown; deactivation never auto-restores IAM servicing.
 - **Least capability** — inspect state, repair configuration, re-run bootstrap; not full product operation.
 - **Network-restricted** management-plane endpoint; every session/action audited with actor, time, IP, correlation.
 - **Runbook mandatory** — derive from `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`.
 
 ### 3. Bootstrap super-admin hard rule (anti-lockout)
-An application with an administrative surface MUST seed exactly one initial super-admin credential on first bootstrap of **every** fresh environment before reporting ready. A fresh deployment with no possible human administrator is locked out by construction — a blocker defect, not a configuration choice. This is the Kortex finding (`system_users` exists, no production seeding — only E2E scripts).
+An application with an administrative surface MUST, on first bootstrap of **every** fresh environment before reporting ready, establish the **dual-identity initial super-admin**: an Origin Auth super-admin (primary normal-state login, provisioned/linked idempotently and usable immediately) AND an internal local super-admin seeded via `IBootstrapProvider` (fallback; exactly one internal identity per product instance). A fresh deployment missing either is locked out by construction — a blocker defect, not a configuration choice. This is the Kortex finding (`system_users` exists, no production seeding — only E2E scripts).
 
 Required properties:
 1. Runs as an `IBootstrapProvider` (framework boot seam — auto-discovered by `OeWebApp`/`OeHybridApp`/`OeConsoleApp`).
@@ -53,7 +53,7 @@ Required properties:
 - [ ] Fresh boot seeds exactly one internal super-admin via `IBootstrapProvider`; restart leaves exactly one
 - [ ] Dual-identity super-admin: Origin Auth super-admin provisioned/linked and usable immediately for normal login; internal super-admin seeded and retained as fallback, activated by the detected Origin Auth failure (critical IAM degradation reported with green probes and a named degraded state; no operator mode switch); not auto-removed on Origin Auth recovery
 - [ ] Bootstrap credential out-of-band or generated once (crypto RNG, hash-only storage, one-time delivery), no default, fails closed if unavailable, rotated on first use, metadata-only verified
-- [ ] Break-glass: locally verified, dormant, network-restricted, audited, time-bounded, runbook present
+- [ ] Break-glass: locally verified, fallback-only (not used for normal login), network-restricted, audited, time-bounded, runbook present
 - [ ] Deploy gate refuses to apply without the selected mode's configuration (Mode A secret reference / Mode B delivery target)
 - [ ] Bootstrap integration tests (fresh / restart / fail-closed / non-default / Mode B one-time delivery, no plaintext in logs or store / dual identity Origin Auth + internal / outage fallback activated by detected Origin Auth failure with green probes and no operator mode switch) present and passing — evidence pasted
 - [ ] Maya security review + Grace code review recorded on the MR

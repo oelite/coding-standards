@@ -53,7 +53,7 @@ Review REQUIRED when ANY apply:
 - `TokenService.cs` — reference implementation
 - **Mandatory IAM authority (doc 21 §1)**: Origin Auth is the sole IAM authority for normal identities — no parallel password/MFA/OAuth store; no IAM enable/cutover switch (doc 19 §8.5); sustainment mode is the only fallback
 - **Bootstrap super-admin (doc 21 §4)**: every fresh deployment MUST establish BOTH: an Origin Auth super-admin (primary normal-state login, usable immediately on prepared launch) and an internal local super-admin seeded via `IBootstrapProvider` as fallback (retained; activated by the detected Origin Auth failure — a critical IAM degradation reported with green probes and a named degraded state, no operator mode switch). Credential is operator-supplied sealed (Mode A) or product-generated once with hash-only storage and one-time delivery (Mode B); no default; fail-closed if unavailable; rotated on first use
-- **Break-glass (doc 21 §3)**: dormant, locally verifiable, least-capability, network-restricted, audited, time-bounded; runbook from `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`
+- **Break-glass (doc 21 §3)**: fallback-only (not used for normal login), locally verifiable, least-capability, network-restricted, audited, time-bounded; activated on detected Origin Auth failure; runbook from `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`
 
 ### Authorization / Tenancy
 - Server-side access control on every data operation

@@ -68,7 +68,7 @@ Initial super-admin/bootstrap credentials and break-glass credentials are govern
 - An application with an administrative surface MUST provision a **dual-identity initial super-admin** on first bootstrap: an **Origin Auth super-admin** (primary normal-state login, usable immediately) AND an **internal local super-admin** seeded via `IBootstrapProvider` (fallback, retained; activated by the detected Origin Auth failure — critical IAM degradation reported with green probes, no operator mode switch). A fresh deployment missing either is non-conformant (doc 21 §4).
 - The initial credential comes from an out-of-band sealed source **or** is product-generated once (crypto RNG, hash-only storage, one-time `0600` file / Vault / K8s Secret delivery); **no default/documented credential is ever shipped** (zero tolerance); a missing Mode-A credential source or unwritable Mode-B delivery channel aborts startup naming keys only (same fail-fast posture as §1).
 - The credential is never logged/echoed; reviews verify metadata only (§1, `security-design` §A02.1); it is rotated/retired on first sign-in.
-- Break-glass is a dormant, locally verifiable, network-restricted, audited, time-bounded identity that survives an Origin Auth outage — never a second IAM and never a backdoor (doc 21 §3, §6). The runbook template is `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`.
+- Break-glass is a fallback-only, locally verifiable, network-restricted, audited, time-bounded identity (not used for normal login; activated by the detected Origin Auth failure) that survives an Origin Auth outage — never a second IAM and never a backdoor (doc 21 §3, §6). The runbook template is `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`.
 
 ## Change History
 

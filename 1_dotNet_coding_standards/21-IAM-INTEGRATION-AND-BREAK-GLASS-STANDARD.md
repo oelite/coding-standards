@@ -32,7 +32,7 @@ Everything in this document is normative. "MUST" clauses are hard rules; reviewe
 3. **Authorization remains local.** Doc 19 Golden Rule 6 is restated here as the integration contract: Origin Auth answers *who is this principal* (authentication); each product enforces *what may this principal do in this product's domain* (authorization) on every request, at the data layer. A product MUST NOT delegate its authorization decisions back to a front-end, a gateway, or cached claims.
 4. **Structural dependency — never a switch.** The integration is in the same class as the product's database. Doc 19 §8.5 applies verbatim to application-level IAM wiring: no `…Enabled` boolean, no cutover toggle, fail-closed startup naming missing keys only, `Development` exemption granted solely by a host-environment guard in code. Nothing in this standard may be read as permitting a switch "just for the app side."
 5. **What is exempt.** Exactly two narrowly-scoped exceptions exist, both defined by this standard:
-   - **Break-glass accounts** (§3): a minimal, dormant, network-restricted local administrative identity whose sole purpose is operating the platform when Origin Auth is unavailable.
+   - **Break-glass accounts** (§3): a minimal, fallback-only, network-restricted local administrative identity (not used for normal login; activated by a detected Origin Auth failure) whose sole purpose is operating the platform when Origin Auth is unavailable.
    - **The bootstrap super-admin** (§4): the first identity seeded at first boot, before Origin Auth tenant linkage necessarily exists (doc 19 §9.5 item 1, minimum-viable bootstrap).
 
    Anything else — "emergency user" tables, "internal-only" logins, backdoor API keys — is prohibited (§6).
@@ -54,13 +54,13 @@ An application integrating with Origin Auth MUST implement, as applicable to its
 
 ---
 
-## 3. Hard Rule 2 — Break-glass: the dormant internal super-admin
+## 3. Hard Rule 2 — Break-glass: the internal fallback super-admin
 
 Doc 19 §8.5 item 4(c) requires a reachable break-glass administrative surface in sustainment mode. This section defines its identity shape, generalized from the Apex break-glass runbook and BR-43:
 
 1. **Locally verifiable.** The break-glass identity MUST be verifiable **without Origin Auth** (local credential check with Argon2id hashing via `PasswordHashingService`). If the break-glass account could only authenticate through the authority that is down, it is decorative and non-conformant.
 2. **Not a normal-login identity; fallback during an Origin Auth outage.** It is not used for day-to-day administration while Origin Auth is healthy, and normal token issuance MUST never mint claims for it. An Origin Auth outage is a **critical IAM failure** — the platform's IAM dimension is unhealthy and is reported as such (a named degraded state per doc 19 §8.5 item 4(b)) — and that real, detected failure is the break-glass condition. The internal super-admin is available for fallback because of the actual Origin Auth unavailability (authentication/introspection/token-validation failing or Origin Auth unreachable), not because an operator manually flips a mode switch or declares a degraded mode. Its reachability MUST NOT depend on failing liveness/readiness probes (doc 19 §8.5 item 4(b) keeps probes green and exposes degradation separately): the break-glass surface stays reachable throughout the failure.
-3. **Explicit, audited, time-bounded activation.** Activating break-glass is an operator action with: recorded reason, expiry (a bounded window, escalated if exceeded — mirroring doc 19 §9.5 item 3(d)), and audit events for activation and shutdown. Deactivation never auto-restores IAM servicing (doc 19 §8.5 item 4(f)).
+3. **Explicit, audited, time-bounded activation.** Reachability of the fallback follows the detected Origin Auth failure (item 2), independent of any operator action; each break-glass **session** is an explicit operator action with: recorded reason, expiry (a bounded window, escalated if exceeded — mirroring doc 19 §9.5 item 3(d)), and audit events for activation and shutdown. Deactivation never auto-restores IAM servicing (doc 19 §8.5 item 4(f)).
 4. **Least capability.** During break-glass the surface exposes state inspection, configuration repair, credential/bootstrap re-run and read-only data access sufficient to restore the integration — NOT full product operation. It is for restoring the platform, not running it.
 5. **Network-restricted.** Binding separated from the public surface (management-plane endpoint / allowlisted ingress), and every break-glass session and action is written to the security audit log with actor, timestamp, IP and request correlation.
 6. **Runbook required.** Every product with a break-glass surface MUST have a runbook derived from `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md` (in this repo), maintained by the product team and reviewed by Maya's checklist (§7).
@@ -69,7 +69,7 @@ Doc 19 §8.5 item 4(c) requires a reachable break-glass administrative surface i
 
 ## 4. Hard Rule 3 — Every fresh deployment MUST bootstrap an initial super-admin (anti-lockout rule)
 
-> **Normative statement.** An OElite application that has an administrative surface MUST, on first bootstrap of a fresh deployment (any environment, typically at first database initialization/launch), seed exactly one initial super-admin credential before the application reports ready. A deployment that starts with no possible human administrator is **locked out by construction** and is a defect — a blocker-equivalent — not a configuration choice. No exception exists for any environment, including Production.
+> **Normative statement.** An OElite application that has an administrative surface MUST, on first bootstrap of a fresh deployment (any environment, typically at first database initialization/launch), establish the **dual-identity initial super-admin** of item 8 before the application reports ready: an **Origin Auth super-admin** (primary normal-state login, provisioned/linked idempotently) AND an **internal local super-admin** seeded via `IBootstrapProvider` (fallback; exactly one internal identity per product instance). A deployment that starts with no possible human administrator is **locked out by construction** and is a defect — a blocker-equivalent — not a configuration choice. No exception exists for any environment, including Production.
 
 This is the rule the Kortex finding motivates: without it, "no human can manage or operate the platform at all" is the guaranteed steady state of every new installation. Required properties:
 
@@ -143,14 +143,14 @@ Detected by reviewers using PROHIBITED-PATTERNS-style greps plus manual review:
 - [ ] Normal identities authenticate via Origin Auth only (RS256, revocation-checked) — no parallel credential store
 - [ ] No IAM enable/cutover switch in any form (doc 19 §8.5 item 1)
 - [ ] Fail-closed startup; keys named, values never echoed
-- [ ] Fresh-deployment bootstrap seeds exactly one super-admin, idempotently, via `IBootstrapProvider`
+- [ ] Fresh-deployment bootstrap seeds exactly one internal super-admin via `IBootstrapProvider` (idempotently) AND provisions/links the Origin Auth super-admin — both planes established before ready
 - [ ] Bootstrap super-admin exists in BOTH planes: Origin Auth super-admin provisioned/linked and usable immediately for normal login (prepared launch), AND internal local super-admin seeded via `IBootstrapProvider` as fallback
 - [ ] Internal fallback is usable during a real Origin Auth outage (the platform reports critical IAM degradation with green health probes and a named degraded state; no operator mode switch is required); it is not the primary first-launch login and is not auto-removed/disabled by Origin Auth health/recovery
 - [ ] Bootstrap credential out-of-band or generated once (crypto RNG, hash-only storage, one-time delivery), no default, fails closed if unavailable, rotated on first use, metadata-only verified
-- [ ] Break-glass identity locally verifiable, dormant, network-restricted, audited, time-bounded, runbook in place
+- [ ] Break-glass identity locally verifiable, fallback-only (not used for normal login), network-restricted, audited, time-bounded, runbook in place
 - [ ] Deploy gate refuses to apply without the selected bootstrap mode's configuration (Mode A secret reference / Mode B delivery target)
 - [ ] Proof bundle evidence pasted: fresh seed, restart idempotency, fail-closed, non-default credential, Mode B one-time delivery (plaintext absent from logs and stored record; hash only), dual-identity bootstrap (Origin Auth super-admin usable immediately + internal fallback seeded), outage fallback activated by the detected Origin Auth failure (no operator mode switch; probes green), no auto-removal on Origin Auth recovery
-- [ ] Bootstrap/super-admin integration tests present and passing (fresh, restart, fail-closed, non-default)
+- [ ] Bootstrap/super-admin integration tests present and passing (fresh / restart / fail-closed / non-default / Mode B one-time delivery / dual-identity Origin Auth + internal / outage fallback with green probes and no operator mode switch / no auto-removal on recovery)
 
 ---
 

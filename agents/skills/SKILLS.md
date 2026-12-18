@@ -216,7 +216,7 @@
 
 ### `iam-integration-and-break-glass` — IAM Integration & Break-Glass Standard (OELITE-ENG-IAM-001)
 
-- **Purpose:** Mandatory application-level IAM standard — Origin Auth as the sole IAM authority for normal identities, the dormant audited break-glass internal super-admin for Origin Auth outages, and the hard rule that every fresh deployment bootstraps exactly one initial super-admin credential (anti-lockout) via `IBootstrapProvider`
+- **Purpose:** Mandatory application-level IAM standard — Origin Auth as the sole IAM authority for normal identities, the dual-identity initial super-admin (Origin Auth primary + internal fallback seeded via `IBootstrapProvider`, fallback-only break-glass for Origin Auth outages), and the hard rule that every fresh deployment establishes both super-admin identities before ready (anti-lockout)
 - **Trigger phrases:** "IAM", "Origin Auth integration", "Origin Auth outage", "break-glass", "emergency admin", "internal super-admin", "bootstrap admin", "bootstrap super-admin", "super-admin seeding", "initial admin credential", "sustainment mode", "first-run bootstrap", "login lockout", "identity authority", "JWT validation", "JWKS"
 - **Default loaders:** Maya, Marcus, Daniel, Ethan
 - **On-demand loaders:** Grace, Olivia, Emma, Isabella, Sophia
