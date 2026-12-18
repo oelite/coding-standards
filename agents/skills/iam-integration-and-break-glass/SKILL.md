@@ -39,8 +39,9 @@ Required properties:
 5. **Never logged**; metadata-only verification in review (mode 0600, size, encoding) — never the value.
 6. **Single-use** — rotated/retired on first sign-in.
 7. **Not a second authority** — promote/link the super-admin into Origin Auth at first operational use or classify it as the dormant break-glass account; never issue end-user tokens from local authority (doc 19 §8.5 item 4(e)).
-8. **Proof at review**: integration tests for fresh seed, restart idempotency, fail-closed, non-default credential; pasted test evidence.
-9. **Deploy gate**: pipeline fails closed before apply when the bootstrap secret reference is absent. Composes with GIT-WORKFLOW-STANDARDS §2.1.2 rule 7.
+8. **Proof at review**: integration tests for fresh seed, restart idempotency, fail-closed, non-default credential, and Mode B one-time delivery (plaintext absent from logs and stored record; hash only); pasted test evidence.
+9. **Deploy gate**: pipeline fails closed before apply when the selected mode's configuration is absent — Mode A secret reference, or Mode B delivery target (file path / secret-store path). Composes with GIT-WORKFLOW-STANDARDS §2.1.2 rule 7.
+10. **Rate limiting & lockout**: enforced on the bootstrap/break-glass authentication surface with alert on threshold breach.
 
 ### 4. Prohibited
 - Shipped/default admin credentials; second identity store; any IAM enable/disable switch; auto-restore IAM or auto-grant admin on dependency recovery; logging/echoing bootstrap credentials; magic-header or unauthenticated admin routes not classified as break-glass; a break-glass surface that authenticates only through Origin Auth.
@@ -52,8 +53,8 @@ Required properties:
 - [ ] Fresh boot seeds exactly one super-admin via `IBootstrapProvider`; restart leaves exactly one
 - [ ] Bootstrap credential out-of-band or generated once (crypto RNG, hash-only storage, one-time delivery), no default, fails closed if unavailable, rotated on first use, metadata-only verified
 - [ ] Break-glass: locally verified, dormant, network-restricted, audited, time-bounded, runbook present
-- [ ] Deploy gate refuses to apply without the bootstrap secret reference
-- [ ] Bootstrap integration tests (fresh / restart / fail-closed / non-default) present and passing — evidence pasted
+- [ ] Deploy gate refuses to apply without the selected mode's configuration (Mode A secret reference / Mode B delivery target)
+- [ ] Bootstrap integration tests (fresh / restart / fail-closed / non-default / Mode B one-time delivery, no plaintext in logs or store) present and passing — evidence pasted
 - [ ] Maya security review + Grace code review recorded on the MR
 
 ## References

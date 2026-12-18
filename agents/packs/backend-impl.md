@@ -66,7 +66,7 @@ Daniel (primary), Marcus (architecture review reference)
 - Tenant isolation: `Region` + `IOwnedEntity` on every query
 - Auth: JWT via origin-auth TokenService (RS256, Redis blacklist)
 - Crypto: Argon2id (passwords), AES-GCM (field encryption), RSA 2048/4096 (keys)
-- IAM integration (doc 21): Origin Auth sole authority for normal identities; no IAM switch (doc 19 §8.5); every fresh deployment seeds one super-admin via `IBootstrapProvider` from an out-of-band credential (no default, fail-closed, rotated on first use); break-glass dormant/audited/time-bounded
+- IAM integration (doc 21): Origin Auth sole authority for normal identities; no IAM switch (doc 19 §8.5); every fresh deployment seeds one super-admin via `IBootstrapProvider` (Mode A sealed credential or Mode B generated once with hash-only storage and one-time delivery; no default, fail-closed, rotated on first use); break-glass dormant/audited/time-bounded
 - Maya MUST review any auth/security/crypto change
 
 ## Performance Requirements (load performance.md if queries/denormalization)

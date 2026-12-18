@@ -37,7 +37,7 @@ coding-standards/
 │   ├── 11-OELITE-HOSTING-GUIDE.md         # One-line startup, auto-discovery
 │   ├── 12-ENTITY-COLLECTION-PATTERNS.md   # BaseEntityCollection<T>, DataCollection<T>
 │   ├── 13-OELITE-RESTME-UNIFIED-GUIDE.md  # Unified data operations
-│   └── 19-M2M-INTEGRATION-STANDARD.md     # Unified M2M: machine identity, delegation, provisioning, entitlements
+│   ├── 19-M2M-INTEGRATION-STANDARD.md     # Unified M2M: machine identity, delegation, provisioning, entitlements
 │   ├── 20-SANDBOX-LIVE-MODE-STANDARD.md   # Sandbox/Live two-mode model for public APIs
 │   └── 21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md  # Origin Auth mandatory IAM, break-glass, bootstrap super-admin (OELITE-ENG-IAM-001)
 │

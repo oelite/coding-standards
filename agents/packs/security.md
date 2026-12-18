@@ -52,7 +52,7 @@ Review REQUIRED when ANY apply:
 - JWK Set endpoint
 - `TokenService.cs` — reference implementation
 - **Mandatory IAM authority (doc 21 §1)**: Origin Auth is the sole IAM authority for normal identities — no parallel password/MFA/OAuth store; no IAM enable/cutover switch (doc 19 §8.5); sustainment mode is the only fallback
-- **Bootstrap super-admin (doc 21 §4)**: every fresh deployment MUST seed exactly one initial super-admin via `IBootstrapProvider` from an out-of-band sealed credential; no default; fail-closed if absent; rotated on first use
+- **Bootstrap super-admin (doc 21 §4)**: every fresh deployment MUST seed exactly one initial super-admin via `IBootstrapProvider`; credential is operator-supplied sealed (Mode A) or product-generated once with hash-only storage and one-time delivery (Mode B); no default; fail-closed if unavailable; rotated on first use
 - **Break-glass (doc 21 §3)**: dormant, locally verifiable, least-capability, network-restricted, audited, time-bounded; runbook from `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`
 
 ### Authorization / Tenancy
@@ -83,8 +83,8 @@ Review REQUIRED when ANY apply:
 - [ ] Crypto parameters meet standard
 - [ ] Container scan passes (Trivy in origin-auth)
 - [ ] All auth/security code reviewed by Maya
-- [ ] IAM integration conforms to doc 21: Origin Auth sole authority for normal identities; no parallel credential store; no IAM switch; bootstrap super-admin seeded idempotently from out-of-band credential (no default, fail-closed, rotated on first use); break-glass dormant, locally verifiable, network-restricted, audited, time-bounded, runbook present
-- [ ] Bootstrap evidence pasted: fresh seed, restart idempotency, fail-closed on missing credential, non-default credential (doc 21 §4 item 8)
+- [ ] IAM integration conforms to doc 21: Origin Auth sole authority for normal identities; no parallel credential store; no IAM switch; bootstrap super-admin seeded idempotently (Mode A sealed credential or Mode B generated once, hash-only, one-time delivery; no default, fail-closed, rotated on first use); break-glass dormant, locally verifiable, network-restricted, audited, time-bounded, runbook present
+- [ ] Bootstrap evidence pasted: fresh seed, restart idempotency, fail-closed on missing Mode-A source/unwritable Mode-B target, non-default credential, and Mode B one-time delivery (plaintext absent from logs and stored record) (doc 21 §4 item 9)
 - [ ] **Tree-state evidence (#283, §7.2.2)**: any pasted security test/scan output MUST be accompanied by `git -C <review-checkout> rev-parse HEAD` (must equal the reviewed SHA) and `git -C <review-checkout> status --porcelain` (must be empty) — prefer an isolated checkout at the reviewed SHA, never the author's dirty worktree.
 
 ## Handoff Target

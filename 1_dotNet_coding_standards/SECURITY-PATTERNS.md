@@ -66,7 +66,7 @@ When a peer's `peer-registry.yml` entry sets `credentials.mode: dynamic`, UAT pe
 Initial super-admin/bootstrap credentials and break-glass credentials are governed by **doc 21** (`21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`, OELITE-ENG-IAM-001):
 
 - An application with an administrative surface MUST seed exactly one initial super-admin on first bootstrap via an `IBootstrapProvider`; a fresh deployment without one is locked out by construction (doc 21 §4).
-- The initial credential comes from an out-of-band sealed source; **no default/documented credential is ever shipped** (zero tolerance); absent credential source aborts startup naming keys only (same fail-fast posture as §1).
+- The initial credential comes from an out-of-band sealed source **or** is product-generated once (crypto RNG, hash-only storage, one-time `0600` file / Vault / K8s Secret delivery); **no default/documented credential is ever shipped** (zero tolerance); a missing Mode-A credential source or unwritable Mode-B delivery channel aborts startup naming keys only (same fail-fast posture as §1).
 - The credential is never logged/echoed; reviews verify metadata only (§1, `security-design` §A02.1); it is rotated/retired on first sign-in.
 - Break-glass is a dormant, locally verifiable, network-restricted, audited, time-bounded identity that survives an Origin Auth outage — never a second IAM and never a backdoor (doc 21 §3, §6). The runbook template is `docs/security/BREAK-GLASS-RUNBOOK-TEMPLATE.md`.
 

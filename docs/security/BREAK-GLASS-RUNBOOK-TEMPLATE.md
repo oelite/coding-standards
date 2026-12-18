@@ -10,6 +10,10 @@
 |---|---|
 | Product / service | `<name>` |
 | Repo | `<oelite/group/repo>` |
+| **Bootstrap credential mode** | `Mode A (operator-supplied sealed secret)` / `Mode B (product-generated one-time credential)` — **required by doc 21 §4 item 3** |
+| Mode A secret source / Mode B delivery target | `<K8s Secret name / Vault path / one-time 0600 file path>` |
+| One-time plaintext disposition | `<deleted on first successful read / removed from secret store on first read or rotation>` (Mode B) |
+| Credential rotation policy | `rotated/retired on first sign-in; rotated on suspected exposure; reviewed on incident` |
 | Break-glass surface | `<route / hostname / port>` |
 | Identity store | `<collection/table for break-glass principal>` |
 | Bootstrap provider | `<class name + file path of IBootstrapProvider>` |
