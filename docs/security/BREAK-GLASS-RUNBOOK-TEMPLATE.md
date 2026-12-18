@@ -24,7 +24,9 @@
 ## 1. Preconditions (what must be in place BEFORE an incident)
 
 - [ ] Break-glass principal provisioned by `<BootstrapProvider class>` on first boot; local credential hash present.
-- [ ] Credential issued out-of-band from `<secret source: K8s Secret name / Vault path / sealed envelope>` **or** product-generated once and delivered to `<one-time 0600 file / Vault path>` — **no default value exists**.
+- [ ] First-boot super-admin disposition recorded: `<linked to Origin Auth identity at first use / classified as dormant break-glass account>` (doc 21 §4 item 8).
+- [ ] Credential configured per the declared §0 mode — **Mode A**: issued out-of-band from `<secret source: K8s Secret name / Vault path / sealed envelope>`; **Mode B**: product-generated once with crypto RNG and delivered to `<one-time 0600 file / Vault path>` — **no default value exists**
+- [ ] Mode B one-time plaintext disposition: deleted on first successful read / removed from secret store on first read or rotation (per §0).
 - [ ] Second factor / dual-control material stored separately from the credential.
 - [ ] Network path: break-glass surface reachable only from `<management CIDR / bastion / VPN>` — not the public internet.
 - [ ] Alerting wired for activation, deactivation, failed attempts, and action events (doc 21 §3 item 5).

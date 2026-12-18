@@ -35,7 +35,7 @@ Required properties:
 1. Runs as an `IBootstrapProvider` (framework boot seam — auto-discovered by `OeWebApp`/`OeHybridApp`/`OeConsoleApp`).
 2. **Idempotent** — restart-safe / re-deploy-safe; never duplicates or destroys the identity.
 3. Credential **out-of-band or product-generated once** from a sealed source (env-injected file / K8s Secret / Vault) or a one-time `0600` file / Vault path. **No default**, no documented password — zero tolerance. Generated mode: `RandomNumberGenerator`, hash stored (Argon2id), plaintext delivered exactly once, never logged.
-4. **Fail-closed** when the credential source is absent/malformed — abort naming keys only.
+4. **Fail-closed** when the bootstrap cannot complete — Mode A missing/empty/malformed credential source, Mode B unwritable delivery channel (file or secret store), or neither mode configured — abort naming keys only.
 5. **Never logged**; metadata-only verification in review (mode 0600, size, encoding) — never the value.
 6. **Single-use** — rotated/retired on first sign-in.
 7. **Not a second authority** — promote/link the super-admin into Origin Auth at first operational use or classify it as the dormant break-glass account; never issue end-user tokens from local authority (doc 19 §8.5 item 4(e)).
