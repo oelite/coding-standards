@@ -34,7 +34,7 @@ An application with an administrative surface MUST seed exactly one initial supe
 Required properties:
 1. Runs as an `IBootstrapProvider` (framework boot seam — auto-discovered by `OeWebApp`/`OeHybridApp`/`OeConsoleApp`).
 2. **Idempotent** — restart-safe / re-deploy-safe; never duplicates or destroys the identity.
-3. Credential **out-of-band** from a sealed source (env-injected file / K8s Secret / sealed envelope). **No default**, no documented password — zero tolerance.
+3. Credential **out-of-band or product-generated once** from a sealed source (env-injected file / K8s Secret / Vault) or a one-time `0600` file / Vault path. **No default**, no documented password — zero tolerance. Generated mode: `RandomNumberGenerator`, hash stored (Argon2id), plaintext delivered exactly once, never logged.
 4. **Fail-closed** when the credential source is absent/malformed — abort naming keys only.
 5. **Never logged**; metadata-only verification in review (mode 0600, size, encoding) — never the value.
 6. **Single-use** — rotated/retired on first sign-in.
@@ -50,7 +50,7 @@ Required properties:
 - [ ] No IAM enable/cutover switch in any form (doc 19 §8.5)
 - [ ] Startup fails closed with keys only on missing IAM config
 - [ ] Fresh boot seeds exactly one super-admin via `IBootstrapProvider`; restart leaves exactly one
-- [ ] Bootstrap credential out-of-band, no default, fails closed if absent, rotated on first use, metadata-only verified
+- [ ] Bootstrap credential out-of-band or generated once (crypto RNG, hash-only storage, one-time delivery), no default, fails closed if unavailable, rotated on first use, metadata-only verified
 - [ ] Break-glass: locally verified, dormant, network-restricted, audited, time-bounded, runbook present
 - [ ] Deploy gate refuses to apply without the bootstrap secret reference
 - [ ] Bootstrap integration tests (fresh / restart / fail-closed / non-default) present and passing — evidence pasted

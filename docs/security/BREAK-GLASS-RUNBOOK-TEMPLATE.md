@@ -20,7 +20,7 @@
 ## 1. Preconditions (what must be in place BEFORE an incident)
 
 - [ ] Break-glass principal provisioned by `<BootstrapProvider class>` on first boot; local credential hash present.
-- [ ] Credential issued out-of-band from `<secret source: K8s Secret name / Vault path / sealed envelope>` — **no default value exists**.
+- [ ] Credential issued out-of-band from `<secret source: K8s Secret name / Vault path / sealed envelope>` **or** product-generated once and delivered to `<one-time 0600 file / Vault path>` — **no default value exists**.
 - [ ] Second factor / dual-control material stored separately from the credential.
 - [ ] Network path: break-glass surface reachable only from `<management CIDR / bastion / VPN>` — not the public internet.
 - [ ] Alerting wired for activation, deactivation, failed attempts, and action events (doc 21 §3 item 5).
