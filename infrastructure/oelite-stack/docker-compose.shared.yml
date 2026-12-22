@@ -55,6 +55,12 @@ services:
     ports:
       - "27019:27019"
     mem_limit: 512m
+    # Raised nofile limit (#327 / Nexus #332 evidence): default soft 1024 exhausts
+    # under WiredTiger collection/index churn and startup recovery (WT_PANIC exit 139).
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--host", "oelite-configsvr-1", "--port", "27019", "--eval", "db.adminCommand('ping')"]
       interval: 10s
@@ -76,6 +82,10 @@ services:
     ports:
       - "27029:27019"
     mem_limit: 512m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--host", "oelite-configsvr-2", "--port", "27019", "--eval", "db.adminCommand('ping')"]
       interval: 10s
@@ -97,6 +107,10 @@ services:
     ports:
       - "27039:27019"
     mem_limit: 512m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--host", "oelite-configsvr-3", "--port", "27019", "--eval", "db.adminCommand('ping')"]
       interval: 10s
@@ -120,6 +134,10 @@ services:
     # 2g: shard1-primary OOM-killed at 512m under E2E test load (peak ~767MiB,
     # WiredTiger cache + connections). See coding-standards issue #52.
     mem_limit: 2g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--host", "oelite-shard-1", "--port", "27018", "--eval", "db.adminCommand('ping')"]
       interval: 10s
@@ -146,6 +164,10 @@ services:
     # the container at 1g repeatedly (OOMKilled=true, exit 137); recovery completes
     # and the node rejoins at 1.5g. Primary is 2g for the same reason (#52).
     mem_limit: 1536m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--host", "oelite-shard-1-arb", "--port", "27018", "--eval", "db.adminCommand('ping')"]
       interval: 10s
@@ -168,6 +190,10 @@ services:
     ports:
       - "27017:27017"
     mem_limit: 512m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     depends_on:
       mongo-configsvr-1:
         condition: service_healthy
