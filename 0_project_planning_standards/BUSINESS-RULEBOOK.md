@@ -1,10 +1,10 @@
 # OElite Platform Business Rulebook — Source of Authority Index
 
 > **Repository**: coding-standards
-> **Last Updated**: 2026-11-02
+> **Last Updated**: 2026-12-23
 > **Maintained by**: Isabella (Business Analyst)
 > **Status**: Active — index of authoritative business docs; § 5 numeric SLOs ratified (2026-11-02); § 7.1 Release Management is Draft pending approval; § 8 Platform-Wide Developer Experience is Active (stakeholder-endorsed via #97/#99 delivery; ratified per retrospective audit 2026-11-02)
-> **Version**: 1.3.0
+> **Version**: 1.4.0
 
 ## Document Change History
 
@@ -14,6 +14,7 @@
 | 1.1.0 | 2026-11-02 | Added § 7.1 Release Management (BR-REL rules) | MR !109 |
 | 1.2.0 | 2026-11-02 | Added § 8 Platform-Wide Developer Experience + BR-DEV rule file | MR !110 |
 | 1.3.0 | 2026-11-02 | Ratified numeric SLOs in § 5 (resolved DOS §7 pending note) | MR !113 |
+| 1.4.0 | 2026-12-23 | § 1 inventory refresh: hermes BR-01…BR-33 / 171 stories; origin-auth BR-01…BR-28 (+BR-27A) / 92 stories; apex 304 stories, SRS 110 lines; registered venus/aveniq (14 rulebooks, 20 stories, 5 process flows) in § 1 and § 2 | Issue #328 (documentation-authority audit under #324); counts re-derived from local checkouts |
 
 ---
 
@@ -38,15 +39,16 @@ Rules of authority:
 |------|----------|--------|
 | helios/core | `docs/business/BRD.md`, `SRS.md` + 15 user stories | Authoritative, journeys missing |
 | helios/kortex | `docs/business/BRD.md`, `SRS.md`, `rules/`, `process-flows/`, 51 user stories, requirements-coverage-matrix | Authoritative; `KORTEX_REMAINING_22_PERCENT_ACTION_PLAN.md`, `AUDIT-REPORT-77.md`, `AMENDMENTS-PENDING.md` in same folder mix delivery tracking with facts — TODO(owner): relocate |
-| jupiter/apex | `docs/business/BRD.md` (1564 lines), `SRS.md` (122 lines — thinner than BRD), 286 user stories, `rules/`, `user-journeys/`, traceability-matrix, BRD-AMENDMENTS | Authoritative; SRS undersized vs story count — TODO(owner): reconcile SRS |
+| jupiter/apex | `docs/business/BRD.md` (1564 lines), `SRS.md` (110 lines — thinner than BRD), 304 user stories, `rules/`, `user-journeys/`, traceability-matrix, BRD-AMENDMENTS | Authoritative; SRS undersized vs story count — TODO(owner): reconcile SRS |
 | jupiter/occ | `docs/business/BRD.md`, `SRS.md`, 28 user stories (US-001…US-050) | Authoritative |
 | mercury/synapse | `docs/business/BRD.md`, `SRS.md`, 1 user story (single-file catalog) | Incomplete — stories not decomposed |
 | uranus/arc-cli | `docs/business/RULEBOOK.md` (single combined rulebook + feature matrix), `USER-JOURNEYS.md` | Authoritative content; status/shipped columns violate requirement no. 2 above |
-| uranus/hermes | `docs/business/rules/` (BR-01…BR-32, indexed by `rules/README.md`), `traceability-matrix.md`, 166 user stories (multi-series IDs: US-0xx, US-3xx, US-5xx, US-44xx, US-A11Y/DR/PERF/TKN/ML/UX/NOTIF/SUB) | Rulebook `docs/business/rules/` is the **normative authority** (BRD Deprecated; SRS elaborates the rulebook; BR-23 checklist is a validation aid); ID series inconsistent — known duplicate-ID debt documented in `docs/business/user-stories/README.md` |
-| uranus/origin-auth | `docs/business/BRD.md`, `SRS.md`, `rules/BR-01…BR-25` (incl. BR-23-AMENDMENTS), `rulebook/traceability-matrix.md`, `USER-STORY-CATALOG.md`, 60 stories | **Most mature rulebook in the platform — use this as the reference pattern** |
+| uranus/hermes | `docs/business/rules/` (BR-01…BR-33, indexed by `rules/README.md`), `traceability-matrix.md`, 171 user stories (multi-series IDs: US-0xx, US-3xx, US-5xx, US-44xx, US-A11Y/DR/PERF/TKN/ML/UX/NOTIF/SUB) | Rulebook `docs/business/rules/` is the **normative authority** (BRD Deprecated; SRS elaborates the rulebook; BR-23 checklist is a validation aid); ID series inconsistent — known duplicate-ID debt documented in `docs/business/user-stories/README.md` |
+| uranus/origin-auth | `docs/business/BRD.md`, `SRS.md`, `rules/BR-01…BR-28` (incl. BR-23-AMENDMENTS and BR-27A), `rulebook/traceability-matrix.md`, `USER-STORY-CATALOG.md`, 92 stories | **Most mature rulebook in the platform — use this as the reference pattern** |
 | uranus/orion | `docs/business/BRD.md`, `SRS.md`, 32 user stories | Authoritative |
 | **uranus/evitale** | `docs/business/BRD.md`, `SRS.md`, `rules/BR-EVT-*.md` (43 rules incl. BR-EVT-050/115/116/206/204), `process-flows/WF-01..08`, `user-stories/US-101..153.md` (15 stories), `AMENDMENTS-2026-10.md` (post-dev, v2.0.0) | Authoritative for business logic; post-dev documentation revisit complete (evitale#16); **Phase 3.1 media pipeline audit complete** (evitale#35 — BR-EVT-050/204 authored, DEC-19 noop posture clarified, api-design.md/media pipeline documented); architecture/API-contract detail in repo `docs/architecture/` |
 | uranus/restpdf | `docs/business/BRD.md`, `SRS.md`, 21 user stories (US-001…US-021, API-first product) | Authoritative |
+| venus/aveniq | `docs/business/BRD.md`, `SRS.md`, 14 rulebooks (`rules/BR-<XX>-*.md`, indexed by `rules/README.md` v0.3.7), 20 user stories, 5 process flows | Authoritative; rulebook status Draft pending approval (`rules/README.md` § Approved decision: oelite/venus/aveniq#1) |
 | venus/mellow | `docs/business/BRD.md`, `SRS.md`, 1 user story (US-001-initialization) + `docs/validation/` (BRD validation report, rulebook mapping, SRS gap analysis) | Incomplete — TODO(owner): decompose stories |
 | venus/obelisk | `docs/business/BRD.md`, `SRS.md`, 43 stories, 4 rulebook-related docs, `BRD-AMENDMENTS.md`, `BRD-GAP-ANALYSIS-v2.md` | Authoritative; progress content must move to GitLab |
 | venus/obelisk-runtime | `docs/business/BRD.md`, `SRS.md`, 43 stories, process flows | Authoritative |
@@ -61,7 +63,8 @@ Per-repo rule files follow (or should follow) `6_documentation_standards/REQUIRE
 
 | Repo | Rules directory | Notes |
 |------|-----------------|-------|
-| uranus/origin-auth | `docs/business/rules/BR-01…BR-25` | Canonical example: identity, tenancy, authn/OIDC/SAML/SCIM, MFA, sessions, audit, crypto, billing, branding, GDPR, mobile |
+| venus/aveniq | `docs/business/rules/BR-<XX>-*.md` (14 files, `rules/README.md` index) | BR-TN/ID/TK/MS/RT/SL/CF/TM/AU/RL/CM/WH/M2M/AI; two-letter rule families rather than numeric `BR-XX` |
+| uranus/origin-auth | `docs/business/rules/BR-01…BR-28` (incl. BR-27A) | Canonical example: identity, tenancy, authn/OIDC/SAML/SCIM, MFA, sessions, audit, crypto, billing, branding, GDPR, mobile, provisioning |
 | helios/kortex | `docs/business/rules/` | Directory exists; Browse TODO(owner) to verify BR-XX coverage vs SRS |
 | jupiter/apex | `docs/business/rules/` | Directory exists; TODO(owner): BR numbering audit |
 | venus/obelisk | `docs/business/RULEBOOK-*.md` (pattern-extraction, enhancement-plan) | TODO(owner): migrate into `rules/BR-XX` structure |
