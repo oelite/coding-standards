@@ -2,7 +2,7 @@
 
 **Document ID**: OELITE-ENG-M2M-001
 **Status**: Active (since 2026-11-05)
-**Version**: 1.5
+**Version**: 1.6
 **Owner**: Marcus (architecture), Maya (security), Daniel (backend implementation)
 **Source issue**: coding-standards #112
 **Related**: `SECURITY-PATTERNS.md`, `06-API-RESPONSE-PATTERNS.md`, `04-DATABASE-ENTITIES.md`, `14-TESTING-STANDARDS.md`, `1_dotNet_coding_standards/20-SANDBOX-LIVE-MODE-STANDARD.md` (doc 20), `1_dotNet_coding_standards/21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md` (doc 21), `agents/skills/cross-service-integration-pattern/SKILL.md` (XIP-1), `agents/skills/security-design/SKILL.md`
@@ -207,7 +207,7 @@ PROVISIONING_IN_PROGRESS  PROVISIONING_FAILED          VERIFICATION_REQUIRED
 COMPLIANCE_REVIEW_REQUIRED COMPLIANCE_REJECTED         PAYOUT_NOT_ELIGIBLE
 RATE_LIMIT_EXCEEDED       RESOURCE_LIMIT_EXCEEDED      IDEMPOTENCY_KEY_CONFLICT
 DEPENDENCY_UNAVAILABLE    MACHINE_CLIENT_NOT_ALLOWED   MACHINE_GRANT_INVALID
-MACHINE_FORBIDDEN         MACHINE_SCOPE_UNCLASSIFIED
+MACHINE_FORBIDDEN         MACHINE_SCOPE_UNCLASSIFIED   IAM_SERVICING_UNAVAILABLE
 ```
 
 **`MACHINE_*` namespace — machine-principal binding, grant shape and authorisation (#268).** These four codes assert *application binding* and *grant shape*, which are distinct from scope insufficiency and credential validity. Before this amendment consumers had to overload `INSUFFICIENT_SCOPE` or `INVALID_MACHINE_CREDENTIAL` and lost that distinction. The namespace is registered as part of the stable registry; a consumer switching on `code` MUST be able to tell binding vs grant-shape vs scope failures without string-matching messages.
@@ -221,9 +221,11 @@ MACHINE_FORBIDDEN         MACHINE_SCOPE_UNCLASSIFIED
 
 Relationship to existing codes: `INSUFFICIENT_SCOPE` remains the answer for a *known* scope that the grant does not include; `INVALID_MACHINE_CREDENTIAL` remains the answer for an unusable credential (expired, revoked, malformed, wrong audience). The `MACHINE_*` codes cover the remaining binding/grant-shape/classification failures so those two codes are not overloaded.
 
-The registry is versioned: adding or renaming a code is a **contract version change** declared in the §1.2 conformance manifest, and a consumer that receives a code outside the version it implements MUST fail closed rather than fall through to a default branch.
+The registry is versioned: the stable code list above is the contract registry; adding or renaming a code is a **contract version change** declared in each product's §1.2 conformance manifest (its error-registry version, §14), and a consumer that receives a code outside the version it implements MUST fail closed rather than fall through to a default branch.
 
 `DEPENDENCY_UNAVAILABLE` is fail-closed (§9.5): it asserts that a cross-product dependency's state is **unknown** and therefore refuses a safety-critical operation. It MUST NOT be used to mask validation, authorisation or compliance failures, and MUST be accompanied by `Retry-After`.
+
+**`IAM_SERVICING_UNAVAILABLE` — local IAM servicing lane intentionally unavailable (§8.5 item 4(d)).** Returned with HTTP `503` and `Retry-After` for every request that needs IAM servicing while the local lane is intentionally unavailable (sustainment mode or reactivation pending), accompanied by an audit event and a named reason. It is distinct from `DEPENDENCY_UNAVAILABLE`, which asserts that a cross-product peer's state is **unknown** (§9.5); machine consumers switch on `code` and MUST NOT conflate the two.
 
 RFC 9457 Problem Details MAY be used only for externally published partner APIs where the OElite envelope is contractually unsuitable — requires an ADR and MUST NOT replace the envelope on internal OElite surfaces.
 
@@ -546,3 +548,4 @@ New products plan all applicable priorities at architecture design even when imp
 | 2026-12-17 | Marcus | Coding-standards #320 (owner direction, 2026-12-17): added §8.5 — mandatory Origin Auth IAM integration is a structural dependency, never governed by an enable/disable boolean in UAT or Production; missing/incomplete integration configuration aborts startup naming keys only; the `Development` exemption is host-environment-enforced, never config-driven; sustainment mode (process up, health probes green, break-glass admin surface reachable, all IAM servicing rejected with a named audited reason, no local-authority end-user token issuance, explicit time-bounded audited reactivation) is the only permitted fallback; "disabled until promoted" is a non-conformance; deploy gate (§2.1.2 rule 7) and reviewer checklist (§14.2) cross-referenced; worked examples origin-auth#2241, apex#1210, orion#536. Additive only — GR6 and §9.5 unchanged; no new `BR-` rule id registered (no placeholder ids). |
 | 2026-12-18 | Emma | Coding-standards #321: cross-referenced doc 21 (`21-IAM-INTEGRATION-AND-BREAK-GLASS-STANDARD.md`, OELITE-ENG-IAM-001) in §5.1 and §8.5 item 4(c) — application-level IAM integration (Origin Auth sole authority, dual-identity super-admin, mandatory first-boot bootstrap) governed by doc 21. Additive only; §8.5 text unchanged. |
 | 2026-12-18 | Emma | Coding-standards #323: §5.1 cross-reference wording aligned to the dual-identity super-admin (Origin Auth primary + internal fallback). |
+| 2026-12-25 | Marcus | Coding-standards #330: registered `IAM_SERVICING_UNAVAILABLE` in the §4.3 stable M2M error-code registry — the distinct local-IAM-unavailable code required by §8.5 item 4(d) (sustainment mode / reactivation pending; HTTP `503` + `Retry-After`; distinct from `DEPENDENCY_UNAVAILABLE`, which asserts the cross-product peer's state is unknown); clarified that the registered code list is the contract registry declared in each product's §1.2/§14 conformance manifest. Additive only; contract version bump 1.5 → 1.6 per §4.3/§1.2. |
