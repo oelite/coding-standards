@@ -14,7 +14,7 @@
 | 1.1.0 | 2026-11-02 | Added § 7.1 Release Management (BR-REL rules) | MR !109 |
 | 1.2.0 | 2026-11-02 | Added § 8 Platform-Wide Developer Experience + BR-DEV rule file | MR !110 |
 | 1.3.0 | 2026-11-02 | Ratified numeric SLOs in § 5 (resolved DOS §7 pending note) | MR !113 |
-| 1.4.0 | 2027-01-01 | § 1 inventory refresh (re-verified 2027-01-01): hermes BR-01…BR-33 / 171 stories; origin-auth BR-01…BR-30 (+BR-27A) / 112 stories; apex 304 stories, SRS 110 lines; registered venus/aveniq (15 rulebooks, rules/README.md v0.5.1, 20 stories, 5 process flows) in § 1 and § 2 | Issue #328 (documentation-authority audit under #324); counts re-derived from local checkouts |
+| 1.4.0 | 2027-01-01 | § 1 inventory refresh (re-verified 2027-01-01): hermes BR-01…BR-34 / 171 stories; origin-auth BR-01…BR-30 (+BR-27A) / 112 stories; apex 304 stories, SRS 110 lines; registered venus/aveniq (15 rulebooks, rules/README.md v0.5.1, 20 stories, 5 process flows) in § 1 and § 2 | Issue #328 (documentation-authority audit under #324); counts re-derived from local checkouts |
 
 ---
 
@@ -43,7 +43,7 @@ Rules of authority:
 | jupiter/occ | `docs/business/BRD.md`, `SRS.md`, 28 user stories (US-001…US-050) | Authoritative |
 | mercury/synapse | `docs/business/BRD.md`, `SRS.md`, 1 user story (single-file catalog) | Incomplete — stories not decomposed |
 | uranus/arc-cli | `docs/business/RULEBOOK.md` (single combined rulebook + feature matrix), `USER-JOURNEYS.md` | Authoritative content; status/shipped columns violate requirement no. 2 above |
-| uranus/hermes | `docs/business/rules/` (BR-01…BR-33, indexed by `rules/README.md`), `traceability-matrix.md`, 171 user stories (multi-series IDs: US-0xx, US-3xx, US-5xx, US-44xx, US-A11Y/DR/PERF/TKN/ML/UX/NOTIF/SUB) | Rulebook `docs/business/rules/` is the **normative authority** (BRD Deprecated; SRS elaborates the rulebook; BR-23 checklist is a validation aid); ID series inconsistent — known duplicate-ID debt documented in `docs/business/user-stories/README.md` |
+| uranus/hermes | `docs/business/rules/` (BR-01…BR-34, indexed by `rules/README.md`), `traceability-matrix.md`, 171 user stories (multi-series IDs: US-0xx, US-3xx, US-5xx, US-44xx, US-A11Y/DR/PERF/TKN/ML/UX/NOTIF/SUB) | Rulebook `docs/business/rules/` is the **normative authority** (BRD Deprecated; SRS elaborates the rulebook; BR-23 checklist is a validation aid); ID series inconsistent — known duplicate-ID debt documented in `docs/business/user-stories/README.md` |
 | uranus/origin-auth | `docs/business/BRD.md`, `SRS.md`, `rules/BR-01…BR-30` (incl. BR-23-AMENDMENTS and BR-27A), `rulebook/traceability-matrix.md`, `USER-STORY-CATALOG.md`, 112 stories | **Most mature rulebook in the platform — use this as the reference pattern** |
 | uranus/orion | `docs/business/BRD.md`, `SRS.md`, 32 user stories | Authoritative |
 | **uranus/evitale** | `docs/business/BRD.md`, `SRS.md`, `rules/BR-EVT-*.md` (43 rules incl. BR-EVT-050/115/116/206/204), `process-flows/WF-01..08`, `user-stories/US-101..153.md` (15 stories), `AMENDMENTS-2026-10.md` (post-dev, v2.0.0) | Authoritative for business logic; post-dev documentation revisit complete (evitale#16); **Phase 3.1 media pipeline audit complete** (evitale#35 — BR-EVT-050/204 authored, DEC-19 noop posture clarified, api-design.md/media pipeline documented); architecture/API-contract detail in repo `docs/architecture/` |
